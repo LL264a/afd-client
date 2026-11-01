@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AFD 客户端</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <div class="titlebar">
+    <div class="logo">A</div>
+    <span class="tname">AFD 客户端</span>
+    <span class="ver" id="app-ver">v0.2.0</span>
+    <span class="spacer"></span>
+    <span class="pill" id="global-speed"><span class="dot ok-dot"></span><span id="gs-text">0.0 MB/s</span></span>
+  </div>
+  <div class="shell">
+    <div class="side">
+      <button class="navbtn active" data-view="dl"><span class="ico">⇣</span>下载<span class="cnt" id="nav-dl-cnt">0</span></button>
+      <button class="navbtn" data-view="lib"><span class="ico">▤</span>文件库</button>
+      <button class="navbtn" data-view="nodes"><span class="ico">⬛</span>节点<span class="cnt" id="nav-node-cnt">0</span></button>
+      <button class="navbtn" data-view="set"><span class="ico">⚙</span>设置</button>
+      <div class="foot">
+        <div class="nodedot"><span class="dot" id="dot-sz"></span><span id="foot-sz">SZ · 探测中</span></div>
+        <div class="nodedot"><span class="dot" id="dot-hk"></span><span id="foot-hk">HK · 探测中</span></div>
+        <div class="nodedot"><span class="ico-sm">⇄</span>多源调度 已启用</div>
+      </div>
+    </div>
+    <div class="main">
+      <div class="toast" id="toast"><span id="toast-text"></span></div>
+
+      <div id="view-dl">
+        <div class="viewhead">
+          <h2>下载</h2>
+          <span class="pill"><span class="dot ok-dot"></span>多源调度 · <span id="hdr-nodes">0</span> 节点在线</span>
+          <span class="spacer"></span>
+          <button class="btn primary" id="btn-new"><span class="ico">＋</span>新建任务</button>
+        </div>
+        <div id="dl-list"></div>
+      </div>
+
+      <div id="view-detail" hidden>
+        <div class="viewhead">
+          <button class="backbtn" id="btn-back">‹ 返回</button>
+          <h2 id="dt-name"></h2>
+          <span class="spacer"></span>
+          <span class="pill" id="dt-status"></span>
+        </div>
+        <div class="tabs" role="tablist" aria-label="任务详情">
+          <button class="dtab active" data-dt="ov" role="tab" aria-selected="true" type="button">概览</button>
+          <button class="dtab" data-dt="nodes" role="tab" aria-selected="false" type="button">节点</button>
+          <button class="dtab" data-dt="blocks" role="tab" aria-selected="false" type="button">分块</button>
+          <button class="dtab" data-dt="links" role="tab" aria-selected="false" type="button">链接</button>
+        </div>
+        <div id="dt-ov"></div>
+        <div id="dt-nodes" hidden></div>
+        <div id="dt-blocks" hidden></div>
+        <div id="dt-links" hidden></div>
+      </div>
+
+      <div id="view-lib" hidden>
+        <div class="viewhead">
+          <h2>文件库</h2>
+          <span class="sub">集群下载根 · SZ + HK 已同步</span>
+        </div>
+        <div class="card pad0">
+          <table class="tbl">
+            <thead><tr><th>名称</th><th class="num">大小</th><th>修改时间</th><th style="width:200px"></th></tr></thead>
+            <tbody id="lib-body"><tr><td colspan="4" class="empty">加载中...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="view-nodes" hidden>
+        <div class="viewhead"><h2>节点</h2><span class="sub">多源调度候选 · 供流与做种状态</span></div>
+        <div class="nodegrid" id="nodes-grid"><div class="card empty">探测中...</div></div>
+      </div>
+
+      <div id="view-set" hidden>
+        <div class="viewhead"><h2>设置</h2></div>
+        <div class="sec">常规</div>
+        <div class="card">
+          <div class="setrow"><div><div class="lab">下载目录</div><div class="desc" id="set-dir">—</div></div><button class="btn" type="button" id="btn-chgdir">更改</button></div>
+          <div class="setrow"><div><div class="lab">同时下载任务数</div><div class="desc">超过排入队列, 自动依次开始</div></div><div class="pill" id="set-conns">8</div></div>
+          <div class="setrow"><div><div class="lab">分段大小</div><div class="desc">段越小, 多节点分摊越均匀</div></div><div class="pill">8 MB</div></div>
+        </div>
+        <div class="sec">协议</div>
+        <div class="card">
+          <div class="setrow"><div><div class="lab">HTTP 多源调度</div><div class="desc">SZ / HK 分段聚合 · 已支持</div></div><span class="badge-on"><span class="dot ok-dot"></span>已支持</span></div>
+          <div class="setrow"><div><div class="lab">BT / 磁力</div><div class="desc">内嵌 BT 引擎 · 做种回馈</div></div><span class="pill">规划中</span></div>
+          <div class="setrow"><div><div class="lab">FTP / SFTP</div><div class="desc">单源 + 断点续传</div></div><span class="pill">规划中</span></div>
+        </div>
+        <div class="sec">节点</div>
+        <div class="card" id="set-nodes"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="overlay" id="new-dlg" hidden>
+    <div class="dialog">
+      <div class="dhead"><span class="ico">＋</span>新建下载任务</div>
+      <div class="dbody">
+        <div class="flabel"><span>下载链接 (每行一条 · 支持 HTTP / FTP / magnet)</span><span class="pill" id="dlg-proto">自动识别: 粘贴链接后检测</span></div>
+        <textarea class="tarea" id="dlg-urls" placeholder="https://afd.ll264a.xin/api/files/download?name=..."></textarea>
+        <div class="flabel"><span>保存位置</span></div>
+        <select class="tselect" id="dlg-dir"><option value="">默认 (E:\Download)</option></select>
+        <div class="flabel"><span>开始方式</span></div>
+        <select class="tselect" id="dlg-start"><option value="now">立即开始 (多源调度)</option><option value="manual">手动开始</option></select>
+      </div>
+      <div class="dfoot">
+        <button class="btn" id="dlg-cancel" type="button">取消</button>
+        <button class="btn primary" id="dlg-ok" type="button">下载</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
