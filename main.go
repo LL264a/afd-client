@@ -15,7 +15,8 @@ import (
 //go:embed all:frontend/dist
 var assets embed.FS
 
-const appVersion = "v0.2.0"
+// appCtx: Wails 上下文 (事件广播用)。
+
 
 func main() {
 	app, err := NewApp()

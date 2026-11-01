@@ -54,9 +54,10 @@ export namespace engine {
 	}
 	export class NodeView {
 	    name: string;
-	    url: string;
-	    online: boolean;
-	    version: string;
+	    addr: string;
+	    status: string;
+	    id: string;
+	    is_local: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new NodeView(source);
@@ -65,15 +66,35 @@ export namespace engine {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.name = source["name"];
-	        this.url = source["url"];
-	        this.online = source["online"];
-	        this.version = source["version"];
+	        this.addr = source["addr"];
+	        this.status = source["status"];
+	        this.id = source["id"];
+	        this.is_local = source["is_local"];
+	    }
+	}
+	export class SessionView {
+	    mode: string;
+	    base?: string;
+	    user?: string;
+	    error?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new SessionView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.mode = source["mode"];
+	        this.base = source["base"];
+	        this.user = source["user"];
+	        this.error = source["error"];
 	    }
 	}
 	export class TaskView {
 	    id: string;
 	    name: string;
 	    proto: string;
+	    source: string;
 	    path: string;
 	    created: string;
 	    status: string;
@@ -94,6 +115,7 @@ export namespace engine {
 	        this.id = source["id"];
 	        this.name = source["name"];
 	        this.proto = source["proto"];
+	        this.source = source["source"];
 	        this.path = source["path"];
 	        this.created = source["created"];
 	        this.status = source["status"];

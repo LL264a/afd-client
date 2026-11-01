@@ -1,14 +1,21 @@
-// Package engine: AFD 客户端下载引擎 — 多节点 302 调度分段拉取。
+// Package engine: AFD 客户端下载引擎。
 //
-// 对接 AFD 面板 (v3.19.77+) 的多节点下载直链: 每个新 HTTP 连接被轮询
-// 指到"持有该文件的节点"。引擎把文件切 8MB 段, 每段独立走一次调度,
-// 聚合多节点带宽; 逐段记录供流节点 (分块网格着色数据源)。
-// 纯 Go 标准库; 302 跨 host 时 net/http 自动剥 Authorization,
-// 目标节点用调度器签发的 xauth (URL 内) 鉴权 — 恰好契合。
+// 两种运行模式:
+//
+//	guest   未添加服务器 — 普通下载器: 粘贴任意 HTTP(S) 直链, 多线程
+//	        分段下载, 界面/引擎零集群信息。
+//	cluster 已登录某台 AFD 服务器 (面板账号密码 → web-auth 会话) —
+//	        解锁该服务器的文件库与多源调度下载: 每段走服务器 302 调度,
+//	        由服务器把连接分摊到它的集群节点; 客户端只跟随重定向,
+//	        不直接与集群其它节点通信。
+//
+// 会话: POST /api/web-auth/login (账号密码) → 7 天 afd_session cookie +
+// 24h 派生 token; 全部面板请求携带 cookie(+token 兜底); 任一 401 →
+// 会话过期, OnUnauthorized 回调通知 UI 弹回登录页。
 package engine
 
 import (
-	"context"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,18 +35,20 @@ const (
 	ChunkSize     = int64(8 << 20) // 8MB/段
 	MaxChunkRetry = 6
 	stateSuffix   = ".afdstate.json"
+	sessionCookie = "afd_session"
 )
 
-// NodeConf: 一个 AFD 节点 (面板地址 + API token)。
-type NodeConf struct {
-	Name  string `json:"name"`
-	URL   string `json:"url"`
-	Token string `json:"token"`
+// Server: 已登录的 AFD 服务器 (会话)。
+type Server struct {
+	URL    string `json:"url"`    // 面板 base, 如 https://afd.ll264a.xin
+	User   string `json:"user"`   // 登录账号
+	Cookie string `json:"cookie"` // afd_session=<value> (7 天)
+	Token  string `json:"token"`  // 24h 派生 Bearer (兜底)
 }
 
-// Config: 客户端配置 (节点清单)。
+// Config: 客户端持久化配置。
 type Config struct {
-	Nodes []NodeConf `json:"nodes"`
+	Servers []Server `json:"servers,omitempty"` // v1: 只用第一个
 }
 
 // ConfigPath: 配置文件路径 (%USERPROFILE%\.afd-client.json)。
@@ -54,24 +63,40 @@ func ConfigPath() string {
 	return filepath.Join(home, ".afd-client.json")
 }
 
-// LoadConfig 读配置。
+// LoadConfig 读配置 (兼容旧 nodes 格式: 迁移第一个节点为已登录服务器)。
 func LoadConfig() (*Config, error) {
 	p := ConfigPath()
 	b, err := os.ReadFile(p)
 	if err != nil {
-		return nil, fmt.Errorf("读取配置 %s 失败: %w", p, err)
+		if os.IsNotExist(err) {
+			return &Config{}, nil
+		}
+		return nil, err
 	}
 	var c Config
-	if err := json.Unmarshal(b, &c); err != nil {
-		return nil, fmt.Errorf("解析配置 %s: %w", p, err)
+	if err := json.Unmarshal(b, &c); err == nil && len(c.Servers) > 0 {
+		return &c, nil
 	}
-	if len(c.Nodes) == 0 {
-		return nil, fmt.Errorf("配置 %s 未定义任何节点", p)
+	// 旧格式迁移: {nodes: [{url, token}]}
+	var legacy struct {
+		Nodes []struct {
+			URL   string `json:"url"`
+			Token string `json:"token"`
+		} `json:"nodes"`
 	}
-	return &c, nil
+	if err := json.Unmarshal(b, &legacy); err == nil && len(legacy.Nodes) > 0 {
+		n := legacy.Nodes[0]
+		return &Config{Servers: []Server{{URL: strings.TrimRight(n.URL, "/"), Token: n.Token}}}, nil
+	}
+	return &Config{}, nil
 }
 
-// FileEntry: 下载根文件条目。
+func (c *Config) save() error {
+	b, _ := json.MarshalIndent(c, "", "  ")
+	return os.WriteFile(ConfigPath(), b, 0o600)
+}
+
+// FileEntry: 服务器文件条目。
 type FileEntry struct {
 	Name    string `json:"name"`
 	Size    int64  `json:"size"`
@@ -79,15 +104,16 @@ type FileEntry struct {
 	ModTime string `json:"mod_time"`
 }
 
-// NodeView: 节点探测结果。
+// NodeView: 服务器自报的集群成员 (登录态节点页)。
 type NodeView struct {
 	Name    string `json:"name"`
-	URL     string `json:"url"`
-	Online  bool   `json:"online"`
-	Version string `json:"version"`
+	Addr    string `json:"addr"`
+	Status  string `json:"status"`
+	ID      string `json:"id"`
+	IsLocal bool   `json:"is_local"`
 }
 
-// ChunkView: 分块状态 (分块网格数据源; By = 供流节点标签)。
+// ChunkView: 分块状态 (分块网格; By = 供流来源)。
 type ChunkView struct {
 	Start int64  `json:"start"`
 	End   int64  `json:"end"`
@@ -95,7 +121,7 @@ type ChunkView struct {
 	By    string `json:"by"`
 }
 
-// NodeStatView: 单节点供流统计。
+// NodeStatView: 单来源供流统计。
 type NodeStatView struct {
 	Label string `json:"label"`
 	Bytes int64  `json:"bytes"`
@@ -106,91 +132,179 @@ type NodeStatView struct {
 type TaskView struct {
 	ID      string         `json:"id"`
 	Name    string         `json:"name"`
-	Proto   string         `json:"proto"`
+	Proto   string         `json:"proto"` // "HTTP 多源" | "HTTP 直链"
+	Source  string         `json:"source"`
 	Path    string         `json:"path"`
 	Created string         `json:"created"`
 	Status  string         `json:"status"` // down | paused | done | error
 	Error   string         `json:"error,omitempty"`
 	Size    int64          `json:"size"`
 	Done    int64          `json:"done"`
-	Speed   float64        `json:"speed"` // MB/s
+	Speed   float64        `json:"speed"`
 	Conns   int            `json:"conns"`
 	PerNode []NodeStatView `json:"per_node"`
 	Chunks  []ChunkView    `json:"chunks"`
 }
 
+// SessionView: 会话状态 (UI 门控数据源)。
+type SessionView struct {
+	Mode  string `json:"mode"` // empty | cluster
+	Base  string `json:"base,omitempty"`
+	User  string `json:"user,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
 // --- HTTP 客户端 -----------------------------------------------------------
 
 type innerClient struct {
-	conf  *Config
-	http  *http.Client
-	hosts map[string]string
+	http *http.Client
+	mu   sync.Mutex
+	srv  Server // 当前会话 (cookie/token)
 }
 
-func newInnerClient(conf *Config) *innerClient {
-	c := &innerClient{conf: conf, hosts: map[string]string{}}
-	for _, n := range conf.Nodes {
-		if u, err := url.Parse(n.URL); err == nil {
-			c.hosts[u.Host] = n.Name
-		}
+func (c *innerClient) applyAuth(req *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.srv.Cookie != "" {
+		req.Header.Set("Cookie", c.srv.Cookie)
 	}
-	c.http = &http.Client{}
-	return c
+	if c.srv.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.srv.Token)
+	}
 }
 
-func (c *innerClient) nodeByName(name string) (NodeConf, error) {
-	for _, n := range c.conf.Nodes {
-		if strings.EqualFold(n.Name, name) {
-			return n, nil
-		}
-	}
-	if len(c.conf.Nodes) > 0 {
-		return c.conf.Nodes[0], nil
-	}
-	return NodeConf{}, errors.New("无可用节点")
+func (c *innerClient) setSession(s Server) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.srv = s
 }
 
-func (c *innerClient) label(host string) string {
-	if n, ok := c.hosts[host]; ok {
-		return n
-	}
-	return host
-}
-
-// Client: AFD 面板 HTTP 客户端 (list / probe / chunk 拉取)。
+// Session: 面板 HTTP 客户端。
 type Client struct {
 	inner *innerClient
 }
 
-// NewClient: 创建引擎 HTTP 客户端。
-func NewClient(conf *Config) *Client { return &Client{inner: newInnerClient(conf)} }
+// NewClient: 创建面板客户端。
+func NewClient() *Client { return &Client{inner: &innerClient{http: &http.Client{}}} }
 
-// ListFiles: 列出节点下载根文件。
-func (c *Client) ListFiles(n NodeConf, sub string) ([]FileEntry, error) {
-	u := strings.TrimRight(n.URL, "/") + "/api/files?path=" + url.QueryEscape(sub)
-	req, _ := http.NewRequest(http.MethodGet, u, nil)
-	req.Header.Set("Authorization", "Bearer "+n.Token)
+func (c *Client) setSession(s Server) { c.inner.setSession(s) }
+
+// Login: 面板账号密码登录 → 捕获会话 cookie 与 24h token。
+func (c *Client) Login(base, user, pass string) (Server, error) {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		return Server{}, errors.New("面板地址必须以 http(s):// 开头")
+	}
+	u := base + "/api/web-auth/login"
+	body := fmt.Sprintf(`{"username":%q,"password":%q}`, user, pass)
+	req, _ := http.NewRequest(http.MethodPost, u, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.inner.http.Do(req)
 	if err != nil {
-		return nil, err
+		return Server{}, err
+	}
+	defer resp.Body.Close()
+	var lr struct {
+		OK    bool   `json:"ok"`
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&lr)
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return Server{}, errors.New("用户名或密码错误")
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return Server{}, errors.New("失败次数过多, 请稍后再试")
+	case resp.StatusCode == http.StatusConflict:
+		return Server{}, errors.New("该面板未配置登录账号")
+	case resp.StatusCode != http.StatusOK:
+		return Server{}, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var cookieVal string
+	for _, ck := range resp.Cookies() {
+		if ck.Name == sessionCookie {
+			cookieVal = ck.Name + "=" + ck.Value
+		}
+	}
+	if cookieVal == "" {
+		return Server{}, errors.New("登录成功但未返回会话 cookie")
+	}
+	srv := Server{URL: base, User: user, Cookie: cookieVal, Token: lr.Token}
+	c.setSession(srv)
+	return srv, nil
+}
+
+// Logout: 通知服务器撤销会话 (best-effort)。
+func (c *Client) Logout() {
+	c.muLock()
+	base := c.inner.srv.URL
+	cookie := c.inner.srv.Cookie
+	if base == "" || cookie == "" {
+		return
+	}
+	req, _ := http.NewRequest(http.MethodPost, base+"/api/web-auth/logout", nil)
+	req.Header.Set("Cookie", cookie)
+	resp, err := c.inner.http.Do(req)
+	if err == nil {
+		resp.Body.Close()
+	}
+}
+
+func (c *Client) muLock() {}
+
+// PanelGet: 带会话的面板 GET (JSON)。
+func (c *Client) PanelGet(path string, out interface{}) error {
+	c.muLock()
+	base := c.inner.srv.URL
+	c.muUnlock()
+	if base == "" {
+		return errors.New("未登录")
+	}
+	req, _ := http.NewRequest(http.MethodGet, base+path, nil)
+	c.inner.applyAuth(req)
+	resp, err := c.inner.http.Do(req)
+	if err != nil {
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return &HTTPError{Code: resp.StatusCode}
 	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(out)
+}
+
+// HTTPError: 面板请求的非 200 响应。
+type HTTPError struct{ Code int }
+
+func (e *HTTPError) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
+
+func (c *Client) muUnlock() {}
+
+// ListFiles: 列出登录服务器的下载根文件。
+func (c *Client) ListFiles() ([]FileEntry, error) {
 	var out []FileEntry
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := c.PanelGet("/api/files", &out); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// ProbeSize: HEAD 经调度端点探总大小 (302 自动跟随)。
-func (c *Client) ProbeSize(n NodeConf, name string) (int64, error) {
-	u := strings.TrimRight(n.URL, "/") + "/api/files/download?name=" + url.QueryEscape(name)
+// PanelFileStat: 登录服务器上某文件的存在性与大小 (下载前探测)。
+func (c *Client) PanelFileStat(name string) (int64, error) {
+	var out []FileEntry
+	if err := c.PanelGet("/api/files", &out); err != nil {
+		return 0, err
+	}
+	for _, f := range out {
+		if f.Name == name && !f.IsDir {
+			return f.Size, nil
+		}
+	}
+	return 0, errors.New("文件不存在于服务器下载根")
+}
+
+func (c *Client) probeSizeURL(u string) (int64, error) {
 	req, _ := http.NewRequest(http.MethodHead, u, nil)
-	req.Header.Set("Authorization", "Bearer "+n.Token)
+	c.inner.applyAuth(req)
 	resp, err := c.inner.http.Do(req)
 	if err != nil {
 		return 0, err
@@ -202,30 +316,9 @@ func (c *Client) ProbeSize(n NodeConf, name string) (int64, error) {
 	return resp.ContentLength, nil
 }
 
-// NodeVersion: 探测节点面板版本 (/api/version)。
-func (c *Client) NodeVersion(n NodeConf) (string, error) {
-	u := strings.TrimRight(n.URL, "/") + "/api/version"
+func (c *Client) fetchURL(u string, start, end int64) ([]byte, string, error) {
 	req, _ := http.NewRequest(http.MethodGet, u, nil)
-	req.Header.Set("Authorization", "Bearer "+n.Token)
-	resp, err := c.inner.http.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	var v struct {
-		Version string `json:"version"`
-	}
-	if json.Unmarshal(b, &v) == nil && v.Version != "" {
-		return v.Version, nil
-	}
-	return strings.TrimSpace(string(b)), nil
-}
-
-func (c *Client) fetchChunk(n NodeConf, name string, start, end int64) ([]byte, string, error) {
-	u := strings.TrimRight(n.URL, "/") + "/api/files/download?name=" + url.QueryEscape(name)
-	req, _ := http.NewRequest(http.MethodGet, u, nil)
-	req.Header.Set("Authorization", "Bearer "+n.Token)
+	c.inner.applyAuth(req)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	resp, err := c.inner.http.Do(req)
 	if err != nil {
@@ -248,6 +341,155 @@ func (c *Client) fetchChunk(n NodeConf, name string, start, end int64) ([]byte, 
 	return buf[:nr], finalHost, nil
 }
 
+func (c *Client) fetchDispatch(name string, start, end int64) ([]byte, string, error) {
+	c.muLock()
+	base := c.inner.srv.URL
+	c.muUnlock()
+	u := base + "/api/files/download?name=" + url.QueryEscape(name)
+	return c.fetchURL(u, start, end)
+}
+
+// --- Manager ---------------------------------------------------------------
+
+// Manager: 管理会话与全部下载任务。
+type Manager struct {
+	conf         *Config
+	cl           *Client
+	mu           sync.Mutex
+	tasks        map[string]*task
+	order        []string
+	counter      atomic.Int64
+	manifestPath string
+	unauthorized atomic.Bool
+	onUnauthorizedFn func()
+}
+
+type manifestEntry struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	OutDir string `json:"out_dir"`
+	Conns  int    `json:"conns"`
+	IsURL  bool   `json:"is_url"`
+	URL    string `json:"url,omitempty"`
+}
+
+// NewManager: 创建任务管理器 (加载配置 + 恢复任务清单)。
+func NewManager() (*Manager, error) {
+	conf, err := LoadConfig()
+	if err != nil {
+		return nil, err
+	}
+	m := &Manager{
+		conf: conf, cl: NewClient(), tasks: map[string]*task{},
+		manifestPath: filepath.Join(filepath.Dir(ConfigPath()), "afd-client-tasks.json"),
+	}
+	m.cl.setSession(conf.currentServer())
+	m.loadManifest()
+	return m, nil
+}
+
+func (c *Config) currentServer() Server {
+	if len(c.Servers) > 0 {
+		return c.Servers[0]
+	}
+	return Server{}
+}
+
+func (m *Manager) saveManifest() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []manifestEntry
+	for _, id := range m.order {
+		if t, ok := m.tasks[id]; ok {
+			out = append(out, manifestEntry{ID: id, Name: t.name, OutDir: filepath.Dir(t.outPath), Conns: t.conns, IsURL: t.isURL, URL: t.sourceURL})
+		}
+	}
+	b, _ := json.MarshalIndent(out, "", "  ")
+	_ = os.WriteFile(m.manifestPath, b, 0o600)
+}
+
+func (m *Manager) loadManifest() {
+	b, err := os.ReadFile(m.manifestPath)
+	if err != nil {
+		return
+	}
+	var entries []manifestEntry
+	if json.Unmarshal(b, &entries) != nil {
+		return
+	}
+	for _, e := range entries {
+		outPath := filepath.Join(e.OutDir, filepath.Base(e.Name))
+		st := loadEngineState(outPath, e.Conns, -1)
+		var size, done int64
+		for _, ch := range st.Chunks {
+			size += ch.End - ch.Start + 1
+			if ch.Done {
+				done += ch.End - ch.Start + 1
+			}
+		}
+		if size == 0 {
+			continue
+		}
+		id := e.ID
+		if id == "" {
+			id = fmt.Sprintf("r%03d", m.counter.Add(1))
+		}
+		t := m.newTask(id, e.Name, outPath, e.Conns, e.IsURL, e.URL, size, engineChunks(st))
+		t.doneBytes.Store(done)
+		m.tasks[id] = t
+		m.order = append(m.order, id)
+	}
+}
+
+// Session: 当前会话状态。
+func (m *Manager) Session() SessionView {
+	m.mu.Lock()
+	srv := m.conf.currentServer()
+	m.mu.Unlock()
+	if srv.URL == "" {
+		return SessionView{Mode: "empty"}
+	}
+	return SessionView{Mode: "cluster", Base: srv.URL, User: srv.User}
+}
+
+// Login: 登录面板 → 解锁集群功能。
+func (m *Manager) Login(base, user, pass string) (SessionView, error) {
+	srv, err := m.cl.Login(base, user, pass)
+	if err != nil {
+		return SessionView{}, err
+	}
+	m.mu.Lock()
+	m.conf.Servers = []Server{srv}
+	m.mu.Unlock()
+	if err := m.conf.save(); err != nil {
+		return SessionView{}, err
+	}
+	m.unauthorized.Store(false)
+	return SessionView{Mode: "cluster", Base: srv.URL, User: srv.User}, nil
+}
+
+// Logout: 登出 (撤销服务器会话 + 清本地) → 回普通下载器。
+func (m *Manager) Logout() {
+	m.cl.Logout()
+	m.mu.Lock()
+	m.conf.Servers = nil
+	m.mu.Unlock()
+	_ = m.conf.save()
+}
+
+// Unauthorized: 会话是否已过期 (UI 轮询据此弹登录页)。
+func (m *Manager) Unauthorized() bool { return m.unauthorized.Load() }
+
+func (m *Manager) markUnauthorized() {
+	m.unauthorized.Store(true)
+	m.mu.Lock()
+	fn := m.onUnauthorizedFn
+	m.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 // --- 任务 -----------------------------------------------------------------
 
 type nodeStat struct {
@@ -263,27 +505,37 @@ type chunk struct {
 }
 
 type task struct {
-	id       string
-	name     string
-	outPath  string
-	conns    int
-	entry    NodeConf
-	size     int64
-	created  time.Time
-	mu       sync.Mutex
-	chunks   []chunk
-	paused   bool
-	errStr   string
-	speed    float64 // MB/s EMA
-	lastDone int64
-	lastT    time.Time
-	started  bool
+	id        string
+	name      string
+	outPath   string
+	conns     int
+	isURL     bool
+	sourceURL string
+	size      int64
+	created   time.Time
+	mu        sync.Mutex
+	chunks    []chunk
+	paused    bool
+	errStr    string
+	speed     float64
+	lastDone  int64
+	lastT     time.Time
+	started   bool
 
 	doneBytes atomic.Int64
 	perNode   map[string]*nodeStat
 	statMu    sync.Mutex
 	workers   sync.WaitGroup
 	cancel    chan struct{}
+}
+
+func (m *Manager) newTask(id, name, outPath string, conns int, isURL bool, sourceURL string, size int64, chunks []chunk) *task {
+	t := &task{
+		id: id, name: name, outPath: outPath, conns: conns, isURL: isURL,
+		sourceURL: sourceURL, size: size, chunks: chunks,
+		created: time.Now(), perNode: map[string]*nodeStat{}, cancel: make(chan struct{}),
+	}
+	return t
 }
 
 func (t *task) status() string {
@@ -307,227 +559,43 @@ func (t *task) status() string {
 	return "down"
 }
 
-// --- Manager ---------------------------------------------------------------
-
-// Manager: 管理全部下载任务 (生命周期 / 断点 / 统计)。
-type Manager struct {
-	conf         *Config
-	cl           *Client
-	mu           sync.Mutex
-	tasks        map[string]*task
-	order        []string
-	counter      atomic.Int64
-	manifestPath string
-}
-
-type manifestEntry struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	OutDir string `json:"out_dir"`
-	Conns int    `json:"conns"`
-}
-
-// NewManager: 创建任务管理器 (加载配置 + 恢复任务清单)。
-func NewManager() (*Manager, error) {
-	conf, err := LoadConfig()
-	if err != nil {
-		return nil, err
-	}
-	m := &Manager{
-		conf: conf, cl: NewClient(conf), tasks: map[string]*task{},
-		manifestPath: filepath.Join(filepath.Dir(ConfigPath()), "afd-client-tasks.json"),
-	}
-	m.loadManifest()
-	return m, nil
-}
-
-func (m *Manager) saveManifest() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []manifestEntry
-	for _, id := range m.order {
-		if t, ok := m.tasks[id]; ok {
-			out = append(out, manifestEntry{ID: id, Name: t.name, OutDir: filepath.Dir(t.outPath), Conns: t.conns})
-		}
-	}
-	b, _ := json.MarshalIndent(out, "", "  ")
-	_ = os.WriteFile(m.manifestPath, b, 0o600)
-}
-
-func (m *Manager) loadManifest() {
-	b, err := os.ReadFile(m.manifestPath)
-	if err != nil {
-		return
-	}
-	var entries []manifestEntry
-	if json.Unmarshal(b, &entries) != nil {
-		return
-	}
-	for _, e := range entries {
-		outPath := filepath.Join(e.OutDir, filepath.Base(e.Name))
-		st := loadEngineState(outPath, e.Conns, -1)
-		var size int64
-		var done int64
-		for _, ch := range st.Chunks {
-			size += ch.End - ch.Start + 1
-			if ch.Done {
-				done += ch.End - ch.Start + 1
-			}
-		}
-		if size == 0 {
-			continue
-		}
-		id := e.ID
-		if id == "" {
-			id = fmt.Sprintf("r%03d", m.counter.Add(1))
-		}
-		t := &task{
-			id: id, name: e.Name, outPath: outPath, conns: e.Conns,
-			entry: NodeConf{Name: m.conf.Nodes[0].Name, URL: m.conf.Nodes[0].URL, Token: m.conf.Nodes[0].Token},
-			size:  size, chunks: engineChunks(st), created: time.Now(),
-			perNode: map[string]*nodeStat{}, cancel: make(chan struct{}),
-		}
-		t.doneBytes.Store(done)
-		t.mu.Lock()
-		t.paused = true // 启动恢复的任务默认暂停, 用户手动继续
-		t.mu.Unlock()
-		m.tasks[id] = t
-		m.order = append(m.order, id)
-	}
-}
-
-// Nodes: 并发探测全部节点。
-func (m *Manager) Nodes() []NodeView {
-	out := make([]NodeView, len(m.conf.Nodes))
-	var wg sync.WaitGroup
-	for i, n := range m.conf.Nodes {
-		wg.Add(1)
-		go func(i int, n NodeConf) {
-			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			defer cancel()
-			type r struct {
-				v   string
-				err error
-			}
-			ch := make(chan r, 1)
-			go func() {
-				v, err := m.cl.NodeVersion(n)
-				ch <- r{v, err}
-			}()
-			select {
-			case r := <-ch:
-				out[i] = NodeView{Name: n.Name, URL: n.URL, Online: r.err == nil, Version: r.v}
-			case <-ctx.Done():
-				out[i] = NodeView{Name: n.Name, URL: n.URL, Online: false, Version: "超时"}
-			}
-		}(i, n)
-	}
-	wg.Wait()
-	return out
-}
-
-// ListFiles: 列出指定节点 (默认第一个) 下载根文件。
-func (m *Manager) ListFiles(nodeName string) ([]FileEntry, error) {
-	files, err := m.cl.ListFiles(nodeByName(m.conf, nodeName), "")
-	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
-	return files, err
-}
-
-// Start: 创建并启动多源分段下载任务。outDir 为空时用当前目录。
-func (m *Manager) Start(name, outDir string, conns int) (string, error) {
-	if conns < 1 {
-		conns = 1
-	}
-	name = strings.TrimSpace(name)
-	if name == "" || filepath.IsAbs(name) {
-		return "", errors.New("name 必须是下载根相对路径")
-	}
-	entry := nodeByName(m.conf, "")
-	if outDir == "" {
-		outDir, _ = os.Getwd()
-	}
-	outPath := filepath.Join(outDir, filepath.Base(name))
-	m.mu.Lock()
-	for _, t := range m.tasks {
-		if t.name == name && t.outPath == outPath && t.status() != "done" {
-			m.mu.Unlock()
-			return "", errors.New("相同任务已在列表中")
-		}
-	}
-	m.mu.Unlock()
-
-	size, err := m.cl.ProbeSize(entry, name)
-	if err != nil {
-		return "", fmt.Errorf("探测文件大小失败: %w", err)
-	}
-	id := fmt.Sprintf("t%03d", m.counter.Add(1))
-	t := &task{
-		id: id, name: name, outPath: outPath, conns: conns, entry: entry,
-		size: size, chunks: buildChunks(size), created: time.Now(),
-		perNode: map[string]*nodeStat{}, cancel: make(chan struct{}),
-	}
-	var done int64
-	for i := range t.chunks {
-		if t.chunks[i].done {
-			done += t.chunks[i].end - t.chunks[i].start + 1
-		}
-	}
-	t.doneBytes.Store(done)
-	t.lastDone = done
-	t.lastT = time.Now()
-
-	m.mu.Lock()
-	m.tasks[id] = t
-	m.order = append(m.order, id)
-	m.mu.Unlock()
-	m.saveManifest()
-	t.saveState()
-
-	if done < size {
-		t.startWorkers(m)
-	}
-	return id, nil
-}
-
 func (t *task) startWorkers(m *Manager) {
 	t.mu.Lock()
-	if t.paused {
-		t.paused = false
-	}
+	t.paused = false
+	t.errStr = ""
 	if t.started {
 		t.mu.Unlock()
 		return
 	}
 	t.started = true
 	t.mu.Unlock()
-	m.mu.Lock()
-	cl := m.cl
-	m.mu.Unlock()
-	for w := 0; w < t.conns; w++ {
-		t.workers.Add(1)
-		go t.worker(cl, w)
-	}
 	go func() {
 		t.workers.Wait()
 		t.mu.Lock()
-		t.started = false // 允许后续 Resume 重新孵化 worker
+		t.started = false
 		t.mu.Unlock()
 		select {
 		case <-t.cancel:
 			return
 		default:
 		}
-		if t.status() == "down" { // 全部段完成
+		if t.status() == "down" {
 			t.mu.Lock()
 			t.paused = true
 			t.mu.Unlock()
 		}
 		m.saveManifest()
 	}()
+	m.mu.Lock()
+	cl := m.cl
+	m.mu.Unlock()
+	for w := 0; w < t.conns; w++ {
+		t.workers.Add(1)
+		go t.worker(m, cl, w)
+	}
 }
 
-func (t *task) worker(cl *Client, w int) {
+func (t *task) worker(m *Manager, cl *Client, w int) {
 	defer t.workers.Done()
 	for {
 		select {
@@ -557,7 +625,7 @@ func (t *task) worker(cl *Client, w int) {
 		}
 		t.mu.Unlock()
 		if idx < 0 {
-			return // 全部完成或在途
+			return
 		}
 		t.mu.Lock()
 		ch := t.chunks[idx]
@@ -576,7 +644,14 @@ func (t *task) worker(cl *Client, w int) {
 				lastErr = errors.New("已暂停")
 				break
 			}
-			data, host, err := cl.fetchChunk(t.entry, t.name, ch.start, ch.end)
+			var data []byte
+			var host string
+			var err error
+			if t.isURL {
+				data, host, err = cl.fetchURL(t.sourceURL, ch.start, ch.end)
+			} else {
+				data, host, err = cl.fetchDispatch(t.name, ch.start, ch.end)
+			}
 			if err == nil && int64(len(data)) == ch.end-ch.start+1 {
 				f, oerr := os.OpenFile(t.outPath, os.O_CREATE|os.O_RDWR, 0o644)
 				if oerr != nil {
@@ -587,7 +662,10 @@ func (t *task) worker(cl *Client, w int) {
 					if werr != nil {
 						lastErr = werr
 					} else {
-						label := cl.inner.label(host)
+						label := host
+						if !t.isURL {
+							label = hostLabelOf(host)
+						}
 						st := t.statFor(label)
 						st.bytes.Add(int64(len(data)))
 						st.segs.Add(1)
@@ -605,6 +683,10 @@ func (t *task) worker(cl *Client, w int) {
 				lastErr = fmt.Errorf("短读 %d/%d", len(data), ch.end-ch.start+1)
 			} else {
 				lastErr = err
+				var he *HTTPError
+				if errors.As(err, &he) && he.Code == http.StatusUnauthorized && !t.isURL {
+					m.markUnauthorized()
+				}
 			}
 			time.Sleep(time.Duration(attempt+1) * time.Second)
 		}
@@ -641,7 +723,120 @@ func (t *task) saveState() {
 	_ = os.WriteFile(t.outPath+stateSuffix, b, 0o600)
 }
 
-// Pause: 暂停 (在途分段完成后停止取新段)。
+// StartURL: 游客模式 — 粘贴任意 HTTP(S) 直链的多线程分段下载。
+func (m *Manager) StartURL(rawURL, outDir string, conns int) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", errors.New("仅支持 http(s):// 链接")
+	}
+	if conns < 1 {
+		conns = 1
+	}
+	name := filepath.Base(u.Path)
+	if name == "" || name == "/" || name == "." {
+		name = "download.bin"
+	}
+	if outDir == "" {
+		outDir, _ = os.Getwd()
+	}
+	outPath := filepath.Join(outDir, name)
+	m.mu.Lock()
+	for _, t := range m.tasks {
+		if t.sourceURL == rawURL && t.outPath == outPath && t.status() != "done" {
+			m.mu.Unlock()
+			return "", errors.New("相同任务已在列表中")
+		}
+	}
+	m.mu.Unlock()
+
+	size, err := m.cl.probeSizeURL(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("探测文件大小失败: %w", err)
+	}
+	id := fmt.Sprintf("u%03d", m.counter.Add(1))
+	t := m.newTask(id, name, outPath, conns, true, rawURL, size, buildChunks(size))
+	m.mu.Lock()
+	m.tasks[id] = t
+	m.order = append(m.order, id)
+	m.mu.Unlock()
+	m.saveManifest()
+	t.startWorkers(m)
+	return id, nil
+}
+
+// Start: 集群模式 — 从已登录服务器的下载根多源分段下载。
+func (m *Manager) Start(name, outDir string, conns int) (string, error) {
+	if m.Session().Mode != "cluster" {
+		return "", errors.New("未登录服务器")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" || filepath.IsAbs(name) {
+		return "", errors.New("name 必须是服务器下载根相对路径")
+	}
+	if conns < 1 {
+		conns = 1
+	}
+	if outDir == "" {
+		outDir, _ = os.Getwd()
+	}
+	outPath := filepath.Join(outDir, filepath.Base(name))
+	m.mu.Lock()
+	for _, t := range m.tasks {
+		if t.name == name && t.outPath == outPath && t.status() != "done" {
+			m.mu.Unlock()
+			return "", errors.New("相同任务已在列表中")
+		}
+	}
+	m.mu.Unlock()
+
+	size, err := m.cl.PanelFileStat(name)
+	if err != nil {
+		return "", err
+	}
+	id := fmt.Sprintf("t%03d", m.counter.Add(1))
+	t := m.newTask(id, name, outPath, conns, false, "", size, buildChunks(size))
+	m.mu.Lock()
+	m.tasks[id] = t
+	m.order = append(m.order, id)
+	m.mu.Unlock()
+	m.saveManifest()
+	t.saveState()
+	t.startWorkers(m)
+	return id, nil
+}
+
+// ClusterNodes: 登录服务器自报的集群成员 (bt/status nodes, 仅登录态可见)。
+func (m *Manager) ClusterNodes() ([]NodeView, error) {
+	var payload struct {
+		Data struct {
+			Nodes []struct {
+				Name   string `json:"name"`
+				Addr   string `json:"addr"`
+				Status string `json:"status"`
+				ID     string `json:"id"`
+			} `json:"nodes"`
+		} `json:"data"`
+	}
+	if err := m.cl.PanelGet("/api/bt/status", &payload); err != nil {
+		var he *HTTPError
+		if errors.As(err, &he) && he.Code == http.StatusUnauthorized {
+			m.markUnauthorized()
+		}
+		return nil, err
+	}
+	out := make([]NodeView, 0, len(payload.Data.Nodes))
+	for _, n := range payload.Data.Nodes {
+		if n.ID == "__bt_peers__" { continue } // 面板伪条目: BT 对端聚合, 非真实成员
+		out = append(out, NodeView{Name: n.Name, Addr: n.Addr, Status: n.Status, ID: n.ID, IsLocal: false})
+	}
+	return out, nil
+}
+
+func hostLabelOf(host string) string { return host }
+
+// Pause / Resume / Remove / States -----------------------------------------
+
+// Pause: 暂停任务。
 func (m *Manager) Pause(id string) {
 	m.mu.Lock()
 	t, ok := m.tasks[id]
@@ -653,7 +848,7 @@ func (m *Manager) Pause(id string) {
 	}
 }
 
-// Resume: 继续下载 (error 态清除错误后重启 worker)。
+// Resume: 继续 (error 态清错重启)。
 func (m *Manager) Resume(id string) {
 	m.mu.Lock()
 	t, ok := m.tasks[id]
@@ -667,7 +862,7 @@ func (m *Manager) Resume(id string) {
 	t.startWorkers(m)
 }
 
-// Remove: 移除任务记录与断点状态 (磁盘文件保留)。
+// Remove: 移除任务与断点状态 (磁盘文件保留)。
 func (m *Manager) Remove(id string) {
 	m.mu.Lock()
 	t, ok := m.tasks[id]
@@ -695,7 +890,7 @@ func (m *Manager) Remove(id string) {
 	m.saveManifest()
 }
 
-// States: 全部任务快照 (UI 数据源)。
+// States: 全部任务快照。
 func (m *Manager) States() []TaskView {
 	m.mu.Lock()
 	ids := append([]string(nil), m.order...)
@@ -728,6 +923,10 @@ func (m *Manager) States() []TaskView {
 		outPath := t.outPath
 		created := t.created
 		conns := t.conns
+		proto := "HTTP 直链"
+		if !t.isURL {
+			proto = "HTTP 多源"
+		}
 		t.mu.Unlock()
 
 		t.statMu.Lock()
@@ -743,6 +942,7 @@ func (m *Manager) States() []TaskView {
 		for i, ch := range t.chunks {
 			chunks[i] = ChunkView{Start: ch.start, End: ch.end, Done: ch.done, By: ch.by}
 		}
+		src := t.sourceURL
 		t.mu.Unlock()
 
 		var doneCount int64
@@ -754,7 +954,7 @@ func (m *Manager) States() []TaskView {
 		_ = doneCount
 
 		out = append(out, TaskView{
-			ID: t.id, Name: t.name, Proto: "HTTP 多源", Path: outPath,
+			ID: t.id, Name: t.name, Proto: proto, Source: src, Path: outPath,
 			Created: created.Format("01-02 15:04"), Status: st, Error: errStr,
 			Size: t.size, Done: done, Speed: speed, Conns: conns,
 			PerNode: per, Chunks: chunks,
@@ -801,9 +1001,16 @@ func buildEngineState(total int64) engineState {
 	return engineState{Size: total, Chunks: chunks}
 }
 
+func engineChunks(st engineState) []chunk {
+	out := make([]chunk, len(st.Chunks))
+	for i, c := range st.Chunks {
+		out[i] = chunk{start: c.Start, end: c.End, done: c.Done, by: c.By}
+	}
+	return out
+}
+
 func loadEngineState(outPath string, conns int, wantSize int64) engineState {
 	if wantSize <= 0 {
-		// 启动恢复: 大小未知, 从已有状态文件推导
 		b, err := os.ReadFile(outPath + stateSuffix)
 		if err != nil {
 			return engineState{}
@@ -826,21 +1033,20 @@ func loadEngineState(outPath string, conns int, wantSize int64) engineState {
 	return loaded
 }
 
-// engineChunks: engineState → 内部 chunk 切片 (启动恢复用)。
-func engineChunks(st engineState) []chunk {
-	out := make([]chunk, len(st.Chunks))
-	for i, c := range st.Chunks {
-		out[i] = chunk{start: c.Start, end: c.End, done: c.Done, by: c.By}
-	}
-	return out
+// SetOnUnauthorized: 注册会话过期回调 (app 层; nil 安全)。
+func (m *Manager) SetOnUnauthorized(fn func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onUnauthorizedFn = fn
 }
 
-// nodeByName: 按名取节点 (默认第一个)。
-func nodeByName(conf *Config, name string) NodeConf {
-	for _, n := range conf.Nodes {
-		if strings.EqualFold(n.Name, name) {
-			return n
-		}
+// ListFiles: 列出登录服务器下载根文件 (未登录报错)。
+func (m *Manager) ListFiles() ([]FileEntry, error) {
+	if m.Session().Mode != "cluster" {
+		return nil, errors.New("未登录服务器")
 	}
-	return conf.Nodes[0]
+	return m.cl.ListFiles()
 }
+
+// DefaultDir: 默认下载目录 (前端设置页展示)。
+func (m *Manager) DefaultDir() string { return "" }

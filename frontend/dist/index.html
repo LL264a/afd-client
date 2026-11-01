@@ -11,6 +11,7 @@
     <div class="logo">A</div>
     <span class="tname">AFD 客户端</span>
     <span class="ver" id="app-ver">v0.2.0</span>
+    <span class="pill" id="mode-badge"></span>
     <span class="spacer"></span>
     <span class="pill" id="global-speed"><span class="dot ok-dot"></span><span id="gs-text">0.0 MB/s</span></span>
   </div>
@@ -23,16 +24,37 @@
       <div class="foot">
         <div class="nodedot"><span class="dot" id="dot-sz"></span><span id="foot-sz">SZ · 探测中</span></div>
         <div class="nodedot"><span class="dot" id="dot-hk"></span><span id="foot-hk">HK · 探测中</span></div>
-        <div class="nodedot"><span class="ico-sm">⇄</span>多源调度 已启用</div>
+        <div class="nodedot" id="foot-dispatch" hidden><span class="ico-sm">⇄</span>多源调度 已启用</div>
       </div>
     </div>
-    <div class="main">
+    
+      <div id="view-login">
+        <div style="display:grid;place-items:center;padding:60px 0 20px">
+          <div style="width:56px;height:56px;border-radius:14px;background:var(--brand);color:#fff;display:grid;place-items:center;font-weight:600;font-size:24px;font-family:inherit">A</div>
+          <h2 style="margin-top:14px;font-weight:600">登录 AFD 服务器</h2>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px">解锁文件管理 · 多源下载 · 集群节点</div>
+        </div>
+        <div class="card" style="max-width:380px;margin:0 auto">
+          <div class="flabel" style="margin-top:0"><span>服务器地址</span></div>
+          <input class="tinput" id="login-base" placeholder="https://your-afd-server.com" spellcheck="false">
+          <div class="flabel"><span>账号</span></div>
+          <input class="tinput" id="login-user" placeholder="面板登录账号" autocomplete="username">
+          <div class="flabel"><span>密码</span></div>
+          <input class="tinput" id="login-pass" type="password" placeholder="面板登录密码" autocomplete="current-password">
+          <div id="login-err" style="color:var(--danger);font-size:11px;margin-top:8px;min-height:14px"></div>
+          <button class="btn primary" id="login-go" style="width:100%;justify-content:center;padding:9px" type="button">登 录</button>
+        </div>
+        <div style="text-align:center;margin-top:14px">
+          <button class="backbtn" id="btn-guest" type="button">暂不登录, 先用普通下载器 ›</button>
+        </div>
+      </div>
+      <div class="main" id="main-area">
       <div class="toast" id="toast"><span id="toast-text"></span></div>
 
       <div id="view-dl">
         <div class="viewhead">
           <h2>下载</h2>
-          <span class="pill"><span class="dot ok-dot"></span>多源调度 · <span id="hdr-nodes">0</span> 节点在线</span>
+          <span class="pill" id="hdr-dispatch" hidden><span class="dot ok-dot"></span>多源调度 · <span id="hdr-nodes">0</span> 节点在线</span>
           <span class="spacer"></span>
           <button class="btn primary" id="btn-new"><span class="ico">＋</span>新建任务</button>
         </div>
