@@ -17,7 +17,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.2.0"
+const appVersion = "v0.4.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -126,3 +126,6 @@ var _ = errors.New // keep import when unused branches compiled out
 
 // DefaultDir: 默认下载目录 (前端设置/对话框展示)。
 func (a *App) DefaultDir() string { return defaultDownloadDir() }
+
+// RememberedURL: 上次用过的服务器地址 (登录页预填; 不是凭据)。
+func (a *App) RememberedURL() string { return a.manager.RememberedURL() }

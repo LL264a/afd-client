@@ -10,7 +10,6 @@ const App = window.go.main.App;
 const GB = 1 << 30, MB = 1 << 20;
 
 let session = { mode: "empty" };  // SessionView
-let nodes = [];                   // 登录态: 服务器自报集群成员
 let files = [];                   // 登录态: 服务器文件库
 let tasks = [];                   // 任务快照 (轮询)
 let curView = "dl";
@@ -23,6 +22,7 @@ const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
 const esc = (s) => { const d = document.createElement("div"); d.textContent = s == null ? "" : String(s); return d.innerHTML; };
 const fmtSize = (b) => b >= GB ? (b / GB).toFixed(2) + " GB" : b >= MB ? (b / MB).toFixed(0) + " MB" : b + " B";
+const fmtEta = (sec) => { if (!isFinite(sec) || sec < 0) return "--"; const m = Math.floor(sec / 60), s = Math.round(sec % 60); return m + " 分 " + s + " 秒"; };
 const hostLabel = (u) => { try { const h = new URL(u).host; return h; } catch (e) { return u || "?"; } };
 
 let toastTimer = null;
@@ -36,8 +36,8 @@ function toast(msg) {
 // ---- 视图门控 ----
 function applyMode() {
   const cluster = session.mode === "cluster";
-  // 侧栏: 游客隐藏文件库/节点 ([hidden] CSS 规则兜底)
-  $$('[data-view="lib"], [data-view="nodes"]').forEach(b => { b.hidden = !cluster; });
+  // 侧栏: 游客隐藏文件库 (全局节点页已移除 — 节点只属于任务)
+  $$('[data-view="lib"]').forEach(b => { b.hidden = !cluster; });
   // 标题栏模式徽章
   const badge = $("#mode-badge");
   if (cluster) {
@@ -48,11 +48,19 @@ function applyMode() {
   // 多源调度相关静态元素: 仅登录态显示
   const hd = $("#hdr-dispatch"); if (hd) hd.hidden = !cluster;
   const fd = $("#foot-dispatch"); if (fd) fd.hidden = !cluster;
+  const ms = $("#set-multisrc"); if (ms) ms.hidden = !cluster;
+  const ns = $("#set-nodes-sec"); if (ns) ns.hidden = !cluster;
+  // 新建任务对话框的"开始方式"文案
+  const so = $("#dlg-start");
+  if (so && so.options && so.options[0]) {
+    so.options[0].textContent = cluster ? "立即开始 (多源调度)" : "立即开始";
+  }
   // 主视图: 未登录 → 登录页
   $("#view-login").hidden = cluster;
   if (!cluster) {
-    ["dl", "lib", "nodes", "set", "detail"].forEach(v => { const el = $("#view-" + v); if (el) el.hidden = true; });
+    ["dl", "lib", "set", "detail"].forEach(v => { const el = $("#view-" + v); if (el) el.hidden = true; });
     curView = "login";
+    renderFoot();
     return;
   }
   // 登录态默认进下载页
@@ -66,14 +74,13 @@ function applyMode() {
 function showView(v) {
   curView = v;
   $$(".navbtn").forEach(b => b.classList.toggle("active", b.dataset.view === v));
-  ["dl", "lib", "nodes", "set"].forEach(x => { $("#view-" + x).hidden = (x !== v); });
+  ["dl", "lib", "set"].forEach(x => { $("#view-" + x).hidden = (x !== v); });
   $("#view-detail").hidden = true;
 }
 $$(".navbtn").forEach(b => b.addEventListener("click", () => {
   if (b.hidden) return;
   showView(b.dataset.view);
   if (b.dataset.view === "lib") refreshFiles();
-  if (b.dataset.view === "nodes") refreshClusterNodes();
 }));
 
 // ---- 登录 ----
@@ -114,46 +121,24 @@ logoutBtn.id = "btn-logout";
 $(".side").appendChild(logoutBtn);
 logoutBtn.addEventListener("click", async () => {
   try { await App.Logout(); } catch (e) {}
-  tasks = []; files = []; nodes = [];
+  tasks = []; files = [];
   session = { mode: "empty" };
   applyMode(); renderList(); renderSettings();
   showView("dl");
   toast("已登出 · 回到普通下载器");
 });
 
-// ---- nodes ----
-async function refreshNodes() {
-  if (session.mode !== "cluster") { nodes = []; renderNodesPage(); renderFoot(); return; }
-  try { nodes = await App.ClusterNodes(); } catch (e) { nodes = []; }
-  $("#nav-node-cnt").textContent = nodes.length;
-  renderNodesPage();
-  renderFoot();
-}
-function renderNodesPage() {
-  const g = $("#nodes-grid");
-  if (session.mode !== "cluster") { g.innerHTML = ""; return; }
-  const entry = session.base || "";
-  g.innerHTML = `<div class="card">
-    <div class="head"><div class="flag" style="background:rgba(91,140,255,.14);color:var(--brand)">SRV</div>
-    <div><div class="nm">已连接服务器</div><div class="loc">${esc(session.base || "")}</div></div>
-    <span style="flex:1"></span><span class="badge-on"><span class="dot ok-dot"></span>在线</span></div>
-    <div class="kv"><span class="k">登录账号</span><span>${esc(session.user || "")}</span></div>
-    <div class="kv"><span class="k">文件下载</span><span>多源调度 · 已启用</span></div>
-    <div class="kv"><span class="k">集群成员</span><span>${nodes.length + 1} 节点</span></div>
-  </div>` + nodes.map((n, i) => `<div class="card">
-    <div class="head"><div class="flag" style="background:var(--surface-3);color:var(--muted)">${i + 1}</div>
-    <div><div class="nm">${esc(n.name || "节点 " + (i + 1))}</div><div class="loc">${esc(n.addr || "")}</div></div>
-    <span style="flex:1"></span>
-    <span class="badge-on">${n.status === "online" ? '<span class="dot ok-dot"></span>在线' : '<span class="dot" style="background:var(--warn)"></span>' + esc(n.status)}</span></div>
-    <div class="kv"><span class="k">角色</span><span>多源调度候选</span></div>
-  </div>`).join("");
-}
+// ---- 侧栏底部 (登录态显示当前服务器; 游客态为空) ----
+// v0.4.0: 全局节点页与节点状态行已移除 — 节点信息只出现在任务详情里。
 function renderFoot() {
-  const cluster = session.mode === "cluster";
-  $("#foot-sz").textContent = cluster ? "已登录 · " + (session.base || "").replace(/^https?:\/\//, "") : "未登录";
-  $("#foot-hk").textContent = cluster ? "集群成员 " + (nodes.length + 1) : "添加服务器后解锁";
-  $("#dot-sz").style.background = cluster ? "var(--ok)" : "var(--muted)";
-  $("#dot-hk").style.display = cluster ? "" : "none";
+  const fd = $("#foot-dispatch");
+  if (fd) {
+    if (session.mode === "cluster") {
+      fd.innerHTML = '<span class="ico-sm">⇄</span>多源调度 · ' + esc((session.base || "").replace(/^https?:\/\//, ""));
+    } else {
+      fd.innerHTML = "";
+    }
+  }
 }
 
 // ---- 文件库 ----
@@ -298,18 +283,30 @@ function renderDetail() {
   $("#dt-ov").hidden = curTab !== "ov";
 
   if (curTab === "nodes") {
-    const rows = (d.per_node || []).map(p => `<tr>
+    // v0.4.0: 节点只属于这个任务 — 集群任务列实际供流的节点;
+    // 游客直链任务只列下载源主机 (不叫"节点", 不叫"供流中")。
+    const used = (d.per_node || []).filter(p => p.bytes > 0 || p.segs > 0);
+    if (!isCluster) {
+      $("#dt-nodes").innerHTML = `<div class="card">
+        <div class="kv"><span class="k">下载来源</span><span>${esc(used.length ? used.map(p => p.label).join(", ") : (d.source || "—"))}</span></div>
+        <div class="kv"><span class="k">类型</span><span>单源直链</span></div>
+        <div class="kv"><span class="k">已拉取</span><span>${fmtSize(d.done)} / ${fmtSize(d.size)}</span></div>
+      </div>
+      <div class="contrib" style="margin-top:10px"><span>单源直链 · ${d.conns} 连接分段</span></div>`;
+    } else {
+      const rows = used.map(p => `<tr>
       <td><b>${esc(p.label)}</b></td>
-      <td>${isCluster ? "AFD 服务端" : "直链服务器"}</td>
+      <td>AFD 服务端</td>
       <td class="num">${Math.max(1, Math.round(p.segs / 3))}</td>
       <td class="num">${(d.speed * p.bytes / Math.max(1, d.done)).toFixed(1)} MB/s</td>
       <td class="num">${fmtSize(p.bytes)}</td>
       <td style="width:180px"><div class="bar" style="height:6px"><div class="seg ${p.label === "HK" ? "hk" : "sz"}" style="width:${(p.bytes / Math.max(1, d.size) * 100).toFixed(1)}%"></div></div></td>
       <td><span class="badge-on"><span class="dot ok-dot"></span>供流中</span></td></tr>`).join("");
-    $("#dt-nodes").innerHTML = `<div class="card pad0"><table class="tbl">
-      <thead><tr><th>来源</th><th>服务端</th><th class="num">分段</th><th class="num">速度</th><th class="num">已拉取</th><th style="width:180px">来源进度</th><th>状态</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="7" class="empty">暂无供流来源</td></tr>'}</tbody></table></div>
-      <div class="contrib" style="margin-top:10px"><span>${isCluster ? "调度策略: 连接级轮询 · 每段独立 302 · 任一节点离线自动切换" : "单源直链 · 多连接分段"}</span></div>`;
+      $("#dt-nodes").innerHTML = `<div class="card pad0"><table class="tbl">
+      <thead><tr><th>节点</th><th>服务端</th><th class="num">分段</th><th class="num">速度</th><th class="num">已拉取</th><th style="width:180px">节点进度</th><th>状态</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="7" class="empty">尚未开始下载, 暂无供流节点</td></tr>'}</tbody></table></div>
+      <div class="contrib" style="margin-top:10px"><span>调度策略: 连接级轮询 · 每段独立 302 · 任一节点离线自动切换</span></div>`;
+    }
   }
   $("#dt-nodes").hidden = curTab !== "nodes";
 
@@ -333,15 +330,19 @@ function renderDetail() {
 
   if (curTab === "links") {
     const nm = encodeURIComponent(d.name);
+    // v0.4.0: 链接页只列**这个任务**的来源 — 集群任务列实际供流的节点
+    // (d.per_node), 不再有全局节点列表。
+    const usedNodes = (d.per_node || []).filter(p => p.bytes > 0);
     const links = isCluster
-      ? nodes.filter(n => n.status === "online").map((n, i) =>
-        `<div class="linkrow"><span class="llab">集群节点 ${i + 1}</span><span class="lurl">${esc(n.addr)}:${esc(String(8181 + i))}</span><button class="ibtn" data-copy="${esc(n.addr)}" title="复制">⧉</button></div>`).join("") +
-        `<div class="linkrow"><span class="llab">说明</span><span class="lurl" style="direction:ltr;color:var(--muted)">集群内部分段由服务器 302 调度, 客户端无需手动选择</span></div>`
+      ? (usedNodes.length
+          ? usedNodes.map(p => `<div class="linkrow"><span class="llab">来源 ${esc(p.label)}</span><span class="lurl">${esc(p.label)}</span><span class="lurl" style="flex:none;color:var(--muted)">${fmtSize(p.bytes)}</span></div>`).join("") +
+            `<div class="linkrow"><span class="llab">说明</span><span class="lurl" style="direction:ltr;color:var(--muted)">分段由服务器 302 调度, 客户端无需手动选择</span></div>`
+          : `<div class="linkrow"><span class="llab">说明</span><span class="lurl" style="direction:ltr;color:var(--muted)">尚未开始下载, 暂无来源节点</span></div>`)
       : `<div class="linkrow"><span class="llab">直链</span><span class="lurl">${esc(d.source || "")}</span><button class="ibtn" data-copy="${esc(d.source || "")}" title="复制">⧉</button></div>`;
-    $("#dt-links").innerHTML = `<div class="card">
-      <div class="linkrow"><span class="llab">下载直链</span><span class="lurl">${esc(session.base || "")}/api/files/download?name=${nm}</span><button class="ibtn" data-copy="${esc((session.base || "") + "/api/files/download?name=" + nm)}" title="复制">⧉</button></div>
-      ${links}
-    </div>`;
+    const head = isCluster
+      ? `<div class="linkrow"><span class="llab">服务器直链</span><span class="lurl">${esc(session.base || "")}/api/files/download?name=${nm}</span><button class="ibtn" data-copy="${esc((session.base || "") + "/api/files/download?name=" + nm)}" title="复制">⧉</button></div>`
+      : "";
+    $("#dt-links").innerHTML = `<div class="card">${head}${links}</div>`;
   }
   $("#dt-links").hidden = curTab !== "links";
 }
@@ -386,7 +387,7 @@ function renderSettings() {
   const lo = $("#btn-logout-set");
   if (lo) lo.addEventListener("click", async () => {
     try { await App.Logout(); } catch (e) {}
-    tasks = []; files = []; nodes = [];
+    tasks = []; files = [];
     session = { mode: "empty" };
     applyMode(); renderList(); renderSettings();
     showView("dl"); toast("已登出 · 回到普通下载器");
@@ -424,11 +425,15 @@ document.body.addEventListener("click", (e) => {
   try {
     session = await App.Session();
   } catch (e) { session = { mode: "empty" }; }
+  try {
+    const remembered = await App.RememberedURL();
+    if (remembered) $("#login-base").value = remembered;
+  } catch (e) {}
   applyMode();
   renderList();
   renderSettings();
   renderFoot();
-  if (session.mode === "cluster") { await refreshNodes(); await refreshFiles(); }
+  if (session.mode === "cluster") { await refreshFiles(); }
   setInterval(async () => {
     await pollTasks();
     // 401 → 会话过期 → 弹登录页

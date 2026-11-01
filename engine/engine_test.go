@@ -324,6 +324,8 @@ func TestStartURL_GuestSegmentedDownload(t *testing.T) {
 	}
 }
 
+// v0.4.0: 旧配置**不再**自动变成已登录会话 —— 只记住服务器地址供登录页
+// 预填; token 丢弃。未登录动作就不该显示集群信息。
 func TestConfig_LegacyNodesMigratedToServer(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "afd-client.json")
@@ -337,14 +339,59 @@ func TestConfig_LegacyNodesMigratedToServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := m.Session()
-	if v.Mode != "cluster" {
-		t.Fatalf("旧配置迁移后 mode = %q, 期望 cluster", v.Mode)
+	if v.Mode != "empty" {
+		t.Fatalf("旧配置迁移后 mode = %q, 期望 empty (不自动登录)", v.Mode)
 	}
+	if m.RememberedURL() != "https://old.example.com" {
+		t.Fatalf("RememberedURL = %q, 期望记住服务器地址", m.RememberedURL())
+	}
+	// 旧 token 不得被采用
 	m.mu.Lock()
 	s := m.conf.currentServer()
 	m.mu.Unlock()
-	if s.URL != "https://old.example.com" || s.Token != "legacy-token" {
-		t.Fatalf("迁移结果 = %+v", s)
+	if s.Token != "" || s.Cookie != "" {
+		t.Fatalf("旧 token 不得被采用为会话: %+v", s)
+	}
+	// 迁移应落盘一次 (磁盘上不再有 nodes 旧格式)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "legacy-token") {
+		t.Fatalf("迁移后配置文件仍含旧 token: %s", string(b))
+	}
+}
+
+// TestSessionRequiresCookie: 只有地址没有会话 cookie → 仍是游客态。
+func TestSessionRequiresCookie(t *testing.T) {
+	useTempConfig(t)
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.conf.Servers = []Server{{URL: "https://x.example.com", Token: "api-token-only"}}
+	m.mu.Unlock()
+	if m.Session().Mode != "empty" {
+		t.Fatalf("仅 API token (无 web 会话) 应为 empty, got %q", m.Session().Mode)
+	}
+	m.mu.Lock()
+	m.conf.Servers = []Server{{URL: "https://x.example.com", Cookie: "afd_session=s", Token: "t"}}
+	m.mu.Unlock()
+	if m.Session().Mode != "cluster" {
+		t.Fatalf("有会话 cookie 应为 cluster, got %q", m.Session().Mode)
+	}
+}
+
+// TestClusterNodes_RequiresLogin: 未登录时集群查询必须拒绝。
+func TestClusterNodes_RequiresLogin(t *testing.T) {
+	useTempConfig(t)
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ClusterNodes(); err == nil {
+		t.Fatal("未登录时 ClusterNodes 应报错")
 	}
 }
 

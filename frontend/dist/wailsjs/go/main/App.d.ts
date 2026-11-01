@@ -16,6 +16,8 @@ export function OpenDir(arg1:string):Promise<void>;
 
 export function PauseTask(arg1:string):Promise<void>;
 
+export function RememberedURL():Promise<string>;
+
 export function RemoveTask(arg1:string):Promise<void>;
 
 export function ResumeTask(arg1:string):Promise<void>;

@@ -30,6 +30,10 @@ export function PauseTask(arg1) {
   return window['go']['main']['App']['PauseTask'](arg1);
 }
 
+export function RememberedURL() {
+  return window['go']['main']['App']['RememberedURL']();
+}
+
 export function RemoveTask(arg1) {
   return window['go']['main']['App']['RemoveTask'](arg1);
 }

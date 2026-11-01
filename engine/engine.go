@@ -48,7 +48,11 @@ type Server struct {
 
 // Config: 客户端持久化配置。
 type Config struct {
-	Servers []Server `json:"servers,omitempty"` // v1: 只用第一个
+	Servers []Server `json:"servers,omitempty"` // 已登录的服务器 (v1: 只用第一个)
+	// RememberedURL 只是"记住上次用的服务器地址", 供登录页预填。
+	// **不构成凭据**: 旧配置里的 auth_token 不再自动当会话用 ——
+	// 客户端未做任何登录动作就不该显示集群信息 (v0.4.0)。
+	RememberedURL string `json:"remembered_url,omitempty"`
 }
 
 // ConfigPath: 配置文件路径 (%USERPROFILE%\.afd-client.json)。
@@ -63,7 +67,11 @@ func ConfigPath() string {
 	return filepath.Join(home, ".afd-client.json")
 }
 
-// LoadConfig 读配置 (兼容旧 nodes 格式: 迁移第一个节点为已登录服务器)。
+// LoadConfig 读配置。
+//
+// v0.4.0: 旧格式 {nodes:[{url,token}]} **不再迁移成已登录会话** ——
+// 只记住服务器地址 (RememberedURL, 登录页预填), token 丢弃。旧版静默
+// 迁移导致"打开客户端就显示集群节点", 与"不登录 = 普通下载器"的原则冲突。
 func LoadConfig() (*Config, error) {
 	p := ConfigPath()
 	b, err := os.ReadFile(p)
@@ -74,10 +82,10 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 	var c Config
-	if err := json.Unmarshal(b, &c); err == nil && len(c.Servers) > 0 {
+	if err := json.Unmarshal(b, &c); err == nil && (len(c.Servers) > 0 || c.RememberedURL != "") {
 		return &c, nil
 	}
-	// 旧格式迁移: {nodes: [{url, token}]}
+	// 旧格式: 只取地址, 不取 token
 	var legacy struct {
 		Nodes []struct {
 			URL   string `json:"url"`
@@ -85,8 +93,10 @@ func LoadConfig() (*Config, error) {
 		} `json:"nodes"`
 	}
 	if err := json.Unmarshal(b, &legacy); err == nil && len(legacy.Nodes) > 0 {
-		n := legacy.Nodes[0]
-		return &Config{Servers: []Server{{URL: strings.TrimRight(n.URL, "/"), Token: n.Token}}}, nil
+		c := &Config{RememberedURL: strings.TrimRight(legacy.Nodes[0].URL, "/")}
+		// 落盘一次, 避免每次启动重复迁移 (旧 token 就此丢弃)
+		_ = c.save()
+		return c, nil
 	}
 	return &Config{}, nil
 }
@@ -442,14 +452,22 @@ func (m *Manager) loadManifest() {
 }
 
 // Session: 当前会话状态。
+// v0.4.0: 判据是"真的有 web 会话" (afd_session cookie), 不是"配置里有地址"。
 func (m *Manager) Session() SessionView {
 	m.mu.Lock()
 	srv := m.conf.currentServer()
 	m.mu.Unlock()
-	if srv.URL == "" {
+	if srv.Cookie == "" {
 		return SessionView{Mode: "empty"}
 	}
 	return SessionView{Mode: "cluster", Base: srv.URL, User: srv.User}
+}
+
+// RememberedURL: 上次用过的服务器地址 (登录页预填; 不是凭据)。
+func (m *Manager) RememberedURL() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conf.RememberedURL
 }
 
 // Login: 登录面板 → 解锁集群功能。
@@ -460,6 +478,7 @@ func (m *Manager) Login(base, user, pass string) (SessionView, error) {
 	}
 	m.mu.Lock()
 	m.conf.Servers = []Server{srv}
+	m.conf.RememberedURL = ""
 	m.mu.Unlock()
 	if err := m.conf.save(); err != nil {
 		return SessionView{}, err
@@ -472,6 +491,10 @@ func (m *Manager) Login(base, user, pass string) (SessionView, error) {
 func (m *Manager) Logout() {
 	m.cl.Logout()
 	m.mu.Lock()
+	// 保留服务器地址 (仅供登录页预填, 不是凭据), 方便重新登录。
+	if len(m.conf.Servers) > 0 {
+		m.conf.RememberedURL = m.conf.Servers[0].URL
+	}
 	m.conf.Servers = nil
 	m.mu.Unlock()
 	_ = m.conf.save()
@@ -807,6 +830,9 @@ func (m *Manager) Start(name, outDir string, conns int) (string, error) {
 
 // ClusterNodes: 登录服务器自报的集群成员 (bt/status nodes, 仅登录态可见)。
 func (m *Manager) ClusterNodes() ([]NodeView, error) {
+	if m.Session().Mode != "cluster" {
+		return nil, errors.New("未登录")
+	}
 	var payload struct {
 		Data struct {
 			Nodes []struct {

@@ -19,11 +19,8 @@
     <div class="side">
       <button class="navbtn active" data-view="dl"><span class="ico">⇣</span>下载<span class="cnt" id="nav-dl-cnt">0</span></button>
       <button class="navbtn" data-view="lib"><span class="ico">▤</span>文件库</button>
-      <button class="navbtn" data-view="nodes"><span class="ico">⬛</span>节点<span class="cnt" id="nav-node-cnt">0</span></button>
       <button class="navbtn" data-view="set"><span class="ico">⚙</span>设置</button>
       <div class="foot">
-        <div class="nodedot"><span class="dot" id="dot-sz"></span><span id="foot-sz">SZ · 探测中</span></div>
-        <div class="nodedot"><span class="dot" id="dot-hk"></span><span id="foot-hk">HK · 探测中</span></div>
         <div class="nodedot" id="foot-dispatch" hidden><span class="ico-sm">⇄</span>多源调度 已启用</div>
       </div>
     </div>
@@ -32,7 +29,7 @@
         <div style="display:grid;place-items:center;padding:60px 0 20px">
           <div style="width:56px;height:56px;border-radius:14px;background:var(--brand);color:#fff;display:grid;place-items:center;font-weight:600;font-size:24px;font-family:inherit">A</div>
           <h2 style="margin-top:14px;font-weight:600">登录 AFD 服务器</h2>
-          <div style="font-size:11px;color:var(--muted);margin-top:4px">解锁文件管理 · 多源下载 · 集群节点</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px">解锁文件管理 · 多源下载 · 服务器节点</div>
         </div>
         <div class="card" style="max-width:380px;margin:0 auto">
           <div class="flabel" style="margin-top:0"><span>服务器地址</span></div>
@@ -54,7 +51,7 @@
       <div id="view-dl">
         <div class="viewhead">
           <h2>下载</h2>
-          <span class="pill" id="hdr-dispatch" hidden><span class="dot ok-dot"></span>多源调度 · <span id="hdr-nodes">0</span> 节点在线</span>
+          <span class="pill" id="hdr-dispatch" hidden><span class="dot ok-dot"></span>多源调度 · 已启用</span>
           <span class="spacer"></span>
           <button class="btn primary" id="btn-new"><span class="ico">＋</span>新建任务</button>
         </div>
@@ -93,10 +90,6 @@
         </div>
       </div>
 
-      <div id="view-nodes" hidden>
-        <div class="viewhead"><h2>节点</h2><span class="sub">多源调度候选 · 供流与做种状态</span></div>
-        <div class="nodegrid" id="nodes-grid"><div class="card empty">探测中...</div></div>
-      </div>
 
       <div id="view-set" hidden>
         <div class="viewhead"><h2>设置</h2></div>
@@ -104,15 +97,15 @@
         <div class="card">
           <div class="setrow"><div><div class="lab">下载目录</div><div class="desc" id="set-dir">—</div></div><button class="btn" type="button" id="btn-chgdir">更改</button></div>
           <div class="setrow"><div><div class="lab">同时下载任务数</div><div class="desc">超过排入队列, 自动依次开始</div></div><div class="pill" id="set-conns">8</div></div>
-          <div class="setrow"><div><div class="lab">分段大小</div><div class="desc">段越小, 多节点分摊越均匀</div></div><div class="pill">8 MB</div></div>
+          <div class="setrow"><div><div class="lab">分段大小</div><div class="desc">段越小, 断点续传越细</div></div><div class="pill">8 MB</div></div>
         </div>
         <div class="sec">协议</div>
         <div class="card">
-          <div class="setrow"><div><div class="lab">HTTP 多源调度</div><div class="desc">SZ / HK 分段聚合 · 已支持</div></div><span class="badge-on"><span class="dot ok-dot"></span>已支持</span></div>
+          <div class="setrow" id="set-multisrc"><div><div class="lab">HTTP 多源调度</div><div class="desc">服务器把分段分摊到集群节点 · 已支持</div></div><span class="badge-on"><span class="dot ok-dot"></span>已支持</span></div>
           <div class="setrow"><div><div class="lab">BT / 磁力</div><div class="desc">内嵌 BT 引擎 · 做种回馈</div></div><span class="pill">规划中</span></div>
           <div class="setrow"><div><div class="lab">FTP / SFTP</div><div class="desc">单源 + 断点续传</div></div><span class="pill">规划中</span></div>
         </div>
-        <div class="sec">节点</div>
+        <div class="sec" id="set-nodes-sec">服务器</div>
         <div class="card" id="set-nodes"></div>
       </div>
     </div>
