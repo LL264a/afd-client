@@ -1,0 +1,357 @@
+package engine
+
+// engine_test.go — 引擎单测: 登录契约 (web-auth) + 游客直链分段下载。
+//
+// 面板契约 (internal/api/webauth.go):
+//   POST /api/web-auth/login  {username,password}
+//     200 → Set-Cookie: afd_session=<v> (7 天) + body {"ok":true,"token":"<24h 派生票>"}
+//     401 → {"error":"invalid username or password"}   凭证错
+//     409 → {"error":"web auth not configured"}        未配置账号
+//     429 → {"error":"too many failed logins"}          失败节流
+//   全部下载相关端点接受 afd_session cookie。
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// useTempConfig: 把客户端配置指到临时文件 (含空 servers = 游客态)。
+func useTempConfig(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "afd-client.json")
+	t.Setenv("AFD_CLIENT_CONFIG", p)
+	return p
+}
+
+// fakePanel: 假面板 — /api/web-auth/login 按脚本返回, /api/files 受 cookie 保护。
+type fakePanel struct {
+	loginStatus int  // 200 / 401 / 409 / 429
+	sawCookie   atomic.Bool
+	sawAuthHdr  atomic.Bool
+}
+
+func (f *fakePanel) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/web-auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Username, Password string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch f.loginStatus {
+		case 200:
+			http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "sess-" + body.Username, Path: "/", HttpOnly: true})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "user": map[string]any{"username": body.Username}, "token": "derived-token-24h"})
+		case 401:
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid username or password", "code": 401})
+		case 409:
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "web auth not configured", "code": 409})
+		case 429:
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "too many failed logins, retry in 60s", "code": 429})
+		}
+	})
+	mux.HandleFunc("/api/files", func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
+			f.sawCookie.Store(true)
+		}
+		if r.Header.Get("Authorization") != "" {
+			f.sawAuthHdr.Store(true)
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"name": "movie.mp4", "size": 1024, "is_dir": false, "mod_time": "11-02 10:00"}})
+	})
+	return mux
+}
+
+func TestLogin_SuccessCapturesSession(t *testing.T) {
+	useTempConfig(t)
+	fp := &fakePanel{loginStatus: 200}
+	srv := httptest.NewServer(fp.handler())
+	defer srv.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	view, err := m.Login(srv.URL, "alice", "s3cret")
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if view.Mode != "cluster" {
+		t.Fatalf("登录后 mode = %q, 期望 cluster", view.Mode)
+	}
+	if view.Base != srv.URL {
+		t.Fatalf("base = %q, 期望 %q", view.Base, srv.URL)
+	}
+	// 会话 cookie + 24h token 都应被捕获
+	m.mu.Lock()
+	s := m.conf.currentServer()
+	m.mu.Unlock()
+	if !strings.Contains(s.Cookie, sessionCookie+"=") {
+		t.Fatalf("未捕获 afd_session cookie: %q", s.Cookie)
+	}
+	if s.Token == "" {
+		t.Fatal("未捕获 24h 派生 token")
+	}
+	// 后续请求应带 cookie 与 Bearer
+	if _, err := m.ListFiles(); err != nil {
+		t.Fatalf("ListFiles: %v", err)
+	}
+	if !fp.sawCookie.Load() {
+		t.Error("面板请求未携带 afd_session cookie")
+	}
+	if !fp.sawAuthHdr.Load() {
+		t.Error("面板请求未携带 Bearer token 兜底")
+	}
+}
+
+func TestLogin_ErrorMapping(t *testing.T) {
+	cases := []struct {
+		status int
+		want   string
+	}{
+		{401, "用户名或密码错误"},
+		{409, "未配置登录账号"},
+		{429, "失败次数过多"},
+	}
+	for _, tc := range cases {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			useTempConfig(t)
+			fp := &fakePanel{loginStatus: tc.status}
+			srv := httptest.NewServer(fp.handler())
+			defer srv.Close()
+			m, err := NewManager()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = m.Login(srv.URL, "alice", "wrong")
+			if err == nil {
+				t.Fatalf("HTTP %d 应报错", tc.status)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("错误文案 = %q, 期望含 %q", err.Error(), tc.want)
+			}
+			// 登录失败不得进入 cluster 模式
+			if m.Session().Mode == "cluster" {
+				t.Fatal("登录失败后不应是 cluster 模式")
+			}
+		})
+	}
+}
+
+func TestLogout_ClearsSessionAndFallsBackToGuest(t *testing.T) {
+	useTempConfig(t)
+	fp := &fakePanel{loginStatus: 200}
+	srv := httptest.NewServer(fp.handler())
+	defer srv.Close()
+	m, _ := NewManager()
+	if _, err := m.Login(srv.URL, "alice", "s3cret"); err != nil {
+		t.Fatal(err)
+	}
+	m.Logout()
+	if m.Session().Mode != "empty" {
+		t.Fatalf("登出后 mode = %q, 期望 empty", m.Session().Mode)
+	}
+	if _, err := m.ListFiles(); err == nil {
+		t.Fatal("登出后 ListFiles 应报错 (未登录)")
+	}
+	if _, err := m.Start("movie.mp4", "", 4); err == nil {
+		t.Fatal("登出后 Start 应报错 (未登录)")
+	}
+}
+
+func TestUnauthorized_TriggersCallback(t *testing.T) {
+	useTempConfig(t)
+	fp := &fakePanel{loginStatus: 200}
+	srv := httptest.NewServer(fp.handler())
+	defer srv.Close()
+	m, _ := NewManager()
+	if _, err := m.Login(srv.URL, "alice", "s3cret"); err != nil {
+		t.Fatal(err)
+	}
+	fired := make(chan struct{}, 1)
+	m.SetOnUnauthorized(func() { select { case fired <- struct{}{}: default: } })
+	// 让面板返回 401
+	fp.loginStatus = 401
+	// 直接让 /api/files 返回 401
+	m.cl = NewClient()
+	m.cl.setSession(Server{URL: srv.URL, Cookie: sessionCookie + "=x", Token: "t"})
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "login required", "code": 401})
+	}))
+	defer srv2.Close()
+	m.cl.setSession(Server{URL: srv2.URL, Cookie: sessionCookie + "=x", Token: "t"})
+	_, err := m.ListFiles()
+	if err == nil {
+		t.Fatal("401 应报错")
+	}
+	var he *HTTPError
+	if !asHTTPError(err, &he) || he.Code != http.StatusUnauthorized {
+		t.Fatalf("错误类型 = %T, 期望 HTTPError{401}", err)
+	}
+	select {
+	case <-fired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("401 未触发 OnUnauthorized 回调")
+	}
+}
+
+func asHTTPError(err error, target **HTTPError) bool {
+	if he, ok := err.(*HTTPError); ok {
+		*target = he
+		return true
+	}
+	return false
+}
+
+// rangeServer: 支持 Range 的静态文件服务器 (游客直链下载测试用)。
+type rangeServer struct {
+	payload []byte
+	hits    atomic.Int64
+}
+
+func (rs *rangeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	total := int64(len(rs.payload))
+	w.Header().Set("Accept-Ranges", "bytes")
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+		return
+	}
+	rs.hits.Add(1)
+	start, end := int64(0), total-1
+	if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+		spec := strings.TrimPrefix(rng, "bytes=")
+		parts := strings.SplitN(spec, "-", 2)
+		if v, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
+			start = v
+		}
+		if len(parts) == 2 && parts[1] != "" {
+			if v, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+				end = v
+			}
+		}
+		if start >= total {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if end >= total {
+			end = total - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(rs.payload[start : end+1])
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+	_, _ = w.Write(rs.payload)
+}
+
+func TestStartURL_GuestSegmentedDownload(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 5<<20) // 5MB → 1 段 (8MB/段)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	rs := &rangeServer{payload: payload}
+	srv := httptest.NewServer(rs)
+	defer srv.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 游客模式: 未登录
+	if m.Session().Mode != "empty" {
+		t.Fatalf("初始 mode = %q, 期望 empty", m.Session().Mode)
+	}
+	outDir := t.TempDir()
+	id, err := m.StartURL(srv.URL+"/guest.bin", outDir, 4)
+	if err != nil {
+		t.Fatalf("StartURL: %v", err)
+	}
+	// 等完成
+	deadline := time.Now().Add(20 * time.Second)
+	var st TaskView
+	for time.Now().Before(deadline) {
+		for _, tv := range m.States() {
+			if tv.ID == id {
+				st = tv
+			}
+		}
+		if st.Status == "done" || st.Status == "error" {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if st.Status != "done" {
+		t.Fatalf("任务状态 = %q err=%q, 期望 done", st.Status, st.Error)
+	}
+	if st.Done != int64(len(payload)) {
+		t.Fatalf("已下载 %d 字节, 期望 %d", st.Done, len(payload))
+	}
+	// 落盘内容 sha256 必须与源一致
+	out := filepath.Join(outDir, "guest.bin")
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("读输出: %v", err)
+	}
+	want := sha256.Sum256(payload)
+	if hex.EncodeToString(got[:]) == "" {
+		t.Fatal("空输出")
+	}
+	gotSum := sha256.Sum256(got)
+	if gotSum != want {
+		t.Fatalf("输出 sha256 不一致: got=%x want=%x", gotSum, want)
+	}
+	// 游客任务不得带任何集群来源标签
+	for _, p := range st.PerNode {
+		if p.Label == "SZ" || p.Label == "HK" {
+			t.Fatalf("游客任务不应出现集群来源: %+v", p)
+		}
+	}
+}
+
+func TestConfig_LegacyNodesMigratedToServer(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "afd-client.json")
+	legacy := `{"nodes":[{"name":"SZ","url":"https://old.example.com","token":"legacy-token"}]}`
+	if err := os.WriteFile(p, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AFD_CLIENT_CONFIG", p)
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := m.Session()
+	if v.Mode != "cluster" {
+		t.Fatalf("旧配置迁移后 mode = %q, 期望 cluster", v.Mode)
+	}
+	m.mu.Lock()
+	s := m.conf.currentServer()
+	m.mu.Unlock()
+	if s.URL != "https://old.example.com" || s.Token != "legacy-token" {
+		t.Fatalf("迁移结果 = %+v", s)
+	}
+}
+
+func TestStart_RequiresLogin(t *testing.T) {
+	useTempConfig(t)
+	m, _ := NewManager()
+	if _, err := m.Start("movie.mp4", t.TempDir(), 4); err == nil {
+		t.Fatal("未登录时 Start 应报错")
+	}
+}

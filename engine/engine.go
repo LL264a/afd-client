@@ -1041,11 +1041,19 @@ func (m *Manager) SetOnUnauthorized(fn func()) {
 }
 
 // ListFiles: 列出登录服务器下载根文件 (未登录报错)。
+// v0.3.1: 面板回 401 → 标记会话失效 (前端轮询到即弹回登录页)。
 func (m *Manager) ListFiles() ([]FileEntry, error) {
 	if m.Session().Mode != "cluster" {
 		return nil, errors.New("未登录服务器")
 	}
-	return m.cl.ListFiles()
+	files, err := m.cl.ListFiles()
+	if err != nil {
+		var he *HTTPError
+		if errors.As(err, &he) && he.Code == http.StatusUnauthorized {
+			m.markUnauthorized()
+		}
+	}
+	return files, err
 }
 
 // DefaultDir: 默认下载目录 (前端设置页展示)。
