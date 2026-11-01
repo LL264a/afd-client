@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,15 +154,38 @@ type TaskView struct {
 	Speed   float64        `json:"speed"`
 	Conns   int            `json:"conns"`
 	PerNode []NodeStatView `json:"per_node"`
+	Sources  []string         `json:"sources,omitempty"` // 任务的源列表 (Label)
 	Chunks  []ChunkView    `json:"chunks"`
 }
 
 // SessionView: 会话状态 (UI 门控数据源)。
 type SessionView struct {
-	Mode  string `json:"mode"` // empty | cluster
-	Base  string `json:"base,omitempty"`
-	User  string `json:"user,omitempty"`
-	Error string `json:"error,omitempty"`
+	Mode    string       `json:"mode"` // empty | cluster
+	Base    string       `json:"base,omitempty"`
+	User    string       `json:"user,omitempty"`
+	Error   string       `json:"error,omitempty"`
+	Servers []ServerView `json:"servers,omitempty"` // v0.5.0: 已连接的多台服务器
+}
+
+// ServerView: 一台已连接的 AFD 服务器 (展示用, 不含凭据)。
+type ServerView struct {
+	URL  string `json:"url"`
+	User string `json:"user"`
+}
+
+// LibraryEntry: 文件库条目 — 同名文件在多台服务器上存在时合并成一条,
+// Sources 列出各服务器 (点下载 → 这些服务器成为该任务的多个源)。
+type LibraryEntry struct {
+	Name    string        `json:"name"`
+	Size    int64         `json:"size"`
+	ModTime string        `json:"mod_time"`
+	Sources []LibrarySource `json:"sources"`
+}
+
+// LibrarySource: 文件库条目在某一台服务器上的存在。
+type LibrarySource struct {
+	Server string `json:"server"` // 服务器显示名 (SZ / HK / 域名)
+	URL    string `json:"url"`    // base
 }
 
 // --- HTTP 客户端 -----------------------------------------------------------
@@ -359,6 +383,39 @@ func (c *Client) fetchDispatch(name string, start, end int64) ([]byte, string, e
 	return c.fetchURL(u, start, end)
 }
 
+// fetchSource: 按 Source 拉一个分段 —— afd 源带自己的会话凭证 (cookie + token),
+// 外部直链不带。跨 host 时 Go 会自动剥掉请求头里的 Authorization, 所以 afd
+// 源必须把凭证放进 Cookie (服务端认 afd_session) —— 见 Source.Cookie。
+func (c *Client) fetchSource(s Source, start, end int64) ([]byte, string, error) {
+	req, _ := http.NewRequest(http.MethodGet, s.URL, nil)
+	if s.Cookie != "" {
+		req.Header.Set("Cookie", s.Cookie)
+	}
+	if s.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.Token)
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	resp, err := c.inner.http.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	finalHost := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalHost = resp.Request.URL.Host
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return nil, finalHost, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	want := end - start + 1
+	buf := make([]byte, want)
+	nr, err := io.ReadFull(resp.Body, buf)
+	if err != nil && err != io.ErrUnexpectedEOF {
+		return nil, finalHost, err
+	}
+	return buf[:nr], finalHost, nil
+}
+
 // --- Manager ---------------------------------------------------------------
 
 // Manager: 管理会话与全部下载任务。
@@ -411,7 +468,7 @@ func (m *Manager) saveManifest() {
 	var out []manifestEntry
 	for _, id := range m.order {
 		if t, ok := m.tasks[id]; ok {
-			out = append(out, manifestEntry{ID: id, Name: t.name, OutDir: filepath.Dir(t.outPath), Conns: t.conns, IsURL: t.isURL, URL: t.sourceURL})
+			out = append(out, manifestEntry{ID: id, Name: t.name, OutDir: filepath.Dir(t.outPath), Conns: t.conns})
 		}
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
@@ -444,7 +501,7 @@ func (m *Manager) loadManifest() {
 		if id == "" {
 			id = fmt.Sprintf("r%03d", m.counter.Add(1))
 		}
-		t := m.newTask(id, e.Name, outPath, e.Conns, e.IsURL, e.URL, size, engineChunks(st))
+		t := m.newTask(id, e.Name, outPath, e.Conns, nil, size, engineChunks(st))
 		t.doneBytes.Store(done)
 		m.tasks[id] = t
 		m.order = append(m.order, id)
@@ -453,14 +510,21 @@ func (m *Manager) loadManifest() {
 
 // Session: 当前会话状态。
 // v0.4.0: 判据是"真的有 web 会话" (afd_session cookie), 不是"配置里有地址"。
+// Session: 当前会话状态 (v0.5.0: 多服务器)。
 func (m *Manager) Session() SessionView {
 	m.mu.Lock()
-	srv := m.conf.currentServer()
+	servers := make([]ServerView, 0, len(m.conf.Servers))
+	for _, s := range m.conf.Servers {
+		if s.Cookie == "" {
+			continue
+		}
+		servers = append(servers, ServerView{URL: s.URL, User: s.User})
+	}
 	m.mu.Unlock()
-	if srv.Cookie == "" {
+	if len(servers) == 0 {
 		return SessionView{Mode: "empty"}
 	}
-	return SessionView{Mode: "cluster", Base: srv.URL, User: srv.User}
+	return SessionView{Mode: "cluster", Servers: servers, Base: servers[0].URL, User: servers[0].User}
 }
 
 // RememberedURL: 上次用过的服务器地址 (登录页预填; 不是凭据)。
@@ -471,29 +535,60 @@ func (m *Manager) RememberedURL() string {
 }
 
 // Login: 登录面板 → 解锁集群功能。
+// Login: 登录并**追加**一台 AFD 服务器 (v0.5.0: 多服务器 —— 同一文件在多台
+// AFD 上都存在时, 它们自动成为同一个任务的多个源)。
 func (m *Manager) Login(base, user, pass string) (SessionView, error) {
 	srv, err := m.cl.Login(base, user, pass)
 	if err != nil {
 		return SessionView{}, err
 	}
 	m.mu.Lock()
-	m.conf.Servers = []Server{srv}
+	// 同地址则替换 (重新登录)
+	replaced := false
+	for i, s := range m.conf.Servers {
+		if s.URL == srv.URL {
+			m.conf.Servers[i] = srv
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		m.conf.Servers = append(m.conf.Servers, srv)
+	}
 	m.conf.RememberedURL = ""
 	m.mu.Unlock()
 	if err := m.conf.save(); err != nil {
 		return SessionView{}, err
 	}
 	m.unauthorized.Store(false)
-	return SessionView{Mode: "cluster", Base: srv.URL, User: srv.User}, nil
+	return m.Session(), nil
 }
 
-// Logout: 登出 (撤销服务器会话 + 清本地) → 回普通下载器。
+// Disconnect: 断开指定服务器 (v0.5.0)。idx = Session().Servers 下标。
+func (m *Manager) Disconnect(idx int) {
+	m.mu.Lock()
+	servers := make([]Server, 0, len(m.conf.Servers))
+	for i, s := range m.conf.Servers {
+		if i == idx {
+			if len(m.conf.Servers) > 0 {
+				m.conf.RememberedURL = s.URL
+			}
+			continue
+		}
+		servers = append(servers, s)
+	}
+	m.conf.Servers = servers
+	m.mu.Unlock()
+	_ = m.conf.save()
+}
+
+// Logout: 断开全部服务器 (v0.5.0)。
 func (m *Manager) Logout() {
 	m.cl.Logout()
 	m.mu.Lock()
-	// 保留服务器地址 (仅供登录页预填, 不是凭据), 方便重新登录。
-	if len(m.conf.Servers) > 0 {
-		m.conf.RememberedURL = m.conf.Servers[0].URL
+	for _, s := range m.conf.Servers {
+		m.conf.RememberedURL = s.URL
+		break
 	}
 	m.conf.Servers = nil
 	m.mu.Unlock()
@@ -527,23 +622,45 @@ type chunk struct {
 	by         string
 }
 
+// Source: 任务的一个下载源。
+//
+// 多源下载器模型 (v0.5.0): 一个任务带多个源, 客户端把分段摊给各源并发拉。
+//   - Kind="url": 普通 HTTP 直链 (游客可用)
+//   - Kind="afd": 某台已登录 AFD 服务器的文件直链 (带该服务器会话凭证)
+type Source struct {
+	URL    string `json:"url"`
+	Label  string `json:"label"`  // 展示名: "SZ" / "HK" / 域名 / "外部"
+	Cookie string `json:"cookie"` // afd 源: afd_session cookie
+	Token  string `json:"token"`  // afd 源: Bearer 兜底
+	Kind   string `json:"kind"`   // url | afd
+}
+
+// sourceState: 单源的运行时状态 (分段调度用)。
+type sourceState struct {
+	src     Source
+	bytes   atomic.Int64
+	segs    atomic.Int64
+	fails   atomic.Int64 // 连续失败次数
+	down    atomic.Bool // 连续失败超限 → 暂停使用
+	rrIndex atomic.Int64 // round-robin 游标
+}
+
 type task struct {
-	id        string
-	name      string
-	outPath   string
-	conns     int
-	isURL     bool
-	sourceURL string
-	size      int64
-	created   time.Time
-	mu        sync.Mutex
-	chunks    []chunk
-	paused    bool
-	errStr    string
-	speed     float64
-	lastDone  int64
-	lastT     time.Time
-	started   bool
+	id      string
+	name    string
+	outPath string
+	conns   int
+	sources []*sourceState
+	size    int64
+	created time.Time
+	mu      sync.Mutex
+	chunks  []chunk
+	paused  bool
+	errStr  string
+	speed   float64
+	lastDone int64
+	lastT   time.Time
+	started bool
 
 	doneBytes atomic.Int64
 	perNode   map[string]*nodeStat
@@ -552,10 +669,34 @@ type task struct {
 	cancel    chan struct{}
 }
 
-func (m *Manager) newTask(id, name, outPath string, conns int, isURL bool, sourceURL string, size int64, chunks []chunk) *task {
+// pickSource: 选一个可用源 — round-robin 起手, 已提供字节最少优先;
+// 连续失败超限的源跳过 (不影响其它源继续供流)。
+func (t *task) pickSource() *sourceState {
+	if len(t.sources) == 0 {
+		return nil
+	}
+	best := (*sourceState)(nil)
+	start := t.sources[0].rrIndex.Add(1) - 1
+	for i := 0; i < len(t.sources); i++ {
+		s := t.sources[(int(start)+i)%len(t.sources)]
+		if s.down.Load() {
+			continue
+		}
+		if best == nil || s.bytes.Load() < best.bytes.Load() {
+			best = s
+		}
+	}
+	return best
+}
+
+func (m *Manager) newTask(id, name, outPath string, conns int, sources []Source, size int64, chunks []chunk) *task {
+	states := make([]*sourceState, 0, len(sources))
+	for _, s := range sources {
+		states = append(states, &sourceState{src: s})
+	}
 	t := &task{
-		id: id, name: name, outPath: outPath, conns: conns, isURL: isURL,
-		sourceURL: sourceURL, size: size, chunks: chunks,
+		id: id, name: name, outPath: outPath, conns: conns, sources: states,
+		size: size, chunks: chunks,
 		created: time.Now(), perNode: map[string]*nodeStat{}, cancel: make(chan struct{}),
 	}
 	return t
@@ -654,7 +795,11 @@ func (t *task) worker(m *Manager, cl *Client, w int) {
 		ch := t.chunks[idx]
 		t.mu.Unlock()
 		var lastErr error
-		for attempt := 0; attempt < MaxChunkRetry; attempt++ {
+		// 多源调度 (v0.5.0): 每段独立选源 — 优先"提供字节最少"的可用源;
+		// 某源失败 → 立刻换下一个源重试 (单个源挂掉不影响其余源供流);
+		// 所有源都试过仍失败才算这段失败。
+		tried := map[*sourceState]bool{}
+		for attempt := 0; attempt < MaxChunkRetry*len(t.sources)+1; attempt++ {
 			select {
 			case <-t.cancel:
 				return
@@ -667,14 +812,21 @@ func (t *task) worker(m *Manager, cl *Client, w int) {
 				lastErr = errors.New("已暂停")
 				break
 			}
+			ss := t.pickSource()
+			if ss == nil {
+				lastErr = errors.New("所有源均不可用")
+				break
+			}
+			if tried[ss] && len(tried) >= len(t.sources) {
+				// 所有源都试过一轮 → 退避后重试新一轮
+				tried = map[*sourceState]bool{}
+				time.Sleep(time.Duration(attempt+1) * time.Second)
+			}
+			tried[ss] = true
 			var data []byte
 			var host string
 			var err error
-			if t.isURL {
-				data, host, err = cl.fetchURL(t.sourceURL, ch.start, ch.end)
-			} else {
-				data, host, err = cl.fetchDispatch(t.name, ch.start, ch.end)
-			}
+			data, host, err = cl.fetchSource(ss.src, ch.start, ch.end)
 			if err == nil && int64(len(data)) == ch.end-ch.start+1 {
 				f, oerr := os.OpenFile(t.outPath, os.O_CREATE|os.O_RDWR, 0o644)
 				if oerr != nil {
@@ -685,13 +837,17 @@ func (t *task) worker(m *Manager, cl *Client, w int) {
 					if werr != nil {
 						lastErr = werr
 					} else {
-						label := host
-						if !t.isURL {
-							label = hostLabelOf(host)
+						label := ss.src.Label
+						if label == "" {
+							label = host
 						}
 						st := t.statFor(label)
 						st.bytes.Add(int64(len(data)))
 						st.segs.Add(1)
+						ss.bytes.Add(int64(len(data)))
+						ss.segs.Add(1)
+						ss.fails.Store(0)
+						ss.down.Store(false)
 						t.doneBytes.Add(int64(len(data)))
 						t.mu.Lock()
 						t.chunks[idx].done = true
@@ -706,12 +862,18 @@ func (t *task) worker(m *Manager, cl *Client, w int) {
 				lastErr = fmt.Errorf("短读 %d/%d", len(data), ch.end-ch.start+1)
 			} else {
 				lastErr = err
+				ss.fails.Add(1)
+				if ss.fails.Load() >= int64(MaxChunkRetry) {
+					ss.down.Store(true) // 该源连续失败超限 → 停用
+				}
 				var he *HTTPError
-				if errors.As(err, &he) && he.Code == http.StatusUnauthorized && !t.isURL {
+				if errors.As(err, &he) && he.Code == http.StatusUnauthorized && ss.src.Kind == "afd" {
 					m.markUnauthorized()
 				}
 			}
-			time.Sleep(time.Duration(attempt+1) * time.Second)
+			if lastErr != nil {
+				time.Sleep(200 * time.Millisecond)
+			}
 		}
 		if lastErr != nil {
 			t.mu.Lock()
@@ -746,55 +908,29 @@ func (t *task) saveState() {
 	_ = os.WriteFile(t.outPath+stateSuffix, b, 0o600)
 }
 
-// StartURL: 游客模式 — 粘贴任意 HTTP(S) 直链的多线程分段下载。
+// StartURL: 单源直链下载 (游客可用) — StartMultiTask 的特例。
 func (m *Manager) StartURL(rawURL, outDir string, conns int) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", errors.New("仅支持 http(s):// 链接")
 	}
-	if conns < 1 {
-		conns = 1
-	}
 	name := filepath.Base(u.Path)
 	if name == "" || name == "/" || name == "." {
 		name = "download.bin"
 	}
-	if outDir == "" {
-		outDir, _ = os.Getwd()
-	}
-	outPath := filepath.Join(outDir, name)
-	m.mu.Lock()
-	for _, t := range m.tasks {
-		if t.sourceURL == rawURL && t.outPath == outPath && t.status() != "done" {
-			m.mu.Unlock()
-			return "", errors.New("相同任务已在列表中")
-		}
-	}
-	m.mu.Unlock()
-
-	size, err := m.cl.probeSizeURL(rawURL)
-	if err != nil {
-		return "", fmt.Errorf("探测文件大小失败: %w", err)
-	}
-	id := fmt.Sprintf("u%03d", m.counter.Add(1))
-	t := m.newTask(id, name, outPath, conns, true, rawURL, size, buildChunks(size))
-	m.mu.Lock()
-	m.tasks[id] = t
-	m.order = append(m.order, id)
-	m.mu.Unlock()
-	m.saveManifest()
-	t.startWorkers(m)
-	return id, nil
+	host := u.Host
+	return m.StartMultiTask(name, []Source{{URL: rawURL, Label: host, Kind: "url"}}, outDir, conns)
 }
 
-// Start: 集群模式 — 从已登录服务器的下载根多源分段下载。
-func (m *Manager) Start(name, outDir string, conns int) (string, error) {
-	if m.Session().Mode != "cluster" {
-		return "", errors.New("未登录服务器")
+// StartMultiTask v0.5.0: 多源分段下载 — 一个任务带多个源, 客户端把分段摊给
+// 各源并发拉 (源的调度见 task.pickSource)。size 由第一个可用源探测。
+func (m *Manager) StartMultiTask(name string, sources []Source, outDir string, conns int) (string, error) {
+	if len(sources) == 0 {
+		return "", errors.New("至少需要一个下载源")
 	}
 	name = strings.TrimSpace(name)
-	if name == "" || filepath.IsAbs(name) {
-		return "", errors.New("name 必须是服务器下载根相对路径")
+	if name == "" {
+		return "", errors.New("任务名不能为空")
 	}
 	if conns < 1 {
 		conns = 1
@@ -812,12 +948,34 @@ func (m *Manager) Start(name, outDir string, conns int) (string, error) {
 	}
 	m.mu.Unlock()
 
-	size, err := m.cl.PanelFileStat(name)
-	if err != nil {
-		return "", err
+	// 探测大小: 依次试各源, 第一个成功的即用其大小
+	var size int64
+	var probeErr error
+	for _, s := range sources {
+		if s.Kind == "afd" {
+			// afd 源: 用该服务器的会话探测 (HEAD)
+			if sz, err := m.probeSourceSize(s); err == nil {
+				size = sz
+				break
+			} else {
+				probeErr = err
+				continue
+			}
+		}
+		sz, err := m.cl.probeSizeURL(s.URL)
+		if err == nil {
+			size = sz
+			probeErr = nil
+			break
+		}
+		probeErr = err
 	}
-	id := fmt.Sprintf("t%03d", m.counter.Add(1))
-	t := m.newTask(id, name, outPath, conns, false, "", size, buildChunks(size))
+	if size <= 0 {
+		return "", fmt.Errorf("探测文件大小失败: %v", probeErr)
+	}
+
+	id := fmt.Sprintf("m%03d", m.counter.Add(1))
+	t := m.newTask(id, name, outPath, conns, sources, size, buildChunks(size))
 	m.mu.Lock()
 	m.tasks[id] = t
 	m.order = append(m.order, id)
@@ -826,6 +984,42 @@ func (m *Manager) Start(name, outDir string, conns int) (string, error) {
 	t.saveState()
 	t.startWorkers(m)
 	return id, nil
+}
+
+// probeSourceSize: 用 afd 源的凭证 HEAD 探测大小。
+func (m *Manager) probeSourceSize(s Source) (int64, error) {
+	req, _ := http.NewRequest(http.MethodHead, s.URL, nil)
+	if s.Cookie != "" {
+		req.Header.Set("Cookie", s.Cookie)
+	}
+	if s.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.Token)
+	}
+	resp, err := m.cl.inner.http.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return resp.ContentLength, nil
+}
+
+// Start: 已登录服务器上的文件 → 多源任务 (在所有已登录服务器匹配同名文件)。
+func (m *Manager) Start(name, outDir string, conns int) (string, error) {
+	if m.Session().Mode != "cluster" {
+		return "", errors.New("未登录服务器")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" || filepath.IsAbs(name) {
+		return "", errors.New("name 必须是服务器下载根相对路径")
+	}
+	sources, err := m.sourcesForFile(name)
+	if err != nil {
+		return "", err
+	}
+	return m.StartMultiTask(filepath.Base(name), sources, outDir, conns)
 }
 
 // ClusterNodes: 登录服务器自报的集群成员 (bt/status nodes, 仅登录态可见)。
@@ -949,9 +1143,18 @@ func (m *Manager) States() []TaskView {
 		outPath := t.outPath
 		created := t.created
 		conns := t.conns
+		// 协议标签: 多源 = "多源下载"; 单源外部直链 = "HTTP 直链"
 		proto := "HTTP 直链"
-		if !t.isURL {
-			proto = "HTTP 多源"
+		var srcList []string
+		if len(t.sources) > 1 {
+			proto = "多源下载"
+		}
+		for _, s := range t.sources {
+			lbl := s.src.Label
+			if lbl == "" {
+				lbl = s.src.URL
+			}
+			srcList = append(srcList, lbl)
 		}
 		t.mu.Unlock()
 
@@ -968,7 +1171,10 @@ func (m *Manager) States() []TaskView {
 		for i, ch := range t.chunks {
 			chunks[i] = ChunkView{Start: ch.start, End: ch.end, Done: ch.done, By: ch.by}
 		}
-		src := t.sourceURL
+		src := ""
+		if len(srcList) > 0 {
+			src = srcList[0]
+		}
 		t.mu.Unlock()
 
 		var doneCount int64
@@ -983,7 +1189,7 @@ func (m *Manager) States() []TaskView {
 			ID: t.id, Name: t.name, Proto: proto, Source: src, Path: outPath,
 			Created: created.Format("01-02 15:04"), Status: st, Error: errStr,
 			Size: t.size, Done: done, Speed: speed, Conns: conns,
-			PerNode: per, Chunks: chunks,
+			PerNode: per, Chunks: chunks, Sources: srcList,
 		})
 	}
 	return out
@@ -1084,3 +1290,145 @@ func (m *Manager) ListFiles() ([]FileEntry, error) {
 
 // DefaultDir: 默认下载目录 (前端设置页展示)。
 func (m *Manager) DefaultDir() string { return "" }
+
+// --- v0.5.0: 多服务器文件库 + 多源构造 --------------------------------------
+
+// serverLabel: 服务器显示名 — 取 URL 主机名去端口; 同一集群的机器可用
+// 自定义名 (配置里 servers[].name 未用, 先用主机名, 前端可再美化)。
+func serverLabel(base string) string {
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return base
+	}
+	return u.Hostname()
+}
+
+// serverLabels: 为所有已登录服务器分配**唯一**显示名 (hostname 重复则补端口) —
+// 文件库按 label 合并来源, label 撞车会把两个源并成一个。
+func (m *Manager) serverLabels() map[string]string {
+	servers := m.loggedServers()
+	labels := make(map[string]string, len(servers))
+	used := map[string]int{}
+	for _, s := range servers {
+		base := serverLabel(s.URL)
+		n := used[base]
+		used[base] = n + 1
+		lbl := base
+		if n > 0 {
+			if u, err := url.Parse(s.URL); err == nil && u.Port() != "" {
+				lbl = base + ":" + u.Port()
+			} else {
+				lbl = base + " (" + strconv.Itoa(n+1) + ")"
+			}
+		}
+		labels[s.URL] = lbl
+	}
+	return labels
+}
+
+// loggedServers: 已登录 (有会话) 的服务器列表。
+func (m *Manager) loggedServers() []Server {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Server, 0, len(m.conf.Servers))
+	for _, s := range m.conf.Servers {
+		if s.Cookie != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// FileLibrary: 各已登录服务器下载根的文件, 按文件名合并 —— 同名文件在
+// 多台 AFD 上都存在 → 合并成一条, Sources 列出所有持有它的服务器
+// (下载时它们成为这个任务的多个源)。
+func (m *Manager) FileLibrary() ([]LibraryEntry, error) {
+	servers := m.loggedServers()
+	if len(servers) == 0 {
+		return nil, errors.New("未连接服务器")
+	}
+	labels := m.serverLabels()
+	type agg struct {
+		entry   LibraryEntry
+		bySrv   map[string]bool
+	}
+	order := []string{}
+	aggMap := map[string]*agg{}
+	for _, srv := range servers {
+		c := NewClient()
+		c.setSession(srv)
+		files, err := c.ListFiles()
+		if err != nil {
+			continue // 单台失败不影响其它
+		}
+		label := labels[srv.URL]
+		for _, f := range files {
+			if f.IsDir {
+				continue
+			}
+			a, ok := aggMap[f.Name]
+			if !ok {
+				a = &agg{entry: LibraryEntry{Name: f.Name, Size: f.Size, ModTime: f.ModTime}, bySrv: map[string]bool{}}
+				aggMap[f.Name] = a
+				order = append(order, f.Name)
+			}
+			if !a.bySrv[label] {
+				a.bySrv[label] = true
+				a.entry.Sources = append(a.entry.Sources, LibrarySource{Server: label, URL: srv.URL})
+			}
+		}
+	}
+	out := make([]LibraryEntry, 0, len(order))
+	for _, n := range order {
+		out = append(out, aggMap[n].entry)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// sourcesForFile: 在所有已登录服务器上找同名文件 → 生成多源列表。
+// 每个源带该服务器自己的会话凭证 (cookie + token)。
+func (m *Manager) sourcesForFile(name string) ([]Source, error) {
+	servers := m.loggedServers()
+	if len(servers) == 0 {
+		return nil, errors.New("未连接服务器")
+	}
+	base := filepath.Base(name)
+	labels := m.serverLabels()
+	var out []Source
+	for _, srv := range servers {
+		c := NewClient()
+		c.setSession(srv)
+		files, err := c.ListFiles()
+		if err != nil {
+			continue
+		}
+		for _, f := range files {
+			if f.IsDir || f.Name != base {
+				continue
+			}
+			out = append(out, Source{
+				URL:    strings.TrimRight(srv.URL, "/") + "/api/files/download?name=" + url.QueryEscape(base),
+				Label:  labels[srv.URL],
+				Cookie: srv.Cookie,
+				Token:  srv.Token,
+				Kind:   "afd",
+			})
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("所有服务器上都没有 %s", base)
+	}
+	return out, nil
+}
+
+// BuildMultiSourceTask: 文件库条目 → 多源下载任务 (所有持有该文件的服务器
+// 都成为源)。这是"多元下载"的主入口。
+func (m *Manager) BuildMultiSourceTask(name, outDir string, conns int) (string, error) {
+	sources, err := m.sourcesForFile(name)
+	if err != nil {
+		return "", err
+	}
+	return m.StartMultiTask(filepath.Base(name), sources, outDir, conns)
+}

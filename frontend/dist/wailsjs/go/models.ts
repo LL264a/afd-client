@@ -36,6 +36,57 @@ export namespace engine {
 	        this.mod_time = source["mod_time"];
 	    }
 	}
+	export class LibrarySource {
+	    server: string;
+	    url: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new LibrarySource(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.server = source["server"];
+	        this.url = source["url"];
+	    }
+	}
+	export class LibraryEntry {
+	    name: string;
+	    size: number;
+	    mod_time: string;
+	    sources: LibrarySource[];
+	
+	    static createFrom(source: any = {}) {
+	        return new LibraryEntry(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.size = source["size"];
+	        this.mod_time = source["mod_time"];
+	        this.sources = this.convertValues(source["sources"], LibrarySource);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
 	export class NodeStatView {
 	    label: string;
 	    bytes: number;
@@ -72,11 +123,26 @@ export namespace engine {
 	        this.is_local = source["is_local"];
 	    }
 	}
+	export class ServerView {
+	    url: string;
+	    user: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ServerView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.url = source["url"];
+	        this.user = source["user"];
+	    }
+	}
 	export class SessionView {
 	    mode: string;
 	    base?: string;
 	    user?: string;
 	    error?: string;
+	    servers?: ServerView[];
 	
 	    static createFrom(source: any = {}) {
 	        return new SessionView(source);
@@ -88,6 +154,45 @@ export namespace engine {
 	        this.base = source["base"];
 	        this.user = source["user"];
 	        this.error = source["error"];
+	        this.servers = this.convertValues(source["servers"], ServerView);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class Source {
+	    url: string;
+	    label: string;
+	    cookie: string;
+	    token: string;
+	    kind: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Source(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.url = source["url"];
+	        this.label = source["label"];
+	        this.cookie = source["cookie"];
+	        this.token = source["token"];
+	        this.kind = source["kind"];
 	    }
 	}
 	export class TaskView {
@@ -104,6 +209,7 @@ export namespace engine {
 	    speed: number;
 	    conns: number;
 	    per_node: NodeStatView[];
+	    sources?: string[];
 	    chunks: ChunkView[];
 	
 	    static createFrom(source: any = {}) {
@@ -125,6 +231,7 @@ export namespace engine {
 	        this.speed = source["speed"];
 	        this.conns = source["conns"];
 	        this.per_node = this.convertValues(source["per_node"], NodeStatView);
+	        this.sources = source["sources"];
 	        this.chunks = this.convertValues(source["chunks"], ChunkView);
 	    }
 	

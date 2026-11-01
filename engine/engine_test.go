@@ -402,3 +402,264 @@ func TestStart_RequiresLogin(t *testing.T) {
 		t.Fatal("未登录时 Start 应报错")
 	}
 }
+
+// --- v0.5.0: 多源分段下载 ---------------------------------------------------
+
+// multiRangeServer: 支持 Range 的静态服务器 (多源测试用)。
+type multiRangeServer struct {
+	payload []byte
+	hits    atomic.Int64
+}
+
+func (rs *multiRangeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	total := int64(len(rs.payload))
+	w.Header().Set("Accept-Ranges", "bytes")
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+		return
+	}
+	rs.hits.Add(1)
+	start, end := int64(0), total-1
+	if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+		parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+		if v, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
+			start = v
+		}
+		if len(parts) == 2 && parts[1] != "" {
+			if v, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+				end = v
+			}
+		}
+		if start >= total {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if end >= total {
+			end = total - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(rs.payload[start : end+1])
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+	_, _ = w.Write(rs.payload)
+}
+
+// TestStartMultiTask_SplitsAcrossSources: 两个源各供约一半, 落盘 sha256
+// 与源一致, 且 per_node 里两个源都有贡献 (真正的多元下载)。
+func TestStartMultiTask_SplitsAcrossSources(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 6<<20) // 6MB → 1 段 (8MB/段) — 用更小的段保证多源
+	payload = payload[:1<<20]
+	_ = payload
+	big := make([]byte, 20<<20) // 20MB → 3 段
+	if _, err := rand.Read(big); err != nil {
+		t.Fatal(err)
+	}
+	rs1 := &multiRangeServer{payload: big}
+	rs2 := &multiRangeServer{payload: big}
+	s1 := httptest.NewServer(rs1)
+	defer s1.Close()
+	s2 := httptest.NewServer(rs2)
+	defer s2.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outDir := t.TempDir()
+	sources := []Source{
+		{URL: s1.URL + "/f.bin", Label: "源A", Kind: "url"},
+		{URL: s2.URL + "/f.bin", Label: "源B", Kind: "url"},
+	}
+	id, err := m.StartMultiTask("f.bin", sources, outDir, 4)
+	if err != nil {
+		t.Fatalf("StartMultiTask: %v", err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	var st TaskView
+	for time.Now().Before(deadline) {
+		for _, tv := range m.States() {
+			if tv.ID == id {
+				st = tv
+			}
+		}
+		if st.Status == "done" || st.Status == "error" {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if st.Status != "done" {
+		t.Fatalf("任务状态 = %q err=%q", st.Status, st.Error)
+	}
+	if st.Done != int64(len(big)) {
+		t.Fatalf("已下载 %d, 期望 %d", st.Done, len(big))
+	}
+	// 落盘内容一致
+	got, err := os.ReadFile(filepath.Join(outDir, "f.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256(big)
+	if sha256.Sum256(got) != want {
+		t.Fatal("落盘内容与源不一致")
+	}
+	// 两个源都应有贡献
+	labels := map[string]int64{}
+	for _, p := range st.PerNode {
+		labels[p.Label] = p.Bytes
+	}
+	if len(labels) != 2 {
+		t.Fatalf("应有两个来源有贡献, got %+v", labels)
+	}
+	for l, b := range labels {
+		if b <= 0 {
+			t.Fatalf("来源 %s 贡献 0 字节", l)
+		}
+	}
+	if len(st.Sources) != 2 {
+		t.Fatalf("Sources 应列两个源, got %v", st.Sources)
+	}
+}
+
+// TestStartMultiTask_FailingSourceFallsBack: 一个源 404, 另一个正常 →
+// 任务仍能完成 (单源故障自动切换)。
+func TestStartMultiTask_FailingSourceFallsBack(t *testing.T) {
+	useTempConfig(t)
+	big := make([]byte, 12<<20)
+	if _, err := rand.Read(big); err != nil {
+		t.Fatal(err)
+	}
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "gone", http.StatusNotFound)
+	}))
+	defer bad.Close()
+	good := httptest.NewServer(&multiRangeServer{payload: big})
+	defer good.Close()
+
+	m, _ := NewManager()
+	outDir := t.TempDir()
+	sources := []Source{
+		{URL: bad.URL + "/f.bin", Label: "坏源", Kind: "url"},
+		{URL: good.URL + "/f.bin", Label: "好源", Kind: "url"},
+	}
+	id, err := m.StartMultiTask("f2.bin", sources, outDir, 4)
+	if err != nil {
+		t.Fatalf("StartMultiTask: %v", err)
+	}
+	deadline := time.Now().Add(40 * time.Second)
+	var st TaskView
+	for time.Now().Before(deadline) {
+		for _, tv := range m.States() {
+			if tv.ID == id {
+				st = tv
+			}
+		}
+		if st.Status == "done" || st.Status == "error" {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if st.Status != "done" {
+		t.Fatalf("坏源应被跳过, 由好源完成; 状态 = %q err=%q", st.Status, st.Error)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "f2.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(got) != sha256.Sum256(big) {
+		t.Fatal("落盘内容与源不一致")
+	}
+}
+
+// TestBuildMultiSourceTask_MergesSameFileAcrossServers: 两台假面板各有同名
+// 文件 → 文件库合并成一条 (2 源), 点下载 → 多源任务。
+func TestBuildMultiSourceTask_MergesSameFileAcrossServers(t *testing.T) {
+	useTempConfig(t)
+	mk := func(name string, files []map[string]any) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/web-auth/login":
+				http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "sess-" + name})
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "token": "tok-" + name})
+			case "/api/files":
+				_ = json.NewEncoder(w).Encode(files)
+			case "/api/files/download":
+				// 真实 AFD 的下载端点 (Range 支持)
+				body := make([]byte, 4096)
+				for i := range body { body[i] = byte(i) }
+				w.Header().Set("Accept-Ranges", "bytes")
+				if r.Method == http.MethodHead {
+					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+					return
+				}
+				start, end := 0, len(body)-1
+				if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+					parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+					if v, err := strconv.Atoi(parts[0]); err == nil { start = v }
+					if len(parts) == 2 && parts[1] != "" {
+						if v, err := strconv.Atoi(parts[1]); err == nil { end = v }
+					}
+					if end >= len(body) { end = len(body) - 1 }
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(body)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(body[start : end+1])
+					return
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				_, _ = w.Write(body)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+	}
+	// 两台各有共同文件 movie.mp4 与各自独有文件 (同名合并 → 多源)
+	s1 := mk("srv1", []map[string]any{
+		{"name": "movie.mp4", "size": 4096, "is_dir": false, "mod_time": "11-02 10:00"},
+		{"name": "only-1.txt", "size": 10, "is_dir": false, "mod_time": "11-02 10:00"},
+	})
+	defer s1.Close()
+	s2 := mk("srv2", []map[string]any{
+		{"name": "movie.mp4", "size": 4096, "is_dir": false, "mod_time": "11-02 10:00"},
+		{"name": "only-2.txt", "size": 20, "is_dir": false, "mod_time": "11-02 10:00"},
+	})
+	defer s2.Close()
+
+	m, _ := NewManager()
+	if _, err := m.Login(s1.URL, "u", "p"); err != nil {
+		t.Fatalf("Login1: %v", err)
+	}
+	if _, err := m.Login(s2.URL, "u", "p"); err != nil {
+		t.Fatalf("Login2: %v", err)
+	}
+	if n := len(m.Session().Servers); n != 2 {
+		t.Fatalf("应有 2 台服务器, got %d", n)
+	}
+	lib, err := m.FileLibrary()
+	if err != nil {
+		t.Fatalf("FileLibrary: %v", err)
+	}
+	byName := map[string]LibraryEntry{}
+	for _, e := range lib {
+		byName[e.Name] = e
+	}
+	mv, ok := byName["movie.mp4"]
+	if !ok {
+		t.Fatal("文件库应含 movie.mp4")
+	}
+	if len(mv.Sources) != 2 {
+		t.Fatalf("同名文件应合并为 2 源, got %+v", mv.Sources)
+	}
+	if o, ok := byName["only-1.txt"]; !ok || len(o.Sources) != 1 {
+		t.Fatalf("只在一台的文件应为 1 源, got %+v", o)
+	}
+	if o, ok := byName["only-2.txt"]; !ok || len(o.Sources) != 1 {
+		t.Fatalf("只在一台的文件应为 1 源, got %+v", o)
+	}
+	// 构建多源任务
+	outDir := t.TempDir()
+	if _, err := m.BuildMultiSourceTask("movie.mp4", outDir, 4); err != nil {
+		t.Fatalf("BuildMultiSourceTask: %v", err)
+	}
+}

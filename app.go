@@ -17,7 +17,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.4.0"
+const appVersion = "v0.5.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -129,3 +129,19 @@ func (a *App) DefaultDir() string { return defaultDownloadDir() }
 
 // RememberedURL: 上次用过的服务器地址 (登录页预填; 不是凭据)。
 func (a *App) RememberedURL() string { return a.manager.RememberedURL() }
+
+// Disconnect: 断开指定服务器 (v0.5.0)。
+func (a *App) Disconnect(idx int) { a.manager.Disconnect(idx) }
+
+// FileLibrary: 各已连接服务器的文件 (同名文件已合并, Sources 列出持有它的服务器)。
+func (a *App) FileLibrary() ([]engine.LibraryEntry, error) { return a.manager.FileLibrary() }
+
+// BuildMultiSourceTask: 文件库条目 → 多源下载任务 (所有持有它的服务器成为源)。
+func (a *App) BuildMultiSourceTask(name, outDir string, conns int) (string, error) {
+	return a.manager.BuildMultiSourceTask(name, outDir, conns)
+}
+
+// StartMultiTask: 自定义多源任务 (前端把多行 URL 传上来)。
+func (a *App) StartMultiTask(name string, sources []engine.Source, outDir string, conns int) (string, error) {
+	return a.manager.StartMultiTask(name, sources, outDir, conns)
+}

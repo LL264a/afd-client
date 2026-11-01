@@ -102,7 +102,7 @@ setTimeout(() => {
     chunks: [],
   };
   const clusterTask = {
-    id: "t1", proto: "HTTP 多源", name: "movie.mp4", size: 2.34 * 1024 * 1024 * 1024,
+    id: "t1", proto: "多源下载", name: "movie.mp4", size: 2.34 * 1024 * 1024 * 1024,
     done: 1.4 * 1024 * 1024 * 1024, speed: 6.4, conns: 8, status: "down",
     source: "",
     per_node: [
@@ -133,8 +133,8 @@ setTimeout(() => {
   global.__setTab("nodes");
   global.__renderDetail();
   const c = el("dt-nodes")._html;
-  check(c.includes("供流中"), "集群任务节点页签显示「供流中」");
-  check(c.includes("节点进度"), "集群任务含节点进度列");
+  check(c.includes("供流中"), "多源任务来源页签显示「供流中」");
+  check(c.includes("来源进度"), "多源任务含来源进度列");
   check(c.includes("SZ") && c.includes("HK"), "集群任务显示 SZ/HK 各自分段");
 
   // --- 链接页签 ---
@@ -142,6 +142,11 @@ setTimeout(() => {
   global.__renderDetail();
   const cl = el("dt-links")._html;
   check(!cl.includes("/api/files/download?name=") || cl.includes("服务器直链"), "链接页签渲染正常");
+
+  // 游客首屏不应有登录表单 (v0.5.0: 登录在设置页)
+  check(!html.includes("view-login"), "index.html 无独立登录页");
+  check(!appjs.includes("view-login"), "app.js 无独立登录页逻辑");
+  check(html.includes("srv-base"), "设置页含服务器连接表单");
 
   console.log(fail === 0 ? "\n全部通过 ✓" : `\n${fail} 项失败`);
   process.exit(fail === 0 ? 0 : 1);
