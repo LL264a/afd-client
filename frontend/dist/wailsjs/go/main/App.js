@@ -6,6 +6,10 @@ export function BuildMultiSourceTask(arg1, arg2, arg3) {
   return window['go']['main']['App']['BuildMultiSourceTask'](arg1, arg2, arg3);
 }
 
+export function ChooseDir() {
+  return window['go']['main']['App']['ChooseDir']();
+}
+
 export function ClusterNodes() {
   return window['go']['main']['App']['ClusterNodes']();
 }
@@ -18,8 +22,8 @@ export function Disconnect(arg1) {
   return window['go']['main']['App']['Disconnect'](arg1);
 }
 
-export function FileLibrary() {
-  return window['go']['main']['App']['FileLibrary']();
+export function FileLibrary(arg1) {
+  return window['go']['main']['App']['FileLibrary'](arg1);
 }
 
 export function ListFiles() {
@@ -56,6 +60,22 @@ export function ResumeTask(arg1) {
 
 export function Session() {
   return window['go']['main']['App']['Session']();
+}
+
+export function SetChunkMB(arg1) {
+  return window['go']['main']['App']['SetChunkMB'](arg1);
+}
+
+export function SetDownloadDir(arg1) {
+  return window['go']['main']['App']['SetDownloadDir'](arg1);
+}
+
+export function SetMaxConcurrent(arg1) {
+  return window['go']['main']['App']['SetMaxConcurrent'](arg1);
+}
+
+export function Settings() {
+  return window['go']['main']['App']['Settings']();
 }
 
 export function StartMultiTask(arg1, arg2, arg3, arg4) {

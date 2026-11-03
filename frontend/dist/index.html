@@ -60,8 +60,11 @@
       <div id="view-lib" hidden>
         <div class="viewhead">
           <h2>文件库</h2>
-          <span class="sub">集群下载根 · SZ + HK 已同步</span>
+          <span class="sub" id="lib-sub">已连接服务器</span>
+          <span class="spacer"></span>
+          <button class="btn" type="button" id="lib-refresh">刷新</button>
         </div>
+        <div class="crumbs" id="lib-crumbs"></div>
         <div class="card pad0">
           <table class="tbl">
             <thead><tr><th>名称</th><th class="num">大小</th><th>修改时间</th><th style="width:200px"></th></tr></thead>
@@ -76,8 +79,22 @@
         <div class="sec">常规</div>
         <div class="card">
           <div class="setrow"><div><div class="lab">下载目录</div><div class="desc" id="set-dir">—</div></div><button class="btn" type="button" id="btn-chgdir">更改</button></div>
-          <div class="setrow"><div><div class="lab">同时下载任务数</div><div class="desc">超过排入队列, 自动依次开始</div></div><div class="pill" id="set-conns">8</div></div>
-          <div class="setrow"><div><div class="lab">分段大小</div><div class="desc">段越小, 断点续传越细</div></div><div class="pill">8 MB</div></div>
+          <div class="setrow"><div><div class="lab">同时下载任务数</div><div class="desc">超出的任务排队, 按先后依次开始</div></div>
+            <select class="tselect" id="set-conns" style="width:120px;height:32px">
+              <option value="0">不限</option>
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+              <option value="6">6</option>
+            </select></div>
+          <div class="setrow"><div><div class="lab">分段大小</div><div class="desc">段越小, 断点续传越细 (只影响新建任务)</div></div>
+            <select class="tselect" id="set-chunk" style="width:120px;height:32px">
+              <option value="4">4 MB</option>
+              <option value="8">8 MB</option>
+              <option value="16">16 MB</option>
+              <option value="32">32 MB</option>
+            </select></div>
         </div>
         <div class="sec">协议</div>
         <div class="card">
@@ -106,12 +123,10 @@
     <div class="dialog">
       <div class="dhead"><span class="ico">＋</span>新建下载任务</div>
       <div class="dbody">
-        <div class="flabel"><span>下载链接 (每行一条 · 支持 HTTP / FTP / magnet)</span><span class="pill" id="dlg-proto">自动识别: 粘贴链接后检测</span></div>
+        <div class="flabel"><span>下载链接 (每行一条 · 多行即多源并发)</span><span class="pill" id="dlg-proto">自动识别: 粘贴链接后检测</span></div>
         <textarea class="tarea" id="dlg-urls" placeholder="https://afd.ll264a.xin/api/files/download?name=..."></textarea>
-        <div class="flabel"><span>保存位置</span></div>
-        <select class="tselect" id="dlg-dir"><option value="">默认 (E:\Download)</option></select>
-        <div class="flabel"><span>开始方式</span></div>
-        <select class="tselect" id="dlg-start"><option value="now">立即开始 (多源调度)</option><option value="manual">手动开始</option></select>
+        <div class="flabel"><span>保存位置</span><button class="btn" type="button" id="dlg-chgdir" style="padding:2px 8px;font-size:11px">更改</button></div>
+        <div class="dirline" id="dlg-dir">—</div>
       </div>
       <div class="dfoot">
         <button class="btn" id="dlg-cancel" type="button">取消</button>

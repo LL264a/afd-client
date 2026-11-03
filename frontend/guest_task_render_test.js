@@ -1,13 +1,20 @@
-// frontend/guest_task_render_test.js — 游客模式任务详情「节点」页签渲染验证。
+// frontend/guest_task_render_test.js — 前端渲染契约测试 (游客模式 + 文件库 + 设置)。
 //
-// 目的: 断言游客直链任务的详情里**没有**集群节点语义 (无「供流中」/「节点进度」
-// / SZ / HK), 只显示下载来源主机; 集群任务才显示 SZ/HK 分段明细。
+// 目的: 断言
+//   1. 游客直链任务的详情里**没有**集群节点语义 (无「供流中」/ SZ / HK);
+//   2. 集群任务显示各来源的分段明细;
+//   3. 单源任务的进度条用的是有颜色的 seg (one) —— 透明进度条 = 看起来没在下载;
+//   4. 任务卡片可打开详情 (data-open 有点击处理器);
+//   5. 文件库支持子目录 (面包屑 + 打开按钮) 与同名多源;
+//   6. 设置页的并发数/分段大小是真实控件, 下载目录可更改;
+//   7. 死控件已清理 (开始方式下拉)。
 // 跑法: node frontend/guest_task_render_test.js
 
 const fs = require("fs");
 const path = require("path");
 const html = fs.readFileSync(path.join(__dirname, "dist", "index.html"), "utf8");
 const appjs = fs.readFileSync(path.join(__dirname, "dist", "app.js"), "utf8");
+const css = fs.readFileSync(path.join(__dirname, "dist", "style.css"), "utf8");
 
 // ---- 最小 DOM stub: 记录 innerHTML, 记录 querySelector 命中 ----
 const store = {};
@@ -64,20 +71,40 @@ global.lucide = { createIcons() {} };
 global.go = { main: { App: null } };
 
 // ---- App stub: 游客模式 ----
+const LIBRARY = {
+  path: "",
+  truncated: false,
+  total: 2,
+  entries: [
+    { name: "sub", path: "sub", size: 0, is_dir: true, mod_time: "11-02 10:00",
+      sources: [{ server: "SZ", url: "https://sz" }] },
+    { name: "movie.mp4", path: "movie.mp4", size: 4096, is_dir: false, mod_time: "11-02 10:00",
+      sources: [{ server: "SZ", url: "https://sz" }, { server: "HK", url: "https://hk" }] },
+  ],
+};
 const App = {
-  Version: async () => "v0.4.0",
+  Version: async () => "v0.6.0",
   DefaultDir: async () => "E:\\Download",
+  Settings: async () => ({ download_dir: "E:\\Download", max_concurrent: 0, chunk_mb: 8 }),
   Session: async () => ({ mode: "empty" }),
   Unauthorized: async () => false,
   RememberedURL: async () => "",
   Login: async () => ({ mode: "cluster" }),
   Logout: async () => {},
   ListFiles: async () => [],
+  FileLibrary: async (p) => Object.assign({}, LIBRARY, { path: p || "" }),
   ClusterNodes: async () => [],
   StartTask: async () => "t1",
   StartURL: async () => "u1",
+  StartMultiTask: async () => "u1",
+  BuildMultiSourceTask: async () => "u1",
   TaskStates: async () => [],
   PauseTask() {}, ResumeTask() {}, RemoveTask() {},
+  Disconnect: async () => {},
+  ChooseDir: async () => "",
+  SetDownloadDir: async () => {},
+  SetMaxConcurrent: async () => {},
+  SetChunkMB: async () => {},
 };
 global.App = App;
 global.go.main.App = App;
@@ -90,7 +117,7 @@ setTimeout(() => {
   // 注入一个游客直链任务 + 一个集群任务, 然后直接调用内部渲染
   const appjs2 = appjs.replace(
     /\(async function init\(\) \{[\s\S]*?\)\(\);/,
-    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; })();"
+    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; })();"
   );
   new Function(appjs2)();
 
@@ -143,11 +170,50 @@ setTimeout(() => {
   const cl = el("dt-links")._html;
   check(!cl.includes("/api/files/download?name=") || cl.includes("服务器直链"), "链接页签渲染正常");
 
-  // 游客首屏不应有登录表单 (v0.5.0: 登录在设置页)
-  check(!html.includes("view-login"), "index.html 无独立登录页");
-  check(!appjs.includes("view-login"), "app.js 无独立登录页逻辑");
-  check(html.includes("srv-base"), "设置页含服务器连接表单");
+  // --- 进度条可见性 (v0.6.0 修: seg one/alt 之前没有颜色定义) ---
+  const row = global.__taskRow(guestTask);
+  check(row.includes('class="seg one"'), "单源任务进度条用 seg one");
+  check(css.includes(".bar .seg.one"), "CSS 定义了 .bar .seg.one (进度条可见)");
+  check(css.includes(".sw.one"), "CSS 定义了 .sw.one (图例色块可见)");
+  check(css.includes(".blk.one"), "CSS 定义了 .blk.one (分块格可见)");
 
-  console.log(fail === 0 ? "\n全部通过 ✓" : `\n${fail} 项失败`);
-  process.exit(fail === 0 ? 0 : 1);
+  // --- 任务卡片可打开详情 ---
+  check(row.includes('data-open="u1"'), "任务卡片带 data-open");
+  check(appjs.includes('closest("[data-open]")'), "app.js 有 data-open 点击处理器");
+
+  // --- 排队态 ---
+  const queued = Object.assign({}, guestTask, { status: "queued" });
+  const qrow = global.__taskRow(queued);
+  check(qrow.includes("排队中"), "排队中的任务显示「排队中」");
+
+  // --- 文件库 (子目录 + 多源合并) ---
+  global.__setSession({ mode: "cluster", servers: [{ url: "https://sz", user: "u" }, { url: "https://hk", user: "u" }] });
+  global.__refreshLibrary("").then(() => {
+    const lb = el("lib-body")._html;
+    check(lb.includes("movie.mp4"), "文件库列出文件");
+    check(lb.includes("多源下载"), "文件库文件有多源下载按钮");
+    check(lb.includes("2 源"), "同名文件在两台服务器上 → 标记 2 源");
+    check(lb.includes("data-lib-open=\"sub\""), "目录条目有打开按钮");
+    const crumbs = el("lib-crumbs")._html;
+    check(crumbs.includes("下载根"), "面包屑含下载根");
+    check(html.includes("lib-crumbs"), "index.html 含面包屑容器");
+
+    // --- 设置页 ---
+    global.__renderSettings();
+    const set = el("set-servers")._html;
+    check(set.includes("https://sz"), "设置页列出已连接服务器");
+    check(set.includes('data-disc="https://sz"'), "断开按钮带服务器地址 (按地址断开)");
+    check(html.includes('id="set-conns"'), "设置页有同时下载任务数控件");
+    check(html.includes('id="set-chunk"'), "设置页有分段大小控件");
+    check(html.includes('id="btn-chgdir"'), "设置页有更改下载目录按钮");
+    check(html.includes('id="dlg-chgdir"'), "新建对话框有更改目录按钮");
+    check(!html.includes("dlg-start"), "index.html 已移除死控件「开始方式」");
+    check(!appjs.includes("dlg-start"), "app.js 已移除死控件「开始方式」");
+    check(!html.includes("view-login"), "index.html 无独立登录页");
+    check(!appjs.includes("view-login"), "app.js 无独立登录页逻辑");
+    check(html.includes("srv-base"), "设置页含服务器连接表单");
+
+    console.log(fail === 0 ? "\n全部通过 ✓" : `\n${fail} 项失败`);
+    process.exit(fail === 0 ? 0 : 1);
+  });
 }, 400);

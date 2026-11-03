@@ -1,0 +1,467 @@
+package engine
+
+// http.go — HTTP 层: 面板请求 + 分段抓取。
+//
+// 两个传输层分开:
+//   - 面板: 走面板自己的 TLS 终止与压缩, 但**必须有超时** —— 服务器挂住时
+//     UI 会永久转圈 (v0.5.0 之前 http.Client 没有 Timeout)。
+//   - 下载: 关闭透明压缩 + 大连接池, 见 newTransport 的注释。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// panelTimeout: 面板请求超时 (登录可能慢, 但不能无限等)。
+	panelTimeout = 60 * time.Second
+	// chunkTimeout: 单个分段的抓取上限 (响应头等待 + body 读完)。
+	chunkTimeout = 15 * time.Minute
+	// probeTimeout: 探测请求超时。
+	probeTimeout = 20 * time.Second
+)
+
+// errRangeUnsupported: 服务器忽略了 Range 请求。
+//
+// 不能把整份响应按分段偏移写盘 —— 那会把文件开头写进文件中间, 内容直接
+// 损坏。碰到这种服务器必须改走单流模式 (stream)。
+var errRangeUnsupported = errors.New("服务器不支持分段下载 (Range)")
+
+// errBadContentRange: 服务器回的 Content-Range 与请求的起点不一致。
+// 重试没有意义 (服务器就是给错了), 直接失败 —— 否则会白等 20 多秒。
+var errBadContentRange = errors.New("Content-Range 起点不符")
+
+// newTransport: 面板与下载各一份传输层。
+//
+//   - DisableCompression: 下载端必须拿**原始字节**。Go 默认会加
+//     Accept-Encoding: gzip 并透明解压 —— 服务器若对文件做了 gzip, 解压后
+//     的字节数与分段偏移不再对应, 落盘直接写坏文件。
+//   - MaxIdleConnsPerHost: Go 默认 2 —— 每个分段都要重做一次 TCP+TLS
+//     握手, 分段下载的吞吐会被握手吃掉。放大到 64。
+func newTransport(disableCompression bool) *http.Transport {
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DisableCompression:    disableCompression,
+		ForceAttemptHTTP2:     true,
+	}
+}
+
+var (
+	panelTransport = newTransport(false)
+	dlTransport    = newTransport(true)
+)
+
+// innerClient: 面板 HTTP 客户端 (带当前会话)。
+type innerClient struct {
+	http *http.Client
+	mu   sync.Mutex
+	srv  Server // 当前会话 (cookie/token)
+}
+
+// Client: 面板 + 下载客户端。
+type Client struct {
+	inner *innerClient
+	dl    *http.Client // 下载用 (不透明压缩, 无整体超时, 靠 ctx 兜底)
+}
+
+// NewClient: 创建客户端。
+func NewClient() *Client {
+	return &Client{
+		inner: &innerClient{http: &http.Client{Transport: panelTransport, Timeout: panelTimeout}},
+		dl:    &http.Client{Transport: dlTransport},
+	}
+}
+
+func (c *Client) applyAuth(req *http.Request) {
+	c.inner.mu.Lock()
+	srv := c.inner.srv
+	c.inner.mu.Unlock()
+	applySourceAuth(req, Source{Cookie: srv.Cookie, Token: srv.Token})
+}
+
+// applySourceAuth: 给请求挂上源的凭证。
+//
+// afd 源必须把凭证放进 Cookie (服务端认 afd_session); 跨 host 重定向时
+// Go 会剥掉 Authorization 与 Cookie —— 但 AFD 的 302 调度目标是带签名
+// (xauth) 的 URL, 不依赖 cookie, 所以照常跟随。
+func applySourceAuth(req *http.Request, s Source) {
+	if s.Cookie != "" {
+		req.Header.Set("Cookie", s.Cookie)
+	}
+	if s.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.Token)
+	}
+}
+
+func (c *Client) setSession(s Server) {
+	c.inner.mu.Lock()
+	defer c.inner.mu.Unlock()
+	c.inner.srv = s
+}
+
+func (c *Client) session() Server {
+	c.inner.mu.Lock()
+	defer c.inner.mu.Unlock()
+	return c.inner.srv
+}
+
+// Login: 面板账号密码登录 → 捕获会话 cookie 与 24h token。
+func (c *Client) Login(base, user, pass string) (Server, error) {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		return Server{}, errors.New("面板地址必须以 http(s):// 开头")
+	}
+	u := base + "/api/web-auth/login"
+	body := fmt.Sprintf(`{"username":%q,"password":%q}`, user, pass)
+	req, err := http.NewRequest(http.MethodPost, u, strings.NewReader(body))
+	if err != nil {
+		return Server{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.inner.http.Do(req)
+	if err != nil {
+		return Server{}, err
+	}
+	defer resp.Body.Close()
+	var lr struct {
+		OK    bool   `json:"ok"`
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&lr)
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return Server{}, errors.New("用户名或密码错误")
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return Server{}, errors.New("失败次数过多, 请稍后再试")
+	case resp.StatusCode == http.StatusConflict:
+		return Server{}, errors.New("该面板未配置登录账号")
+	case resp.StatusCode != http.StatusOK:
+		return Server{}, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var cookieVal string
+	for _, ck := range resp.Cookies() {
+		if ck.Name == sessionCookie {
+			cookieVal = ck.Name + "=" + ck.Value
+		}
+	}
+	if cookieVal == "" {
+		return Server{}, errors.New("登录成功但未返回会话 cookie")
+	}
+	srv := Server{URL: base, User: user, Cookie: cookieVal, Token: lr.Token}
+	c.setSession(srv)
+	return srv, nil
+}
+
+// LogoutServer: 通知服务器撤销某台服务器的会话 (best-effort)。
+func (c *Client) LogoutServer(srv Server) {
+	if srv.URL == "" || srv.Cookie == "" {
+		return
+	}
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(srv.URL, "/")+"/api/web-auth/logout", nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Cookie", srv.Cookie)
+	resp, err := c.inner.http.Do(req)
+	if err == nil {
+		resp.Body.Close()
+	}
+}
+
+// PanelGet: 带当前会话的面板 GET (JSON)。
+func (c *Client) PanelGet(path string, out interface{}) error {
+	srv := c.session()
+	return c.panelGetWith(srv, path, out)
+}
+
+// panelGetWith: 带指定服务器会话的面板 GET (JSON)。
+func (c *Client) panelGetWith(srv Server, path string, out interface{}) error {
+	b, err := c.panelGetRaw(srv, path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, out)
+}
+
+// panelGetRaw: 带指定服务器会话的面板 GET (原始字节)。
+func (c *Client) panelGetRaw(srv Server, path string) ([]byte, error) {
+	if srv.URL == "" {
+		return nil, errors.New("未登录")
+	}
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(srv.URL, "/")+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	applySourceAuth(req, Source{Cookie: srv.Cookie, Token: srv.Token})
+	resp, err := c.inner.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &HTTPError{Code: resp.StatusCode}
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+
+// HTTPError: 面板请求的非 200 响应。
+type HTTPError struct{ Code int }
+
+func (e *HTTPError) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
+
+// --- 探测 -------------------------------------------------------------------
+
+// probeResult: 单个下载源的探测结果。
+type probeResult struct {
+	size    int64 // 文件总长 (字节)
+	rangeOK bool  // 服务器是否支持 Range (决定能否分段)
+}
+
+// probeSource: 探测源的文件大小与 Range 支持能力。
+//
+// 判定顺序:
+//  ① HEAD + `Range: bytes=0-0` —— AFD 面板 (Go ServeFile) 会回 206, 一次
+//     拿到总长与能力;
+//  ② 若 HEAD 回了 200 (服务器对 HEAD 忽略 Range), 再用 GET + Range 确认 ——
+//     有的服务器只对 GET 支持 Range, 只看 HEAD 会误判成"不支持分段";
+//  ③ 都不行 → 纯 HEAD 兜底。
+func (c *Client) probeSource(ctx context.Context, s Source) (probeResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+
+	if res, ok, err := c.probeHead(ctx, s); err == nil && ok {
+		if res.rangeOK {
+			return res, nil
+		}
+		if res2, ok2, err2 := c.probeGet(ctx, s); err2 == nil && ok2 {
+			return res2, nil
+		}
+		return res, nil
+	}
+	if res, ok, err := c.probeGet(ctx, s); err == nil && ok {
+		return res, nil
+	}
+	// ③ 纯 HEAD (不支持 HEAD+Range 的服务器)
+	return c.probeHeadPlain(ctx, s)
+}
+
+func (c *Client) probeHead(ctx context.Context, s Source) (probeResult, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, s.URL, nil)
+	if err != nil {
+		return probeResult{}, false, err
+	}
+	applySourceAuth(req, s)
+	req.Header.Set("Range", "bytes=0-0")
+	resp, err := c.dl.Do(req)
+	if err != nil {
+		return probeResult{}, false, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		total := contentRangeTotal(resp.Header.Get("Content-Range"))
+		if total <= 0 {
+			return probeResult{}, false, fmt.Errorf("Content-Range 无总长")
+		}
+		return probeResult{size: total, rangeOK: true}, true, nil
+	case http.StatusOK:
+		if resp.ContentLength <= 0 {
+			return probeResult{}, false, fmt.Errorf("HEAD 无 Content-Length")
+		}
+		return probeResult{size: resp.ContentLength, rangeOK: false}, true, nil
+	}
+	return probeResult{}, false, fmt.Errorf("HTTP %d", resp.StatusCode)
+}
+
+// probeHeadPlain: 纯 HEAD (不带 Range) —— 拿 Content-Length。
+func (c *Client) probeHeadPlain(ctx context.Context, s Source) (probeResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, s.URL, nil)
+	if err != nil {
+		return probeResult{}, err
+	}
+	applySourceAuth(req, s)
+	resp, err := c.dl.Do(req)
+	if err != nil {
+		return probeResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return probeResult{}, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength <= 0 {
+		return probeResult{}, fmt.Errorf("响应无 Content-Length")
+	}
+	return probeResult{size: resp.ContentLength, rangeOK: false}, nil
+}
+
+// probeGet: GET + Range 探测 —— 权威判定 Range 支持。
+func (c *Client) probeGet(ctx context.Context, s Source) (probeResult, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
+	if err != nil {
+		return probeResult{}, false, err
+	}
+	applySourceAuth(req, s)
+	req.Header.Set("Range", "bytes=0-0")
+	resp, err := c.dl.Do(req)
+	if err != nil {
+		return probeResult{}, false, err
+	}
+	defer resp.Body.Close() // 200 时整份 body 直接丢弃, 不下载
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		total := contentRangeTotal(resp.Header.Get("Content-Range"))
+		if total <= 0 {
+			return probeResult{}, false, fmt.Errorf("Content-Range 无总长")
+		}
+		return probeResult{size: total, rangeOK: true}, true, nil
+	case http.StatusOK:
+		if resp.ContentLength <= 0 {
+			return probeResult{}, false, fmt.Errorf("响应无 Content-Length")
+		}
+		return probeResult{size: resp.ContentLength, rangeOK: false}, true, nil
+	}
+	return probeResult{}, false, fmt.Errorf("HTTP %d", resp.StatusCode)
+}
+
+// contentRangeTotal: 从 `bytes 0-0/12345` 取总长 (取不到返回 -1)。
+func contentRangeTotal(h string) int64 {
+	i := strings.LastIndex(h, "/")
+	if i < 0 {
+		return -1
+	}
+	tail := strings.TrimSpace(h[i+1:])
+	if tail == "*" {
+		return -1
+	}
+	v, err := strconv.ParseInt(tail, 10, 64)
+	if err != nil {
+		return -1
+	}
+	return v
+}
+
+// contentRangeStart: 从 `bytes 0-0/12345` 取起点 (取不到返回 -1)。
+func contentRangeStart(h string) int64 {
+	if !strings.HasPrefix(h, "bytes ") {
+		return -1
+	}
+	rest := strings.TrimSpace(h[len("bytes "):])
+	dash := strings.Index(rest, "-")
+	if dash <= 0 {
+		return -1
+	}
+	v, err := strconv.ParseInt(rest[:dash], 10, 64)
+	if err != nil {
+		return -1
+	}
+	return v
+}
+
+// --- 抓取 -------------------------------------------------------------------
+
+// fetchRange: 抓一个分段 [start, end]。
+//
+// 只认 206: 服务器回 200 说明它忽略了 Range, 把整份 body 按偏移写盘会
+// 写坏文件 —— 这种情况返回 errRangeUnsupported, 由上层改走单流。
+func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	applySourceAuth(req, s)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	resp, err := c.dl.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+
+	host := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		host = resp.Request.URL.Host
+	}
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+	case http.StatusOK:
+		return nil, host, errRangeUnsupported
+	default:
+		return nil, host, &HTTPError{Code: resp.StatusCode}
+	}
+	// 服务器给的起点必须与我们请求的一致, 否则偏移错位 = 内容损坏。
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		if got := contentRangeStart(cr); got >= 0 && got != start {
+			return nil, host, fmt.Errorf("%w: 期望 %d 实得 %d", errBadContentRange, start, got)
+		}
+	}
+	want := end - start + 1
+	buf := make([]byte, want)
+	nr, err := io.ReadFull(resp.Body, buf)
+	if err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+			return nil, host, fmt.Errorf("短读 %d/%d", nr, want)
+		}
+		return nil, host, err
+	}
+	return buf, host, nil
+}
+
+// streamSource: 单流下载 (服务器不支持 Range 时的降级路径)。
+//
+// 逐块写盘 + 回调进度; 服务器不支持 Range 就没有断点续传 —— 中途断了
+// 只能从头再来。
+func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProgress func(int64)) (int64, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	applySourceAuth(req, s)
+	resp, err := c.dl.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	host := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		host = resp.Request.URL.Host
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, host, &HTTPError{Code: resp.StatusCode}
+	}
+	buf := make([]byte, 1<<20)
+	var total int64
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return total, host, werr
+			}
+			total += int64(n)
+			if onProgress != nil {
+				onProgress(int64(n))
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return total, host, rerr
+		}
+	}
+	return total, host, nil
+}

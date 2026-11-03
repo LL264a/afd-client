@@ -64,9 +64,18 @@ body {
 .bar .seg { border-radius: 99px; transition: width .4s ease; }
 .bar .seg.sz { background: var(--sz); }
 .bar .seg.hk { background: var(--hk); }
+/* 动态来源不止两个时按序取色 (srcColor): one/alt 必须有颜色,
+   否则单源任务的进度条整条透明 —— 看起来像"没在下载"。 */
+.bar .seg.one { background: var(--brand); }
+.bar .seg.alt { background: #a78bfa; }
 .contrib { display: flex; gap: 14px; margin-top: 7px; font-size: 11px; color: var(--muted); flex-wrap: wrap; align-items: center; }
 .contrib b { color: var(--text); font-weight: 500; }
-.sw { display: inline-block; width: 8px; height: 8px; border-radius: 3px; margin-right: 5px; flex: none; }
+.sw { display: inline-block; width: 8px; height: 8px; border-radius: 3px; margin-right: 5px; flex: none; background: var(--brand); }
+.sw.sz { background: var(--sz); }
+.sw.hk { background: var(--hk); }
+.sw.one { background: var(--brand); }
+.sw.alt { background: #a78bfa; }
+.sw.busy { background: rgba(240,180,41,.45); }
 .rowbtns { display: flex; gap: 6px; }
 .ibtn { width: 28px; height: 28px; border-radius: 7px; border: 1px solid var(--border); background: var(--surface-2); color: var(--muted); cursor: pointer; display: grid; place-items: center; font-size: 13px; }
 .ibtn:hover { color: var(--text); background: var(--surface-3); }
@@ -95,6 +104,8 @@ body {
 .blk { width: 13px; height: 13px; border-radius: 3px; background: var(--track); cursor: default; flex: none; }
 .blk.sz { background: var(--sz); }
 .blk.hk { background: var(--hk); }
+.blk.one { background: var(--brand); }
+.blk.alt { background: #a78bfa; }
 .blk.busy { background: rgba(240,180,41,.45); }
 .legend { display: flex; gap: 14px; margin-top: 10px; font-size: 11px; color: var(--muted); flex-wrap: wrap; align-items: center; }
 .legend .sw { margin-right: 5px; }
@@ -126,6 +137,13 @@ body {
 .tinput, .tselect { height: 36px; }
 .toast { position: absolute; top: 52px; left: 50%; transform: translateX(-50%); background: var(--surface-3); color: var(--text); border: 1px solid var(--border); padding: 8px 16px; border-radius: 9px; font-size: 12px; box-shadow: 0 8px 24px rgba(0,0,0,.25); opacity: 0; pointer-events: none; transition: opacity .25s; z-index: 8; }
 .toast.show { opacity: 1; }
+/* 文件库面包屑 */
+.crumbs { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+.crumbs .crumb { border: none; background: var(--surface-2); color: var(--muted); font-family: inherit; font-size: 11.5px; padding: 3px 10px; border-radius: 99px; cursor: pointer; }
+.crumbs .crumb:hover { color: var(--text); background: var(--surface-3); }
+.crumbs .crsep { color: var(--muted); font-size: 11px; }
+/* 保存位置行 */
+.dirline { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; color: var(--text); font-size: 12px; padding: 8px 10px; user-select: text; -webkit-user-select: text; }
 
 
 [hidden] { display: none !important; }

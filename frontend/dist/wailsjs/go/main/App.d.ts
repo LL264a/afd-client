@@ -4,13 +4,15 @@ import {engine} from '../models';
 
 export function BuildMultiSourceTask(arg1:string,arg2:string,arg3:number):Promise<string>;
 
+export function ChooseDir():Promise<string>;
+
 export function ClusterNodes():Promise<Array<engine.NodeView>>;
 
 export function DefaultDir():Promise<string>;
 
-export function Disconnect(arg1:number):Promise<void>;
+export function Disconnect(arg1:string):Promise<void>;
 
-export function FileLibrary():Promise<Array<engine.LibraryEntry>>;
+export function FileLibrary(arg1:string):Promise<engine.LibraryView>;
 
 export function ListFiles():Promise<Array<engine.FileEntry>>;
 
@@ -29,6 +31,14 @@ export function RemoveTask(arg1:string):Promise<void>;
 export function ResumeTask(arg1:string):Promise<void>;
 
 export function Session():Promise<engine.SessionView>;
+
+export function SetChunkMB(arg1:number):Promise<void>;
+
+export function SetDownloadDir(arg1:string):Promise<void>;
+
+export function SetMaxConcurrent(arg1:number):Promise<void>;
+
+export function Settings():Promise<engine.SettingsView>;
 
 export function StartMultiTask(arg1:string,arg2:Array<engine.Source>,arg3:string,arg4:number):Promise<string>;
 

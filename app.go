@@ -8,16 +8,16 @@ package main
 
 import (
 	"context"
-	"errors"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
+	"strings"
+
+	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.5.0"
+const appVersion = "v0.6.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -64,9 +64,17 @@ func (a *App) Login(base, user, pass string) (engine.SessionView, error) {
 // Logout: 登出 → 回普通下载器。
 func (a *App) Logout() { a.manager.Logout(); wailsEventsEmit("session:logout") }
 
+// Disconnect: 断开指定服务器 (按地址)。
+func (a *App) Disconnect(base string) { a.manager.Disconnect(base) }
+
 // ListFiles: 列出已登录服务器的下载根文件 (未登录报错)。
 func (a *App) ListFiles() ([]engine.FileEntry, error) {
 	return a.manager.ListFiles()
+}
+
+// FileLibrary: 已连接服务器的文件 (同名文件已合并; relPath 非空 = 子目录)。
+func (a *App) FileLibrary(relPath string) (engine.LibraryView, error) {
+	return a.manager.FileLibrary(relPath)
 }
 
 // StartTask: 集群模式 — 从已登录服务器下载根多源分段下载。
@@ -77,6 +85,16 @@ func (a *App) StartTask(name, outDir string, conns int) (string, error) {
 // StartURL: 游客模式 — 粘贴任意 HTTP(S) 直链分段下载。
 func (a *App) StartURL(rawURL, outDir string, conns int) (string, error) {
 	return a.manager.StartURL(rawURL, outDir, conns)
+}
+
+// StartMultiTask: 自定义多源任务 (前端把多行 URL 传上来)。
+func (a *App) StartMultiTask(name string, sources []engine.Source, outDir string, conns int) (string, error) {
+	return a.manager.StartMultiTask(name, sources, outDir, conns)
+}
+
+// BuildMultiSourceTask: 文件库条目 → 多源下载任务 (所有持有该文件的服务器成为源)。
+func (a *App) BuildMultiSourceTask(relPath, outDir string, conns int) (string, error) {
+	return a.manager.BuildMultiSourceTask(relPath, outDir, conns)
 }
 
 // TaskStates: 全部任务快照 (轮询数据源)。
@@ -108,40 +126,35 @@ func (a *App) OpenDir(path string) error {
 	return cmd.Start()
 }
 
-// defaultDownloadDir: 默认下载目录。
-func defaultDownloadDir() string {
-	switch runtime.GOOS {
-	case "windows":
-		return `E:\Download`
-	default:
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "."
-		}
-		return filepath.Join(home, "Downloads")
+// DefaultDir: 当前生效的下载目录。
+func (a *App) DefaultDir() string { return a.manager.DownloadDir() }
+
+// ChooseDir: 弹出目录选择框 (原生对话框), 取消返回空串。
+func (a *App) ChooseDir() (string, error) {
+	if a.ctx == nil {
+		return "", nil
 	}
+	dir, err := wailsruntime.OpenDirectoryDialog(a.ctx, wailsruntime.OpenDialogOptions{
+		Title:            "选择下载目录",
+		DefaultDirectory: a.manager.DownloadDir(),
+	})
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(dir), nil
 }
 
-var _ = errors.New // keep import when unused branches compiled out
+// SetDownloadDir: 设置下载目录 (空 = 用系统默认)。
+func (a *App) SetDownloadDir(dir string) error { return a.manager.SetDownloadDir(dir) }
 
-// DefaultDir: 默认下载目录 (前端设置/对话框展示)。
-func (a *App) DefaultDir() string { return defaultDownloadDir() }
+// Settings: 客户端设置。
+func (a *App) Settings() engine.SettingsView { return a.manager.Settings() }
+
+// SetMaxConcurrent: 同时下载的任务数上限 (0 = 不限)。
+func (a *App) SetMaxConcurrent(n int) error { return a.manager.SetMaxConcurrent(n) }
+
+// SetChunkMB: 分段大小 (MB, 只影响新建任务)。
+func (a *App) SetChunkMB(n int) error { return a.manager.SetChunkMB(n) }
 
 // RememberedURL: 上次用过的服务器地址 (登录页预填; 不是凭据)。
 func (a *App) RememberedURL() string { return a.manager.RememberedURL() }
-
-// Disconnect: 断开指定服务器 (v0.5.0)。
-func (a *App) Disconnect(idx int) { a.manager.Disconnect(idx) }
-
-// FileLibrary: 各已连接服务器的文件 (同名文件已合并, Sources 列出持有它的服务器)。
-func (a *App) FileLibrary() ([]engine.LibraryEntry, error) { return a.manager.FileLibrary() }
-
-// BuildMultiSourceTask: 文件库条目 → 多源下载任务 (所有持有它的服务器成为源)。
-func (a *App) BuildMultiSourceTask(name, outDir string, conns int) (string, error) {
-	return a.manager.BuildMultiSourceTask(name, outDir, conns)
-}
-
-// StartMultiTask: 自定义多源任务 (前端把多行 URL 传上来)。
-func (a *App) StartMultiTask(name string, sources []engine.Source, outDir string, conns int) (string, error) {
-	return a.manager.StartMultiTask(name, sources, outDir, conns)
-}

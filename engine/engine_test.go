@@ -636,12 +636,12 @@ func TestBuildMultiSourceTask_MergesSameFileAcrossServers(t *testing.T) {
 	if n := len(m.Session().Servers); n != 2 {
 		t.Fatalf("应有 2 台服务器, got %d", n)
 	}
-	lib, err := m.FileLibrary()
+	lib, err := m.FileLibrary("")
 	if err != nil {
 		t.Fatalf("FileLibrary: %v", err)
 	}
 	byName := map[string]LibraryEntry{}
-	for _, e := range lib {
+	for _, e := range lib.Entries {
 		byName[e.Name] = e
 	}
 	mv, ok := byName["movie.mp4"]

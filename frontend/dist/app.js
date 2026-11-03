@@ -10,12 +10,14 @@ const App = window.go.main.App;
 const GB = 1 << 30, MB = 1 << 20;
 
 let session = { mode: "empty" };  // SessionView
-let files = [];                   // 登录态: 服务器文件库
+let files = [];                   // 文件库条目 (当前目录)
 let tasks = [];                   // 任务快照 (轮询)
 let curView = "dl";
 let curTaskId = null;
 let curTab = "ov";
 let defaultDir = "";
+let saveDir = "";                 // 实际使用的下载目录
+let libPath = "";                 // 文件库当前目录 (相对下载根)
 let pollTimer = null;
 
 const $ = (s) => document.querySelector(s);
@@ -23,7 +25,6 @@ const $$ = (s) => Array.from(document.querySelectorAll(s));
 const esc = (s) => { const d = document.createElement("div"); d.textContent = s == null ? "" : String(s); return d.innerHTML; };
 const fmtSize = (b) => b >= GB ? (b / GB).toFixed(2) + " GB" : b >= MB ? (b / MB).toFixed(0) + " MB" : b + " B";
 const fmtEta = (sec) => { if (!isFinite(sec) || sec < 0) return "--"; const m = Math.floor(sec / 60), s = Math.round(sec % 60); return m + " 分 " + s + " 秒"; };
-const hostLabel = (u) => { try { const h = new URL(u).host; return h; } catch (e) { return u || "?"; } };
 
 let toastTimer = null;
 function toast(msg) {
@@ -33,7 +34,7 @@ function toast(msg) {
   toastTimer = setTimeout(() => $("#toast").classList.remove("show"), 2200);
 }
 
-// ---- 视图门控 (v0.5.0) ----
+// ---- 视图门控 ----
 // 下载器永远是主界面: 下载页任何时候都可见。连接 AFD 服务器只是设置里的
 // 一项 —— 连上后多出「文件库」入口, 服务器上的文件成为一个下载源。
 function applyMode() {
@@ -47,11 +48,6 @@ function applyMode() {
     badge.innerHTML = '<span class="dot ok-dot"></span>' + esc("已连接 " + n + " 台服务器");
   } else {
     badge.innerHTML = "";
-  }
-  // 新建任务对话框的"开始方式"文案
-  const so = $("#dlg-start");
-  if (so && so.options && so.options[0]) {
-    so.options[0].textContent = "立即开始";
   }
   renderSettings();
   renderFoot();
@@ -67,7 +63,7 @@ function showView(v) {
 $$(".navbtn").forEach(b => b.addEventListener("click", () => {
   if (b.hidden) return;
   showView(b.dataset.view);
-  if (b.dataset.view === "lib") refreshLibrary();
+  if (b.dataset.view === "lib") refreshLibrary(libPath);
 }));
 
 // ---- 连接服务器 (设置页) ----
@@ -87,14 +83,14 @@ async function connectServer() {
     $("#srv-err").textContent = "";
     $("#srv-pass").value = "";
     toast("已连接 " + (session.servers || []).length + " 台服务器");
-    renderSettings();
+    applyMode();
+    if (curView === "lib") refreshLibrary(libPath);
   } catch (err) {
     $("#srv-err").textContent = String(err).replace(/^错误: /, "");
   }
 }
 
-
-// ---- 侧栏底部 (v0.5.0: 已连接服务器数; 无服务器时为空) ----
+// ---- 侧栏底部 (已连接服务器数; 无服务器时为空) ----
 function renderFoot() {
   const fd = $("#foot-dispatch");
   if (!fd) return;
@@ -106,35 +102,73 @@ function renderFoot() {
   }
 }
 
-// ---- 文件库 (v0.5.0: 多服务器同名文件合并, 点下载 = 多源任务) ----
-async function refreshLibrary() {
+// ---- 文件库 (多服务器同名文件合并, 支持子目录) ----
+async function refreshLibrary(relPath) {
   if (session.mode !== "cluster") { files = []; return; }
-  try { files = await App.FileLibrary(); } catch (err) {
-    $("#lib-body").innerHTML = `<tr><td colspan="4" class="empty">${esc(String(err))}</td></tr>`;
+  libPath = relPath || "";
+  const tb = $("#lib-body");
+  let view;
+  try {
+    view = await App.FileLibrary(libPath);
+  } catch (err) {
+    tb.innerHTML = `<tr><td colspan="4" class="empty">${esc(String(err))}</td></tr>`;
     return;
   }
-  const tb = $("#lib-body");
-  if (!files.length) { tb.innerHTML = '<tr><td colspan="4" class="empty">服务器下载根为空</td></tr>'; return; }
+  files = view.entries || [];
+  renderCrumbs(libPath);
+  $("#lib-sub").textContent = (session.servers || []).length + " 台服务器 · " +
+    (view.truncated ? `条目过多, 仅显示前 ${view.total} 项` : "下载根实时视图");
+  if (!files.length) {
+    tb.innerHTML = '<tr><td colspan="4" class="empty">此目录为空</td></tr>';
+    return;
+  }
   tb.innerHTML = files.map(f => {
     const srcs = (f.sources || []).map(s => s.server);
     const tag = srcs.length > 1
       ? '<span class="proto" style="color:var(--ok)">' + srcs.length + ' 源</span>'
       : '<span class="proto">1 源</span>';
-    return '<tr><td class="fname" title="' + esc(f.name) + '">' + esc(f.name) + '</td>' +
+    if (f.is_dir) {
+      return '<tr><td class="fname" title="' + esc(f.path) + '"><span class="ico">▤</span> ' + esc(f.name) + '</td>' +
+        '<td class="num">—</td><td class="num">' + esc(f.mod_time || "") + '</td>' +
+        '<td><div class="rowbtns" style="justify-content:flex-end">' + tag +
+        '<button class="btn" data-lib-open="' + esc(f.path) + '" style="padding:4px 10px">打开</button>' +
+        '</div></td></tr>';
+    }
+    return '<tr><td class="fname" title="' + esc(f.path) + '">' + esc(f.name) + '</td>' +
       '<td class="num">' + fmtSize(f.size) + '</td>' +
       '<td class="num">' + esc(f.mod_time || "") + '</td>' +
       '<td><div class="rowbtns" style="justify-content:flex-end">' +
       tag +
-      '<button class="btn primary" data-lib-dl="' + esc(f.name) + '" style="padding:4px 10px">多源下载</button>' +
+      '<button class="btn primary" data-lib-dl="' + esc(f.path) + '" style="padding:4px 10px">多源下载</button>' +
       '</div></td></tr>';
   }).join("");
 }
 
+// renderCrumbs: 目录面包屑 (下载根 / 子目录逐级)。
+function renderCrumbs(p) {
+  const box = $("#lib-crumbs");
+  if (!box) return;
+  const parts = p ? p.split("/").filter(Boolean) : [];
+  let html = '<button class="crumb" data-lib-open="">下载根</button>';
+  let acc = "";
+  parts.forEach(seg => {
+    acc = acc ? acc + "/" + seg : seg;
+    const target = acc;
+    html += '<span class="crsep">›</span><button class="crumb" data-lib-open="' + esc(target) + '">' + esc(seg) + '</button>';
+  });
+  box.innerHTML = html;
+}
+
 document.body.addEventListener("click", async (e) => {
+  const open = e.target.closest("[data-lib-open]");
+  if (open) {
+    refreshLibrary(open.dataset.libOpen);
+    return;
+  }
   const dl = e.target.closest("[data-lib-dl]");
   if (dl) {
     try {
-      await App.BuildMultiSourceTask(dl.dataset.libDl, "", 8);
+      await App.BuildMultiSourceTask(dl.dataset.libDl, saveDir, 8);
       toast("任务已创建 · 多源并发下载");
       showView("dl");
       await pollTasks();
@@ -157,7 +191,7 @@ function fallbackCopy(s) {
 }
 
 // ---- 下载任务 ----
-// v0.5.0: 源是动态的 (不再是硬编码 SZ/HK) — 进度条按各源实际贡献分段着色。
+// 源是动态的 (不再是硬编码 SZ/HK) — 进度条按各源实际贡献分段着色。
 const SRC_COLORS = ["sz", "hk", "one", "alt"];
 function srcColor(i) { return SRC_COLORS[i % SRC_COLORS.length]; }
 function taskRow(d) {
@@ -177,7 +211,8 @@ function taskRow(d) {
   const stat = d.status === "down" ? `${fmtSize(d.done)} / ${fmtSize(d.size)} · ${pct.toFixed(1)}%`
     : d.status === "paused" ? `已暂停 · ${pct.toFixed(1)}%`
     : d.status === "error" ? `失败 · ${pct.toFixed(1)}%`
-    : d.status === "queued" ? "排队中" : "完成";
+    : d.status === "queued" ? `排队中 · ${pct.toFixed(1)}%`
+    : "完成";
   const btns = d.status === "down"
     ? `<button class="ibtn" data-act="pause" data-id="${d.id}" title="暂停">❚❚</button>`
     : `<button class="ibtn" data-act="resume" data-id="${d.id}" title="继续">▶</button>`;
@@ -194,8 +229,6 @@ function taskRow(d) {
     <div class="bar">${bar}</div>
     <div class="contrib">${contrib}<span style="margin-left:auto;color:var(--brand)">详情 ›</span></div>${errLine}</div>`;
 }
-function perNodeBytes(d, label) { const p = (d.per_node || []).find(p => p.label === label); return p ? p.bytes : 0; }
-function perNodeSegs(d, label) { const p = (d.per_node || []).find(p => p.label === label); return p ? p.segs : 0; }
 
 function renderList() {
   const el = $("#dl-list");
@@ -226,13 +259,16 @@ function renderDetail() {
   const pct = d.size > 0 ? (d.done / d.size) * 100 : 0;
   $("#dt-name").textContent = d.name;
   $("#dt-name").title = d.name;
-  $("#dt-status").textContent = d.status === "down" ? `下载中 · ${d.speed.toFixed(1)} MB/s` : d.status === "paused" ? "已暂停" : d.status === "error" ? "失败" : "完成";
+  $("#dt-status").textContent = d.status === "down" ? `下载中 · ${d.speed.toFixed(1)} MB/s`
+    : d.status === "paused" ? "已暂停"
+    : d.status === "queued" ? "排队中"
+    : d.status === "error" ? "失败" : "完成";
   $$(".dtab").forEach(t => {
     t.classList.toggle("active", t.dataset.dt === curTab);
     t.setAttribute("aria-selected", t.dataset.dt === curTab ? "true" : "false");
   });
 
-  // v0.5.0: 源是动态的 — 概览/来源/分块 三页都按 d.per_node 实际贡献渲染
+  // 源是动态的 — 概览/来源/分块 三页都按 d.per_node 实际贡献渲染
   const stats = d.per_node || [];
   const srcLabels = stats.length ? stats.map(p => p.label) : (d.sources || []);
   const multi = srcLabels.length > 1;
@@ -268,7 +304,7 @@ function renderDetail() {
   $("#dt-ov").hidden = curTab !== "ov";
 
   if (curTab === "nodes") {
-    // v0.5.0: 页签 = 「来源」— 单源用简洁卡片; 多源用表格 (逐源贡献)
+    // 页签 = 「来源」— 单源用简洁卡片; 多源用表格 (逐源贡献)
     const used = stats.filter(p => p.bytes > 0 || p.segs > 0);
     if (srcLabels.length <= 1) {
       $("#dt-nodes").innerHTML = `<div class="card">
@@ -310,17 +346,17 @@ function renderDetail() {
     const legend = stats.length
       ? stats.map((p, i) => `<span><span class="sw ${srcColor(i)}"></span>${esc(p.label)} 已供块</span>`).join("")
       : '<span><span class="sw" style="background:var(--brand)"></span>已下载块</span>';
+    const chunkMB = d.chunks.length ? Math.round((d.chunks[0].end - d.chunks[0].start + 1) / MB) : 0;
     $("#dt-blocks").innerHTML = `<div class="card"><div class="blocks">${cells}</div>
       <div class="legend">${legend}
         <span><span class="sw busy"></span>下载中</span>
         <span><span class="sw" style="background:var(--track)"></span>等待</span>
-        <span style="margin-left:auto">${doneB} / ${totalBlocks} 块 · 每块 8 MB</span></div></div>`;
+        <span style="margin-left:auto">${doneB} / ${totalBlocks} 块 · 每块 ${chunkMB || 8} MB</span></div></div>`;
   }
   $("#dt-blocks").hidden = curTab !== "blocks";
 
   if (curTab === "links") {
-    const nm = encodeURIComponent(d.name);
-    // v0.5.0: 链接页列**这个任务**的源 (逐源一行, 附各自贡献字节)
+    // 链接页签列**这个任务**的源 (逐源一行, 附各自贡献字节)
     const used = stats.filter(p => p.bytes > 0 || p.segs > 0);
     const rows = used.length
       ? used.map(p => `<div class="linkrow"><span class="llab">来源 ${esc(p.label)}</span><span class="lurl" style="direction:ltr">${esc(p.label)}</span><span class="lurl" style="flex:none;color:var(--muted)">${fmtSize(p.bytes)}</span></div>`).join("")
@@ -333,10 +369,10 @@ function renderDetail() {
 
 // ---- 新建任务对话框 ----
 function openDlg() {
-  if (session.mode !== "cluster") { toast("游客模式: 粘贴直链 URL 用下方按钮创建"); }
   $("#new-dlg").hidden = false;
   $("#dlg-urls").value = "";
   $("#dlg-proto").textContent = "自动识别: 粘贴链接后检测";
+  renderSaveDir();
 }
 $("#btn-new").addEventListener("click", openDlg);
 $("#dlg-cancel").addEventListener("click", () => { $("#new-dlg").hidden = true; });
@@ -356,7 +392,7 @@ $("#dlg-ok").addEventListener("click", async () => {
   if (bad.length) { toast("仅支持 http(s) 链接 (BT/FTP 规划中)"); return; }
   try {
     if (lines.length === 1) {
-      await App.StartURL(lines[0], "", 8);
+      await App.StartURL(lines[0], saveDir, 8);
       toast("任务已创建 · 分段下载已开始");
     } else {
       const sources = lines.map(u => {
@@ -365,7 +401,7 @@ $("#dlg-ok").addEventListener("click", async () => {
         return { url: u, label: host, kind: "url" };
       });
       const name = decodeURIComponent((lines[0].split("name=")[1] || "多源任务").split("&")[0]);
-      await App.StartMultiTask(name, sources, "", 8);
+      await App.StartMultiTask(name, sources, saveDir, 8);
       toast("任务已创建 · " + sources.length + " 源并发下载");
     }
     $("#new-dlg").hidden = true;
@@ -374,16 +410,36 @@ $("#dlg-ok").addEventListener("click", async () => {
   } catch (err) { toast("创建失败: " + err); }
 });
 
+// ---- 下载目录 ----
+function renderSaveDir() {
+  const txt = saveDir || defaultDir || "—";
+  const el = $("#dlg-dir");
+  if (el) el.textContent = txt;
+  const set = $("#set-dir");
+  if (set) set.textContent = txt;
+}
+async function pickDir() {
+  try {
+    const dir = await App.ChooseDir();
+    if (!dir) return;
+    await App.SetDownloadDir(dir);
+    saveDir = dir;
+    renderSaveDir();
+    toast("下载目录已改为 " + dir);
+  } catch (err) { toast("选择目录失败: " + err); }
+}
+$("#btn-chgdir").addEventListener("click", pickDir);
+$("#dlg-chgdir").addEventListener("click", pickDir);
+
 // ---- 设置 ----
 function renderSettings() {
-  $("#set-dir").textContent = defaultDir || "E:\\Download";
   const servers = session.servers || [];
   $("#set-servers").innerHTML = servers.length
     ? servers.map((s, i) => `<div class="setrow"><div><div class="lab">${esc(s.url)}</div><div class="desc">账号 ${esc(s.user || "")} · 会话 7 天</div></div>
-       <button class="btn" type="button" data-disc="${i}">断开</button></div>`).join("")
+       <button class="btn" type="button" data-disc="${esc(s.url)}">断开</button></div>`).join("")
     : '<div class="empty">未连接服务器 — 下面的表单可添加 AFD 服务器</div>';
   $$("#set-servers [data-disc]").forEach(b => b.addEventListener("click", async () => {
-    try { await App.Disconnect(parseInt(b.dataset.disc, 10)); } catch (e) {}
+    try { await App.Disconnect(b.dataset.disc); } catch (e) {}
     session = await App.Session();
     applyMode();
     toast("已断开该服务器");
@@ -396,6 +452,18 @@ function renderSettings() {
     } catch (e) {}
   }
 }
+
+// 设置项: 同时下载任务数 / 分段大小 (真正落到引擎配置)。
+function bindSetting(id, fn) {
+  const el = $(id);
+  if (!el) return;
+  el.addEventListener("change", async () => {
+    try { await fn(el.value); toast("已保存"); }
+    catch (err) { toast("保存失败: " + err); }
+  });
+}
+bindSetting("#set-conns", (v) => App.SetMaxConcurrent(parseInt(v, 10) || 0));
+bindSetting("#set-chunk", (v) => App.SetChunkMB(parseInt(v, 10) || 8));
 
 // ---- 轮询 ----
 let pollBusy = false;
@@ -413,21 +481,38 @@ async function pollTasks() {
 // ---- 行内操作 ----
 document.body.addEventListener("click", (e) => {
   const b = e.target.closest("[data-act]");
-  if (!b) return;
-  const id = b.dataset.id;
-  if (b.dataset.act === "pause") { App.PauseTask(id); }
-  if (b.dataset.act === "resume") { App.ResumeTask(id); }
-  if (b.dataset.act === "remove") { App.RemoveTask(id); toast("已移除任务"); }
+  if (b) {
+    const id = b.dataset.id;
+    if (b.dataset.act === "pause") { App.PauseTask(id); }
+    if (b.dataset.act === "resume") { App.ResumeTask(id); }
+    if (b.dataset.act === "remove") { App.RemoveTask(id); toast("已移除任务"); }
+    return; // 别把点击按钮也当成打开详情
+  }
+  // 点任务卡片 → 详情 (v0.5.0 之前这张卡片没有处理器, 详情页根本进不去)
+  const open = e.target.closest("[data-open]");
+  if (open) { openDetail(open.dataset.open); }
 });
 
 // ---- 启动 ----
 (async function init() {
   try { $("#app-ver").textContent = await App.Version(); } catch (e) {}
   try { defaultDir = await App.DefaultDir(); } catch (e) {}
-  $("#dlg-dir").innerHTML = `<option value="">${esc(defaultDir || "默认")}</option>`;
+  saveDir = defaultDir;
+  renderSaveDir();
   try {
     session = await App.Session();
   } catch (e) { session = { mode: "empty" }; }
+  try {
+    const st = await App.Settings();
+    if (st) {
+      saveDir = st.download_dir || saveDir;
+      defaultDir = saveDir;
+      renderSaveDir();
+      const c = $("#set-conns"), ch = $("#set-chunk");
+      if (c) c.value = String(st.max_concurrent || 0);
+      if (ch) ch.value = String(st.chunk_mb || 8);
+    }
+  } catch (e) {}
   try {
     const remembered = await App.RememberedURL();
     if (remembered) { window.__rememberedURL = remembered; $("#srv-base").value = remembered; }
@@ -436,7 +521,7 @@ document.body.addEventListener("click", (e) => {
   renderList();
   renderSettings();
   renderFoot();
-  if (session.mode === "cluster") { await refreshLibrary(); }
+  if (session.mode === "cluster") { await refreshLibrary(libPath); }
   setInterval(async () => {
     await pollTasks();
     // 401 → 会话过期 → 弹登录页
