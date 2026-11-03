@@ -256,6 +256,12 @@ func TestV080_RedirectNodeAttribution(t *testing.T) {
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"name": "movie.mp4", "size": len(payload), "is_dir": false, "mod_time": "11-04 10:00"},
 			})
+		case "/api/cluster/nodes":
+			// 与真实服务端一致: 成员带 tags.tracker_url (memberPanelBase 的来源)
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"name": "SZ", "addr": "8.8.8.8", "tags": map[string]any{"tracker_url": "https://afd.ll264a.xin/announce"}},
+				{"name": "HK200", "addr": "9.9.9.9", "tags": map[string]any{"tracker_url": nodeSrv.URL + "/announce"}},
+			})
 		case "/api/files/download":
 			// 轮询: 第 2、4、6…个请求 302 → 节点, 其余自己吐 (v3.19.77 语义)
 			if dlHits.Add(1)%2 == 0 {
@@ -310,14 +316,99 @@ func TestV080_RedirectNodeAttribution(t *testing.T) {
 	if len(labels) < 2 {
 		t.Fatalf("应有 ≥2 个实际供数节点, got %+v (302 目标的字节被记到入口源上了)", labels)
 	}
-	nodeHost := strings.TrimPrefix(nodeSrv.URL, "http://")
-	if labels[nodeHost] <= 0 {
-		t.Fatalf("节点 %s 的贡献缺失或为 0, got %+v", nodeHost, labels)
+	// 节点显示名: nameMap 把调度目标 host 翻译成集群里的 "HK200"
+	if labels["HK200"] <= 0 {
+		t.Fatalf("应显示集群节点名 HK200 而非裸 host, got %+v", labels)
 	}
 	for l, b := range labels {
 		if b <= 0 {
 			t.Fatalf("节点 %s 贡献 0 字节", l)
 		}
+	}
+}
+
+// TestV080_Dispatch404DoesNotPenalizeSource: 被调度的节点恰好没这文件时
+// 对 302 请求回 404 (v3.19.77 文档行为: 竞态/清理)。客户端应重连调度
+// URL 让调度器另挑一台 —— 且**不罚入口源**: 否则几轮竞态就能把健康的
+// 面板源打成"已停用", 多源任务失去轮转能力。
+func TestV080_Dispatch404DoesNotPenalizeSource(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 20<<20) // 20MB → 3 段
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	// 节点: 第一个请求 404 (竞态), 之后正常供流
+	var node404 atomic.Int64
+	node := &dispatchNode{secret: testGossipSecret, payload: payload}
+	nodeHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if node404.Add(1) == 1 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		node.handler().ServeHTTP(w, r)
+	})
+	nodeSrv := httptest.NewServer(nodeHandler)
+	defer nodeSrv.Close()
+
+	local := &multiRangeServer{payload: payload}
+	var dlHits atomic.Int64
+
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/web-auth/login":
+			http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "sess-panel"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "token": "tok-panel"})
+		case "/api/files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"name": "movie.mp4", "size": len(payload), "is_dir": false, "mod_time": "11-04 10:00"},
+			})
+		case "/api/files/download":
+			if dlHits.Add(1)%2 == 0 {
+				name := r.URL.Query().Get("name")
+				exp := time.Now().Add(30 * time.Minute).Unix()
+				loc := nodeSrv.URL + "/api/files/download?name=" + url.QueryEscape(name) +
+					"&xauth=" + dispatchAuth(testGossipSecret, name, exp)
+				http.Redirect(w, r, loc, http.StatusFound)
+				return
+			}
+			local.ServeHTTP(w, r)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer panel.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Login(panel.URL, "u", "p"); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	outDir := tmpDir(t)
+	id, err := m.BuildMultiSourceTask("movie.mp4", outDir, 4)
+	if err != nil {
+		t.Fatalf("BuildMultiSourceTask: %v", err)
+	}
+	st := waitTask(t, m, id, 60*time.Second)
+	if st.Status != "done" {
+		t.Fatalf("状态 = %q err=%q, 期望 done (一次调度竞态不该让任务失败)", st.Status, st.Error)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "movie.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(got) != sha256.Sum256(payload) {
+		t.Fatal("竞态重试后的内容与源不一致")
+	}
+	if len(st.Health) == 0 {
+		t.Fatal("health 视图为空")
+	}
+	if st.Health[0].Down {
+		t.Fatal("入口源被 404 竞态打成已停用 —— 不该惩罚入口源")
+	}
+	if st.Health[0].Fails != 0 {
+		t.Fatalf("入口源 fails = %d, 调度竞态不应计入源失败", st.Health[0].Fails)
 	}
 }
 

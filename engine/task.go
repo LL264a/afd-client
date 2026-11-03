@@ -107,6 +107,10 @@ type task struct {
 
 	slotHeld bool // 占用着并发槽位 (由 Manager.mu 保护)
 
+	// nameMap: 302 调度目标 host → 集群节点显示名 (如 "afd.ll264a.xyz" →
+	// "HK200"), 来自面板 /api/cluster/nodes。nil = 没取到, 按原始 host 显示。
+	nameMap map[string]string
+
 	doneBytes atomic.Int64
 	perNode   map[string]*nodeStat
 	statMu    sync.Mutex
@@ -183,20 +187,33 @@ func (t *task) pickSource(start int64) *sourceState {
 	return best
 }
 
+// sourceHost: 源 URL 的 host (含端口), 用于识别"响应来自源本身还是
+// 302 调度指去的其他节点"。
+func sourceHost(src Source) string {
+	u, err := url.Parse(src.URL)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Host
+}
+
 // servingLabel: 分段记账标签 —— 按**实际供数节点**归属。
 //
 // 面板 302 调度 (v3.19.77 mini-CDN) 会把部分连接轮询指到集群其他节点;
 // fetchRange/streamSource 返回的 host 是跟随重定向后的最终 host。
 // finalHost 与源自身 host 一致 → 数据就是这台源出的, 用展示名 (保持
-// "SZ" 这类可读标签); 不一致 → 数据是别的节点出的, 按 finalHost 记账。
+// "SZ" 这类可读标签); 不一致 → 数据是别的节点出的, 按 finalHost 记账,
+// 并尽量翻译成集群里的节点显示名 (t.nameMap, 如 "HK200")。
 // 修复前: 无论 302 到哪, 全部字节都记在入口源上 —— 真实集群里 HK 出
 // 了一半字节, UI 却只显示 SZ 一个节点。
-func servingLabel(src Source, finalHost string) string {
-	ownHost := ""
-	if u, err := url.Parse(src.URL); err == nil {
-		ownHost = u.Host
-	}
+func (t *task) servingLabel(src Source, finalHost string) string {
+	ownHost := sourceHost(src)
 	if finalHost != "" && finalHost != ownHost {
+		if t.nameMap != nil {
+			if name, ok := t.nameMap[finalHost]; ok && name != "" {
+				return name
+			}
+		}
 		return finalHost
 	}
 	if src.Label != "" {
@@ -378,7 +395,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			if oerr := t.writeChunk(ch.start, data); oerr != nil {
 				lastErr = oerr
 			} else {
-				label := servingLabel(ss.src, host)
+				label := t.servingLabel(ss.src, host)
 				t.recordSuccess(ss, label, int64(len(data)))
 				t.mu.Lock()
 				t.chunks[idx].done = true
@@ -410,13 +427,23 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 					return true // 拆完继续干别的段
 				}
 			}
-			ss.fails.Add(1)
-			if ss.fails.Load() >= int64(MaxChunkRetry) {
-				ss.down.Store(true) // 该源连续失败超限 → 停用
-			}
+			// v3.19.77 调度竞态: 被指到的节点恰好没这文件时对 302 请求回 404,
+			// 服务端文档明确"客户端判失败后重连原调度 URL, 调度器另挑一台"。
+			// 这是调度层的正常抖动, 不罚入口源 —— 否则几轮竞态就能把健康的
+			// 面板源打成"已停用", 多源任务反而失去轮转能力。
 			var he *HTTPError
-			if errors.As(err, &he) && he.Code == http.StatusUnauthorized && ss.src.Kind == "afd" {
-				m.markUnauthorized()
+			if errors.As(err, &he) && he.Code == http.StatusNotFound &&
+				host != "" && host != sourceHost(ss.src) {
+				lastErr = fmt.Errorf("%v (302 目标节点暂无此文件, 重连调度 URL 另挑一台)", err)
+			} else {
+				ss.fails.Add(1)
+				if ss.fails.Load() >= int64(MaxChunkRetry) {
+					ss.down.Store(true) // 该源连续失败超限 → 停用
+				}
+				var he *HTTPError
+				if errors.As(err, &he) && he.Code == http.StatusUnauthorized && ss.src.Kind == "afd" {
+					m.markUnauthorized()
+				}
 			}
 		}
 		select {
@@ -475,7 +502,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 		cancel()
 		f.Close()
 		if err == nil {
-			label := servingLabel(ss.src, host)
+			label := t.servingLabel(ss.src, host)
 			// 进度回调已经累加过 doneBytes —— 这里只记来源账, 不重复计字节。
 			st := t.statFor(label)
 			st.bytes.Add(t.doneBytes.Load())

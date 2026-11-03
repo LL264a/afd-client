@@ -123,6 +123,16 @@ type Manager struct {
 
 	// manifestMu: 串行化任务清单的落盘 (见 saveManifest)。
 	manifestMu sync.Mutex
+
+	// 节点显示名缓存 (见 nodeNamesFor): key = 服务器 URL, TTL 5 分钟。
+	nodeNameMu    sync.Mutex
+	nodeNameCache map[string]*nodeNamesEntry
+}
+
+// nodeNamesEntry: 一台服务器的 "调度目标 host → 节点显示名" 快照。
+type nodeNamesEntry struct {
+	names map[string]string
+	at    time.Time
 }
 
 // manifestEntry: 任务清单 (落盘, 供重启后恢复)。
@@ -139,6 +149,7 @@ type manifestEntry struct {
 	ChunkSize int64           `json:"chunk_size,omitempty"`
 	Sources   []Source        `json:"sources,omitempty"`
 	PerNode   []NodeStatView  `json:"per_node,omitempty"` // 各源贡献持久化 (重启不归零)
+	NameMap   map[string]string `json:"name_map,omitempty"` // 调度目标 host → 节点显示名 (重启后标签不换名)
 }
 
 // NewManager: 创建任务管理器 (加载配置 + 恢复任务清单)。
@@ -400,6 +411,7 @@ func (m *Manager) saveManifest() {
 		for _, s := range t.sources {
 			e.Sources = append(e.Sources, s.src.stripCredentials())
 		}
+		e.NameMap = t.nameMap
 		// 各源贡献快照 (map 无序, 按 label 字母序稳定输出)
 		t.statMu.Lock()
 		for label, st := range t.perNode {
@@ -454,6 +466,7 @@ func (m *Manager) loadManifest() {
 		t := m.newTask(id, e.Name, rel, outPath, e.Conns, m.reattachSources(e.Sources), size, engineChunks(st))
 		t.stream = e.Stream
 		t.chunkSize = e.ChunkSize
+		t.nameMap = e.NameMap
 		t.doneBytes.Store(done)
 		// 恢复各源贡献统计 (来源页/分段条重启不归零)
 		for _, pn := range e.PerNode {
@@ -729,6 +742,14 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 	t := m.newTask(id, name, relPath, outPath, conns, sources, size, buildChunks(size, chunkSize))
 	t.stream = stream
 	t.chunkSize = chunkSize
+	// 302 调度目标 → 集群节点显示名 (per_node 里显示 "HK200" 而非裸域名)。
+	// 失败 (旧面板/网络抖动) 就是 nil, 按原始 host 显示, 不挡下载。
+	for _, s := range sources {
+		if s.Kind == "afd" {
+			t.nameMap = m.nodeNamesFor(s)
+			break
+		}
+	}
 
 	m.mu.Lock()
 	m.tasks[id] = t
@@ -906,6 +927,79 @@ type NodeView struct {
 	Status  string `json:"status"`
 	ID      string `json:"id"`
 	IsLocal bool   `json:"is_local"`
+}
+
+// nodeNamesFor: 面板 /api/cluster/nodes → "302 调度目标 host → 节点显示名"。
+//
+// 调度 Location 的 host = 成员 gossip tags.tracker_url 去掉 /announce
+// (服务端 memberPanelBase); tracker_url 缺失时回落 https://<addr> —
+// 两个 host 都映射。5 分钟缓存; 拉取失败返回 nil (调用方按原始 host
+// 显示, 不影响下载)。仅对 afd 源有意义。
+func (m *Manager) nodeNamesFor(src Source) map[string]string {
+	srv := m.serverForSource(src)
+	if srv.URL == "" {
+		return nil
+	}
+	m.nodeNameMu.Lock()
+	if m.nodeNameCache != nil {
+		if e, ok := m.nodeNameCache[srv.URL]; ok && time.Since(e.at) < 5*time.Minute {
+			m.nodeNameMu.Unlock()
+			return e.names
+		}
+	}
+	m.nodeNameMu.Unlock()
+
+	var nodes []struct {
+		Name string `json:"name"`
+		Addr string `json:"addr"`
+		Tags struct {
+			TrackerURL string `json:"tracker_url"`
+		} `json:"tags"`
+	}
+	if err := m.cl.panelGetWith(srv, "/api/cluster/nodes", &nodes); err != nil {
+		return nil // 端点不在/旧版面板/未授权 —— 名字解析是纯增益, 不挡下载
+	}
+	names := make(map[string]string, len(nodes)*2)
+	for _, n := range nodes {
+		if n.Name == "" {
+			continue
+		}
+		if tu := n.Tags.TrackerURL; tu != "" {
+			if u, err := url.Parse(tu); err == nil && u.Host != "" {
+				names[u.Host] = n.Name
+			}
+		}
+		if n.Addr != "" {
+			names[n.Addr] = n.Name
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	m.nodeNameMu.Lock()
+	if m.nodeNameCache == nil {
+		m.nodeNameCache = map[string]*nodeNamesEntry{}
+	}
+	m.nodeNameCache[srv.URL] = &nodeNamesEntry{names: names, at: time.Now()}
+	m.nodeNameMu.Unlock()
+	return names
+}
+
+// serverForSource: 按源 URL 前缀匹配已登录服务器 (afd 源的 URL 就是
+// "服务器地址 + /api/files/download?name=..." 拼出来的)。
+func (m *Manager) serverForSource(src Source) Server {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.conf.Servers {
+		base := strings.TrimRight(s.URL, "/")
+		if s.Cookie == "" && s.Token == "" {
+			continue
+		}
+		if src.URL == s.URL || strings.HasPrefix(src.URL, base+"/") {
+			return s
+		}
+	}
+	return Server{}
 }
 
 // Pause / Resume / Remove / States -----------------------------------------
