@@ -117,7 +117,7 @@ setTimeout(() => {
   // 注入一个游客直链任务 + 一个集群任务, 然后直接调用内部渲染
   const appjs2 = appjs.replace(
     /\(async function init\(\) \{[\s\S]*?\)\(\);/,
-    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; })();"
+    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; global.__srcStatsOf = srcStatsOf; })();"
   );
   new Function(appjs2)();
 
@@ -161,7 +161,7 @@ setTimeout(() => {
   global.__renderDetail();
   const c = el("dt-nodes")._html;
   check(c.includes("供流中"), "多源任务来源页签显示「供流中」");
-  check(c.includes("来源进度"), "多源任务含来源进度列");
+  check(c.includes("贡献占比"), "多源任务含贡献占比列 (v0.8.2 改口径)");
   check(c.includes("SZ") && c.includes("HK"), "集群任务显示 SZ/HK 各自分段");
 
   // --- 链接页签 ---
@@ -250,6 +250,40 @@ setTimeout(() => {
     global.__renderLibrary();
     const all = el("lib-body")._html;
     check(all.includes("ubuntu.iso") && all.includes("movie.mp4"), "清空搜索恢复全部");
+
+    // --- 进度条同序同色 (v0.8.2 修的错位) ---
+    // health 顺序 (引擎添加序) 与 per_node 顺序 (字母序) 故意不同 ——
+    // 条、图例必须都用同一份 srcStats, 否则名字会配上别的源的色块。
+    const mismatchTask = {
+      id: "t9", proto: "多源下载", name: "mismatch.mp4", size: 1000,
+      done: 500, speed: 0, conns: 4, status: "down", source: "",
+      per_node: [ // 字母序: aa(100) < bb(400)
+        { label: "aa", bytes: 100, segs: 1 },
+        { label: "bb", bytes: 400, segs: 4 },
+      ],
+      health: [ // 添加序: zz(400) 先加, aa(100) 后加
+        { label: "zz", bytes: 400, segs: 4, fails: 0, down: false },
+        { label: "aa", bytes: 100, segs: 1, fails: 0, down: false },
+      ],
+      chunks: [],
+    };
+    const ss = global.__srcStatsOf(mismatchTask);
+    check(ss[0].label === "zz" && ss[0].bytes === 400, "srcStatsOf 用 health 序 (添加序, 400 在前)");
+    global.__setTasks([mismatchTask]);
+    global.__openDetail("t9");
+    global.__setTab("ov");
+    global.__renderDetail();
+    const ovHtml = el("dt-ov")._html;
+    // 第一段宽度应配 400/500 (最大贡献), 图例第一个名字也是它 —— 同序
+    const segWidths = [...ovHtml.matchAll(/style="width:([\d.]+)%"/g)].map(m => parseFloat(m[1]));
+    const legendNames = [...ovHtml.matchAll(/class="sw (sz|hk|one|alt)"><\/span>([^<]+) <b>/g)].map(m => m[2]);
+    check(segWidths.length >= 2, "概览分段条有多段");
+    if (segWidths.length >= 2 && legendNames.length >= 2) {
+      check(segWidths[0] > segWidths[1], "贡献多的源分段更宽 (400 > 100)");
+      check(legendNames[0] === "zz", "图例第一项 = 贡献最多的源名 (同序)");
+    }
+    check(appjs.includes("function srcStatsOf"), "taskRow/概览统一 srcStatsOf 口径");
+
     check(appjs.includes("NotificationsRequest"), "app.js 调用系统通知 API (下载完成)");
 
     // --- 设置页 ---

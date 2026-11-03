@@ -130,14 +130,15 @@ type Manager struct {
 // Sources 只存地址与标签, **不存 cookie/token** —— 恢复时按服务器地址
 // 重新挂凭证 (凭证只活在配置与会话里)。
 type manifestEntry struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	RelPath   string   `json:"rel_path,omitempty"`
-	OutDir    string   `json:"out_dir"`
-	Conns     int      `json:"conns"`
-	Stream    bool     `json:"stream,omitempty"`
-	ChunkSize int64    `json:"chunk_size,omitempty"`
-	Sources   []Source `json:"sources,omitempty"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	RelPath   string          `json:"rel_path,omitempty"`
+	OutDir    string          `json:"out_dir"`
+	Conns     int             `json:"conns"`
+	Stream    bool            `json:"stream,omitempty"`
+	ChunkSize int64           `json:"chunk_size,omitempty"`
+	Sources   []Source        `json:"sources,omitempty"`
+	PerNode   []NodeStatView  `json:"per_node,omitempty"` // 各源贡献持久化 (重启不归零)
 }
 
 // NewManager: 创建任务管理器 (加载配置 + 恢复任务清单)。
@@ -398,6 +399,13 @@ func (m *Manager) saveManifest() {
 		for _, s := range t.sources {
 			e.Sources = append(e.Sources, s.src.stripCredentials())
 		}
+		// 各源贡献快照 (map 无序, 按 label 字母序稳定输出)
+		t.statMu.Lock()
+		for label, st := range t.perNode {
+			e.PerNode = append(e.PerNode, NodeStatView{Label: label, Bytes: st.bytes.Load(), Segs: st.segs.Load()})
+		}
+		t.statMu.Unlock()
+		sort.Slice(e.PerNode, func(i, j int) bool { return e.PerNode[i].Label < e.PerNode[j].Label })
 		out = append(out, e)
 	}
 	m.mu.Unlock()
@@ -446,6 +454,15 @@ func (m *Manager) loadManifest() {
 		t.stream = e.Stream
 		t.chunkSize = e.ChunkSize
 		t.doneBytes.Store(done)
+		// 恢复各源贡献统计 (来源页/分段条重启不归零)
+		for _, pn := range e.PerNode {
+			if pn.Label == "" {
+				continue
+			}
+			stt := t.statFor(pn.Label)
+			stt.bytes.Store(pn.Bytes)
+			stt.segs.Store(pn.Segs)
+		}
 		t.paused = true // 恢复出来的任务不自动跑, 等用户点继续
 		m.mu.Lock()
 		m.tasks[id] = t

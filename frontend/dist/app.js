@@ -218,9 +218,18 @@ function fallbackCopy(s) {
 // 源是动态的 (不再是硬编码 SZ/HK) — 进度条按各源实际贡献分段着色。
 const SRC_COLORS = ["sz", "hk", "one", "alt"];
 function srcColor(i) { return SRC_COLORS[i % SRC_COLORS.length]; }
+// srcStatsOf: 统一各页的来源口径 —— 永远用 health (引擎的源添加顺序),
+// 没有 health 的旧数据回落 per_node。条、图例、来源表三处必须同序同色,
+// 否则名字会配上别的源的色块 (v0.8.2 修的错位)。
+function srcStatsOf(d) {
+  if (d.health && d.health.length) {
+    return d.health.map(h => ({ label: h.label, bytes: h.bytes, segs: h.segs, fails: h.fails || 0, down: !!h.down }));
+  }
+  return (d.per_node || []).map(p => ({ label: p.label, bytes: p.bytes, segs: p.segs, fails: 0, down: false }));
+}
 function taskRow(d) {
   const pct = d.size > 0 ? (d.done / d.size) * 100 : 0;
-  const stats = d.per_node || [];
+  const stats = srcStatsOf(d);
   const multi = stats.length > 1 || (d.sources || []).length > 1;
   // 进度条: 每个源一段, 宽度 = 该源贡献占已下载的比例
   let bar = "";
@@ -292,13 +301,10 @@ function renderDetail() {
     t.setAttribute("aria-selected", t.dataset.dt === curTab ? "true" : "false");
   });
 
-  // 源是动态的 — 概览/来源/分块 三页都按 d.per_node 实际贡献渲染
-  const stats = d.per_node || [];
-  // 源健康度 (引擎 v0.7.0 起提供; 老任务回落到 per_node)
-  const srcStats = (d.health && d.health.length)
-    ? d.health.map(h => ({ label: h.label, bytes: h.bytes, segs: h.segs, fails: h.fails || 0, down: !!h.down }))
-    : stats.map(p => ({ label: p.label, bytes: p.bytes, segs: p.segs, fails: 0, down: false }));
+  // 源是动态的 — 概览/来源/分块 三页统一用 srcStatsOf (同序同色, v0.8.2)
+  const srcStats = srcStatsOf(d);
   const srcLabels = srcStats.length ? srcStats.map(p => p.label) : (d.sources || []);
+  const stats = srcStats;
   const multi = srcLabels.length > 1;
   const healthCell = (s) => s.down
     ? '<span style="color:var(--danger)">已停用</span>'
@@ -353,10 +359,10 @@ function renderDetail() {
       <td class="num">${p.segs}</td>
       <td class="num">${(d.speed * p.bytes / Math.max(1, d.done)).toFixed(1)} MB/s</td>
       <td class="num">${fmtSize(p.bytes)}</td>
-      <td style="width:180px"><div class="bar" style="height:6px"><div class="seg ${srcColor(i)}" style="width:${(p.bytes / Math.max(1, d.size) * 100).toFixed(1)}%"></div></div></td>
+      <td style="width:180px"><div class="bar" style="height:6px"><div class="seg ${srcColor(i)}" style="width:${(p.bytes / Math.max(1, d.done) * 100).toFixed(1)}%"></div></div></td>
       <td>${healthCell(p)}</td></tr>`).join("");
       $("#dt-nodes").innerHTML = `<div class="card pad0"><table class="tbl">
-      <thead><tr><th>来源</th><th>类型</th><th class="num">分段</th><th class="num">速度</th><th class="num">已拉取</th><th style="width:180px">来源进度</th><th>状态</th></tr></thead>
+      <thead><tr><th>来源</th><th>类型</th><th class="num">分段</th><th class="num">速度</th><th class="num">已拉取</th><th style="width:180px">贡献占比</th><th>状态</th></tr></thead>
       <tbody>${rows || '<tr><td colspan="7" class="empty">尚未开始下载, 暂无供流来源</td></tr>'}</tbody></table></div>
       <div class="contrib" style="margin-top:10px"><span>调度策略: 分段按来源轮转分配 · 每源提供字节最少优先 · 单源故障自动切换</span></div>`;
     }
