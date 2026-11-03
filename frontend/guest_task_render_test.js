@@ -186,6 +186,44 @@ setTimeout(() => {
   const qrow = global.__taskRow(queued);
   check(qrow.includes("排队中"), "排队中的任务显示「排队中」");
 
+  // --- 源健康度 (v0.7.0) ---
+  const sickTask = {
+    id: "t2", proto: "多源下载", name: "movie2.mp4", size: 2 << 20,
+    done: 1 << 20, speed: 3.0, conns: 4, status: "down", source: "",
+    per_node: [{ label: "SZ", bytes: 1 << 20, segs: 3 }],
+    health: [
+      { label: "SZ", bytes: 1 << 20, segs: 3, fails: 0, down: false },
+      { label: "HK", bytes: 0, segs: 0, fails: 4, down: true },
+    ],
+    chunks: [],
+  };
+  global.__setTasks([sickTask]);
+  global.__openDetail("t2");
+  global.__setTab("nodes");
+  global.__renderDetail();
+  const h = el("dt-nodes")._html;
+  check(h.includes("已停用"), "停用的源显示「已停用」");
+  check(h.includes("降级中") || h.includes("已停用"), "失败过的源有降级标记");
+  check(h.includes("供流中"), "正常源显示「供流中」");
+
+  // --- 概览页: 打开所在目录 ---
+  global.__setTab("ov");
+  global.__renderDetail();
+  const ov = el("dt-ov")._html;
+  check(ov.includes('data-act="opendir"'), "概览页有「打开目录」按钮");
+  check(appjs.includes("App.OpenDir"), "app.js 调用 App.OpenDir");
+
+  // --- 分块网格上限 (自适应拆段后段数可能上千) ---
+  const manyChunks = { id: "t3", proto: "多源下载", name: "big.bin", size: 1 << 30, done: 0, speed: 0, conns: 4, status: "down", per_node: [], chunks: [] };
+  for (let i = 0; i < 3000; i++) manyChunks.chunks.push({ start: i * 1024, end: i * 1024 + 1023, done: i < 100, by: "" });
+  global.__setTasks([manyChunks]);
+  global.__openDetail("t3");
+  global.__setTab("blocks");
+  global.__renderDetail();
+  const bl = el("dt-blocks")._html;
+  check(bl.includes("仅显示前 1200 块"), "超量分段时提示只渲染前 1200 块");
+  check((bl.match(/class="blk/g) || []).length <= 1200, "分块网格渲染量有上限");
+
   // --- 文件库 (子目录 + 多源合并) ---
   global.__setSession({ mode: "cluster", servers: [{ url: "https://sz", user: "u" }, { url: "https://hk", user: "u" }] });
   global.__refreshLibrary("").then(() => {

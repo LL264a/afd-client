@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 // Server: 已登录的 AFD 服务器 (会话)。
@@ -37,6 +38,8 @@ type Config struct {
 	// ChunkMB: 分段大小 (MB, 0 = 默认 8)。只影响**新建**的任务 ——
 	// 恢复的任务按状态文件里已记录的分段边界继续。
 	ChunkMB int `json:"chunk_mb,omitempty"`
+
+	mu sync.Mutex // 串行化落盘 (见 save)
 }
 
 // ConfigPath: 配置文件路径 (%USERPROFILE%\.afd-client.json)。
@@ -88,7 +91,11 @@ func LoadConfig() (*Config, error) {
 
 func (c *Config) save() error {
 	b, _ := json.MarshalIndent(c, "", "  ")
-	return os.WriteFile(ConfigPath(), b, 0o600)
+	// 配置可能被登录 / 断开 / 改设置并发写 —— 串行化 + 原子改名,
+	// 半截的配置 = 会话丢失 = 用户被登出。
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return writeFileAtomic(ConfigPath(), b)
 }
 
 // currentServer: 第一台已登录的服务器 (有会话 cookie 的第一台)。

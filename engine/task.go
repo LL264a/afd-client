@@ -25,7 +25,11 @@ const (
 	ChunkSize = int64(8 << 20)
 	// MaxChunkRetry: 单个源连续失败多少次后停用该源。
 	MaxChunkRetry = 6
-	stateSuffix   = ".afdstate.json"
+	// minSplitSize: 分段再小于此值就不再拆 (否则会碎成上千段)。
+	minSplitSize = int64(256 << 10)
+	// maxChunks: 分段总数上限 (自适应拆分会增加段数, 得有个闸)。
+	maxChunks   = 4096
+	stateSuffix = ".afdstate.json"
 )
 
 // Source: 任务的一个下载源。
@@ -52,11 +56,11 @@ func (s Source) stripCredentials() Source {
 // sourceState: 单源的运行时状态。
 type sourceState struct {
 	src     Source
-	size    int64     // 探测到的文件总长 (0 = 未知)
+	size    int64 // 探测到的文件总长 (0 = 未知)
 	bytes   atomic.Int64
 	segs    atomic.Int64
 	fails   atomic.Int64 // 连续失败次数
-	down    atomic.Bool // 连续失败超限 → 暂停使用
+	down    atomic.Bool  // 连续失败超限 → 暂停使用
 	rrIndex atomic.Int64 // round-robin 游标
 }
 
@@ -85,19 +89,19 @@ type task struct {
 	size    int64
 	created time.Time
 
-	mu       sync.Mutex
-	chunks   []chunk
-	paused   bool
-	queued   bool
-	errStr   string
-	speed    float64
-	lastDone int64
-	lastT    time.Time
-	gen      int // worker 代次 —— 暂停/继续时 +1, 老 worker 自行退出
-	running  bool
-	removed  bool
+	mu        sync.Mutex
+	chunks    []chunk
+	paused    bool
+	queued    bool
+	errStr    string
+	speed     float64
+	lastDone  int64
+	lastT     time.Time
+	gen       int // worker 代次 —— 暂停/继续时 +1, 老 worker 自行退出
+	running   bool
+	removed   bool
 	resumeReq bool // 暂停后用户点了继续 → 上一轮 worker 退出时接上
-	stream   bool
+	stream    bool
 	chunkSize int64
 
 	slotHeld bool // 占用着并发槽位 (由 Manager.mu 保护)
@@ -105,6 +109,7 @@ type task struct {
 	doneBytes atomic.Int64
 	perNode   map[string]*nodeStat
 	statMu    sync.Mutex
+	saveMu    sync.Mutex // 串行化断点状态文件的写入 (见 saveState)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -245,6 +250,59 @@ func (t *task) worker(m *Manager, cl *Client, gen int) {
 	}
 }
 
+// splitChunk: 把传不完的分段一分为二 (自适应降速)。
+//
+// AFD 面板的 WriteTimeout 是 60s —— 一段 8MB 在低于 ~136KB/s 的链路上永远
+// 传不完, 重试多少次都是死路。拆小才有机会传完 (拆到 256KB 为止)。
+// 返回 false = 已经太小, 或段数已达上限, 拆不动了。
+func (t *task) splitChunk(idx int) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if idx < 0 || idx >= len(t.chunks) {
+		return false
+	}
+	ch := t.chunks[idx]
+	if ch.end-ch.start+1 <= minSplitSize || len(t.chunks) >= maxChunks {
+		return false
+	}
+	mid := ch.start + (ch.end-ch.start)/2
+	t.chunks[idx] = chunk{start: ch.start, end: mid}
+	t.chunks = append(t.chunks, chunk{start: mid + 1, end: ch.end})
+	return true
+}
+
+// shrinkPending: 一次踩坑, 后面别再踩 —— 把还没开始的段一并拆到 size 以内。
+//
+// 只动没开始也没完成的段: 正在下载的段归它的 worker 管 (见 splitChunk),
+// 抢着改它的边界会让"已完成"的记账对不上, 漏下一块数据。
+func (t *task) shrinkPending(size int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if size < minSplitSize {
+		size = minSplitSize
+	}
+	var idxs []int
+	for i := range t.chunks {
+		ch := t.chunks[i]
+		if ch.done || ch.busy {
+			continue
+		}
+		if ch.end-ch.start+1 <= size {
+			continue
+		}
+		idxs = append(idxs, i)
+	}
+	for _, i := range idxs {
+		if len(t.chunks) >= maxChunks {
+			return
+		}
+		ch := t.chunks[i]
+		mid := ch.start + (ch.end-ch.start)/2
+		t.chunks[i] = chunk{start: ch.start, end: mid}
+		t.chunks = append(t.chunks, chunk{start: mid + 1, end: ch.end})
+	}
+}
+
 // runChunk: 抓一个分段 (失败时换源重试)。返回 false = 该 worker 收工。
 func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 	t.mu.Lock()
@@ -317,6 +375,16 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 				ss.fails.Add(1)
 				break
 			}
+			// 传输中断 (段太大 / 链路不稳) → 把段拆小重试。
+			// 只在第一次遇到这类错误时拆: 拆完还失败说明不是段的问题。
+			if isTransferError(err) && attempt == 0 {
+				half := (ch.end - ch.start + 1) / 2
+				if t.splitChunk(idx) {
+					t.shrinkPending(half) // 还没开始的段一并拆小
+					t.saveState()
+					return true // 拆完继续干别的段
+				}
+			}
 			ss.fails.Add(1)
 			if ss.fails.Load() >= int64(MaxChunkRetry) {
 				ss.down.Store(true) // 该源连续失败超限 → 停用
@@ -334,7 +402,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 	}
 
 	t.mu.Lock()
-	t.errStr = fmt.Sprintf("分段 [%d-%d] 重试 %d 次仍失败: %v", ch.start, ch.end, maxAttempts, lastErr)
+	t.errStr = fmt.Sprintf("分段 [%d-%d] 重试 %d 次仍失败: %v", ch.start, ch.end, maxAttempts, errText(lastErr))
 	t.paused = true
 	t.chunks[idx].busy = false
 	t.mu.Unlock()
@@ -479,7 +547,18 @@ func engineChunks(st engineState) []chunk {
 }
 
 // saveState: 落盘断点状态 (每段成功后写一次)。
+//
+// 两个 worker 同时完成分段时会同时写这个文件 —— os.WriteFile 是
+// "截断 + 写", 并发写会把内容搅在一起 (实测出现过
+// `{"size":...,"chunks":[...]}165823,"done":false}]}` 这种半截文件),
+// 重启后任务就恢复不了。所以: 写操作串行化 + 先写临时文件再改名。
+//
+// 关键: **取快照和写文件必须在同一把锁里** —— 否则后取快照的可能先写、
+// 先取快照的可能后写, 落盘的就是一份旧状态 (表现为"恢复后进度倒退")。
 func (t *task) saveState() {
+	t.saveMu.Lock()
+	defer t.saveMu.Unlock()
+
 	t.mu.Lock()
 	if t.removed {
 		// 任务已被移除 —— 别把状态文件又写回来 (否则留下孤儿状态文件)
@@ -491,8 +570,25 @@ func (t *task) saveState() {
 		st.Chunks[i] = chunkState{Start: ch.start, End: ch.end, Done: ch.done, By: ch.by}
 	}
 	t.mu.Unlock()
+
 	b, _ := json.Marshal(st)
-	_ = os.WriteFile(t.outPath+stateSuffix, b, 0o600)
+	_ = writeFileAtomic(t.outPath+stateSuffix, b)
+}
+
+// writeFileAtomic: 先写临时文件再改名 —— 写一半崩溃也不会留下半个文件。
+//
+// Windows 上目标文件被杀毒软件短暂占用时改名会失败, 这时退回直接覆盖写
+// (内容仍然完整, 只是失去原子性)。
+func writeFileAtomic(path string, b []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return os.WriteFile(path, b, 0o600)
+	}
+	return nil
 }
 
 // loadState: 读断点状态 (不存在/损坏 → 空状态)。

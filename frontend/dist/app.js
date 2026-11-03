@@ -270,8 +270,17 @@ function renderDetail() {
 
   // 源是动态的 — 概览/来源/分块 三页都按 d.per_node 实际贡献渲染
   const stats = d.per_node || [];
-  const srcLabels = stats.length ? stats.map(p => p.label) : (d.sources || []);
+  // 源健康度 (引擎 v0.7.0 起提供; 老任务回落到 per_node)
+  const srcStats = (d.health && d.health.length)
+    ? d.health.map(h => ({ label: h.label, bytes: h.bytes, segs: h.segs, fails: h.fails || 0, down: !!h.down }))
+    : stats.map(p => ({ label: p.label, bytes: p.bytes, segs: p.segs, fails: 0, down: false }));
+  const srcLabels = srcStats.length ? srcStats.map(p => p.label) : (d.sources || []);
   const multi = srcLabels.length > 1;
+  const healthCell = (s) => s.down
+    ? '<span style="color:var(--danger)">已停用</span>'
+    : s.fails > 0
+      ? '<span style="color:var(--warn)">降级中</span>'
+      : '<span class="badge-on"><span class="dot ok-dot"></span>供流中</span>';
 
   if (curTab === "ov") {
     let bar = "";
@@ -296,7 +305,7 @@ function renderDetail() {
         <div class="kv"><span class="k">速度</span><span>${d.speed.toFixed(1)} MB/s</span></div>
         <div class="kv"><span class="k">剩余时间</span><span>${d.status === "down" && d.speed > 0 ? fmtEta((d.size - d.done) / (d.speed * MB)) : "--"}</span></div>
         <div class="kv"><span class="k">来源数</span><span>${srcLabels.length || 1}</span></div>
-        <div class="kv"><span class="k">保存位置</span><span style="user-select:text">${esc(d.path)}</span></div>
+        <div class="kv"><span class="k">保存位置</span><span style="user-select:text">${esc(d.path)} <button class="btn" data-act="opendir" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">打开目录</button></span></div>
         <div class="kv"><span class="k">创建时间</span><span>${esc(d.created)}</span></div>
       </div></div>
       ${d.error ? `<div class="card" style="color:var(--danger)">${esc(d.error)}</div>` : ""}`;
@@ -304,8 +313,8 @@ function renderDetail() {
   $("#dt-ov").hidden = curTab !== "ov";
 
   if (curTab === "nodes") {
-    // 页签 = 「来源」— 单源用简洁卡片; 多源用表格 (逐源贡献)
-    const used = stats.filter(p => p.bytes > 0 || p.segs > 0);
+    // 页签 = 「来源」— 单源用简洁卡片; 多源用表格 (逐源贡献 + 健康度)
+    const used = srcStats.filter(p => p.bytes > 0 || p.segs > 0);
     if (srcLabels.length <= 1) {
       $("#dt-nodes").innerHTML = `<div class="card">
         <div class="kv"><span class="k">下载来源</span><span>${esc(used.length ? used.map(p => p.label).join(", ") : (srcLabels[0] || d.source || "—"))}</span></div>
@@ -314,14 +323,14 @@ function renderDetail() {
       </div>
       <div class="contrib" style="margin-top:10px"><span>单源 · ${d.conns} 连接分段</span></div>`;
     } else {
-      const rows = used.map((p, i) => `<tr>
+      const rows = srcStats.map((p, i) => `<tr>
       <td><b>${esc(p.label)}</b></td>
       <td>并发来源</td>
       <td class="num">${p.segs}</td>
       <td class="num">${(d.speed * p.bytes / Math.max(1, d.done)).toFixed(1)} MB/s</td>
       <td class="num">${fmtSize(p.bytes)}</td>
       <td style="width:180px"><div class="bar" style="height:6px"><div class="seg ${srcColor(i)}" style="width:${(p.bytes / Math.max(1, d.size) * 100).toFixed(1)}%"></div></div></td>
-      <td><span class="badge-on"><span class="dot ok-dot"></span>供流中</span></td></tr>`).join("");
+      <td>${healthCell(p)}</td></tr>`).join("");
       $("#dt-nodes").innerHTML = `<div class="card pad0"><table class="tbl">
       <thead><tr><th>来源</th><th>类型</th><th class="num">分段</th><th class="num">速度</th><th class="num">已拉取</th><th style="width:180px">来源进度</th><th>状态</th></tr></thead>
       <tbody>${rows || '<tr><td colspan="7" class="empty">尚未开始下载, 暂无供流来源</td></tr>'}</tbody></table></div>
@@ -338,19 +347,24 @@ function renderDetail() {
       const i = srcLabels.indexOf(by);
       return i >= 0 ? srcColor(i) : "alt";
     };
-    const cells = d.chunks.map((c, i) => {
+    // 自适应拆段后段数可能上千 —— 网格别把界面拖垮 (上限 1200 格)
+    const MAX_SHOWN = 1200;
+    const shown = d.chunks.length > MAX_SHOWN ? d.chunks.slice(0, MAX_SHOWN) : d.chunks;
+    const cells = shown.map((c, i) => {
       const cls = c.done ? colorOf(c.by) : (c.by ? "busy" : "");
       const tip = `块 #${i + 1} · ${Math.round(c.start / MB)}~${Math.round(c.end / MB)} MB · 来源 ${c.by || "等待"}`;
       return `<div class="blk ${cls}" title="${esc(tip)}"></div>`;
     }).join("");
-    const legend = stats.length
-      ? stats.map((p, i) => `<span><span class="sw ${srcColor(i)}"></span>${esc(p.label)} 已供块</span>`).join("")
+    const legend = srcStats.length
+      ? srcStats.map((p, i) => `<span><span class="sw ${srcColor(i)}"></span>${esc(p.label)} 已供块</span>`).join("")
       : '<span><span class="sw" style="background:var(--brand)"></span>已下载块</span>';
     const chunkMB = d.chunks.length ? Math.round((d.chunks[0].end - d.chunks[0].start + 1) / MB) : 0;
+    const more = d.chunks.length > MAX_SHOWN ? `<span style="color:var(--warn)">仅显示前 ${MAX_SHOWN} 块</span>` : "";
     $("#dt-blocks").innerHTML = `<div class="card"><div class="blocks">${cells}</div>
       <div class="legend">${legend}
         <span><span class="sw busy"></span>下载中</span>
         <span><span class="sw" style="background:var(--track)"></span>等待</span>
+        ${more}
         <span style="margin-left:auto">${doneB} / ${totalBlocks} 块 · 每块 ${chunkMB || 8} MB</span></div></div>`;
   }
   $("#dt-blocks").hidden = curTab !== "blocks";
@@ -467,6 +481,7 @@ bindSetting("#set-chunk", (v) => App.SetChunkMB(parseInt(v, 10) || 8));
 
 // ---- 轮询 ----
 let pollBusy = false;
+let lastStatus = {}; // 任务状态快照 → 用于"下载完成"提示
 async function pollTasks() {
   if (pollBusy) return;
   pollBusy = true;
@@ -474,6 +489,14 @@ async function pollTasks() {
     tasks = await App.TaskStates();
     renderList();
     if (curView === "detail") renderDetail();
+    // 状态跃迁 → 完成提示 (只提示"变成完成"的那一次)
+    tasks.forEach(t => {
+      const prev = lastStatus[t.id];
+      if (prev && prev !== "done" && t.status === "done") {
+        toast("「" + t.name + "」下载完成");
+      }
+      lastStatus[t.id] = t.status;
+    });
   } catch (e) {}
   pollBusy = false;
 }
@@ -486,6 +509,12 @@ document.body.addEventListener("click", (e) => {
     if (b.dataset.act === "pause") { App.PauseTask(id); }
     if (b.dataset.act === "resume") { App.ResumeTask(id); }
     if (b.dataset.act === "remove") { App.RemoveTask(id); toast("已移除任务"); }
+    if (b.dataset.act === "opendir") {
+      // 打开所在目录 (取文件所在目录, 不是文件本身)
+      const p = b.dataset.path || "";
+      const dir = p.replace(/[\\/][^\\/]*$/, "") || p;
+      App.OpenDir(dir).catch(err => toast("打开目录失败: " + err));
+    }
     return; // 别把点击按钮也当成打开详情
   }
   // 点任务卡片 → 详情 (v0.5.0 之前这张卡片没有处理器, 详情页根本进不去)

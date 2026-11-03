@@ -251,6 +251,26 @@ export namespace engine {
 	        this.kind = source["kind"];
 	    }
 	}
+	export class SourceHealthView {
+	    label: string;
+	    bytes: number;
+	    segs: number;
+	    fails: number;
+	    down: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new SourceHealthView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.label = source["label"];
+	        this.bytes = source["bytes"];
+	        this.segs = source["segs"];
+	        this.fails = source["fails"];
+	        this.down = source["down"];
+	    }
+	}
 	export class TaskView {
 	    id: string;
 	    name: string;
@@ -266,6 +286,7 @@ export namespace engine {
 	    conns: number;
 	    per_node: NodeStatView[];
 	    sources?: string[];
+	    health?: SourceHealthView[];
 	    chunks: ChunkView[];
 	
 	    static createFrom(source: any = {}) {
@@ -288,6 +309,7 @@ export namespace engine {
 	        this.conns = source["conns"];
 	        this.per_node = this.convertValues(source["per_node"], NodeStatView);
 	        this.sources = source["sources"];
+	        this.health = this.convertValues(source["health"], SourceHealthView);
 	        this.chunks = this.convertValues(source["chunks"], ChunkView);
 	    }
 	

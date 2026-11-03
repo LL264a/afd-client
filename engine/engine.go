@@ -53,23 +53,33 @@ type NodeStatView struct {
 	Segs  int64  `json:"segs"`
 }
 
+// SourceHealthView: 单源健康度 —— 让 UI 看得见"这个源在拖后腿"。
+type SourceHealthView struct {
+	Label string `json:"label"`
+	Bytes int64  `json:"bytes"`
+	Segs  int64  `json:"segs"`
+	Fails int64  `json:"fails"` // 连续失败次数
+	Down  bool   `json:"down"`  // 已被停用 (连续失败超限)
+}
+
 // TaskView: 任务快照 (UI 数据源)。
 type TaskView struct {
-	ID      string         `json:"id"`
-	Name    string         `json:"name"`
-	Proto   string         `json:"proto"` // "多源下载" | "HTTP 直链"
-	Source  string         `json:"source"`
-	Path    string         `json:"path"`
-	Created string         `json:"created"`
-	Status  string         `json:"status"` // down | paused | queued | done | error
-	Error   string         `json:"error,omitempty"`
-	Size    int64          `json:"size"`
-	Done    int64          `json:"done"`
-	Speed   float64        `json:"speed"`
-	Conns   int            `json:"conns"`
-	PerNode []NodeStatView `json:"per_node"`
-	Sources []string       `json:"sources,omitempty"` // 任务的源列表 (Label)
-	Chunks  []ChunkView    `json:"chunks"`
+	ID      string             `json:"id"`
+	Name    string             `json:"name"`
+	Proto   string             `json:"proto"` // "多源下载" | "HTTP 直链"
+	Source  string             `json:"source"`
+	Path    string             `json:"path"`
+	Created string             `json:"created"`
+	Status  string             `json:"status"` // down | paused | queued | done | error
+	Error   string             `json:"error,omitempty"`
+	Size    int64              `json:"size"`
+	Done    int64              `json:"done"`
+	Speed   float64            `json:"speed"`
+	Conns   int                `json:"conns"`
+	PerNode []NodeStatView     `json:"per_node"`
+	Sources []string           `json:"sources,omitempty"` // 任务的源列表 (Label)
+	Health  []SourceHealthView `json:"health,omitempty"`  // 各源健康度
+	Chunks  []ChunkView        `json:"chunks"`
 }
 
 // SessionView: 会话状态 (UI 门控数据源)。
@@ -89,27 +99,30 @@ type ServerView struct {
 
 // SettingsView: 客户端设置 (UI 设置页)。
 type SettingsView struct {
-	DownloadDir  string `json:"download_dir"`
-	MaxConcurrent int   `json:"max_concurrent"` // 0 = 不限
-	ChunkMB      int    `json:"chunk_mb"`
+	DownloadDir   string `json:"download_dir"`
+	MaxConcurrent int    `json:"max_concurrent"` // 0 = 不限
+	ChunkMB       int    `json:"chunk_mb"`
 }
 
 // Manager: 管理会话与全部下载任务。
 type Manager struct {
-	conf         *Config
-	cl           *Client
-	mu           sync.Mutex
-	tasks        map[string]*task
-	order        []string
-	counter      atomic.Int64
-	manifestPath string
-	unauthorized atomic.Bool
+	conf             *Config
+	cl               *Client
+	mu               sync.Mutex
+	tasks            map[string]*task
+	order            []string
+	counter          atomic.Int64
+	manifestPath     string
+	unauthorized     atomic.Bool
 	onUnauthorizedFn func()
 
 	// 并发调度: active = 正在跑的任务数, pending = 排队中的任务 id。
 	// 两者的读写都在 m.mu 下; task.slotHeld 也由 m.mu 保护。
 	active  int
 	pending []string
+
+	// manifestMu: 串行化任务清单的落盘 (见 saveManifest)。
+	manifestMu sync.Mutex
 }
 
 // manifestEntry: 任务清单 (落盘, 供重启后恢复)。
@@ -362,6 +375,11 @@ func (m *Manager) SetOnUnauthorized(fn func()) {
 // --- 任务清单 ---------------------------------------------------------------
 
 func (m *Manager) saveManifest() {
+	// 清单可能被多线程写 (建任务 / 任务完成 / 移除) —— 串行化 + 原子改名,
+	// 否则重启后任务清单整个丢掉。取快照与写盘在同一把锁里 (同 saveState)。
+	m.manifestMu.Lock()
+	defer m.manifestMu.Unlock()
+
 	m.mu.Lock()
 	var out []manifestEntry
 	for _, id := range m.order {
@@ -383,8 +401,9 @@ func (m *Manager) saveManifest() {
 		out = append(out, e)
 	}
 	m.mu.Unlock()
+
 	b, _ := json.MarshalIndent(out, "", "  ")
-	_ = os.WriteFile(m.manifestPath, b, 0o600)
+	_ = writeFileAtomic(m.manifestPath, b)
 }
 
 // loadManifest: 恢复上次未完成的任务 (暂停态, 等待用户点「继续」)。
@@ -1007,6 +1026,19 @@ func (m *Manager) States() []TaskView {
 		t.statMu.Unlock()
 		sort.Slice(per, func(i, j int) bool { return per[i].Label < per[j].Label })
 
+		// 各源健康度 (UI 显示"降级中/已停用")
+		var health []SourceHealthView
+		for _, s := range t.sources {
+			lbl := s.src.Label
+			if lbl == "" {
+				lbl = s.src.URL
+			}
+			health = append(health, SourceHealthView{
+				Label: lbl, Bytes: s.bytes.Load(), Segs: s.segs.Load(),
+				Fails: s.fails.Load(), Down: s.down.Load(),
+			})
+		}
+
 		src := ""
 		if len(srcList) > 0 {
 			src = srcList[0]
@@ -1015,7 +1047,7 @@ func (m *Manager) States() []TaskView {
 			ID: t.id, Name: t.name, Proto: proto, Source: src, Path: outPath,
 			Created: created.Format("01-02 15:04"), Status: st, Error: errStr,
 			Size: t.size, Done: done, Speed: speed, Conns: conns,
-			PerNode: per, Chunks: chunks, Sources: srcList,
+			PerNode: per, Chunks: chunks, Sources: srcList, Health: health,
 		})
 	}
 	return out

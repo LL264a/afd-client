@@ -27,17 +27,31 @@ import (
 	"time"
 )
 
+// tmpDir: 自建临时目录 (不用 t.TempDir)。
+//
+// Windows 上杀毒软件会短暂持有刚写入的文件, 框架的 TempDir 清理会因此报
+// "目录非空" 让测试随机失败 —— 自己的目录 + 忽略清理错误更稳。
+func tmpDir(t *testing.T) string {
+	t.Helper()
+	d, err := os.MkdirTemp("", "afd-client-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(d) })
+	return d
+}
+
 // useTempConfig: 把客户端配置指到临时文件 (含空 servers = 游客态)。
 func useTempConfig(t *testing.T) string {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), "afd-client.json")
+	p := filepath.Join(tmpDir(t), "afd-client.json")
 	t.Setenv("AFD_CLIENT_CONFIG", p)
 	return p
 }
 
 // fakePanel: 假面板 — /api/web-auth/login 按脚本返回, /api/files 受 cookie 保护。
 type fakePanel struct {
-	loginStatus int  // 200 / 401 / 409 / 429
+	loginStatus int // 200 / 401 / 409 / 429
 	sawCookie   atomic.Bool
 	sawAuthHdr  atomic.Bool
 }
@@ -182,7 +196,12 @@ func TestUnauthorized_TriggersCallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	fired := make(chan struct{}, 1)
-	m.SetOnUnauthorized(func() { select { case fired <- struct{}{}: default: } })
+	m.SetOnUnauthorized(func() {
+		select {
+		case fired <- struct{}{}:
+		default:
+		}
+	})
 	// 让面板返回 401
 	fp.loginStatus = 401
 	// 直接让 /api/files 返回 401
@@ -277,7 +296,7 @@ func TestStartURL_GuestSegmentedDownload(t *testing.T) {
 	if m.Session().Mode != "empty" {
 		t.Fatalf("初始 mode = %q, 期望 empty", m.Session().Mode)
 	}
-	outDir := t.TempDir()
+	outDir := tmpDir(t)
 	id, err := m.StartURL(srv.URL+"/guest.bin", outDir, 4)
 	if err != nil {
 		t.Fatalf("StartURL: %v", err)
@@ -327,7 +346,7 @@ func TestStartURL_GuestSegmentedDownload(t *testing.T) {
 // v0.4.0: 旧配置**不再**自动变成已登录会话 —— 只记住服务器地址供登录页
 // 预填; token 丢弃。未登录动作就不该显示集群信息。
 func TestConfig_LegacyNodesMigratedToServer(t *testing.T) {
-	dir := t.TempDir()
+	dir := tmpDir(t)
 	p := filepath.Join(dir, "afd-client.json")
 	legacy := `{"nodes":[{"name":"SZ","url":"https://old.example.com","token":"legacy-token"}]}`
 	if err := os.WriteFile(p, []byte(legacy), 0o600); err != nil {
@@ -398,7 +417,7 @@ func TestClusterNodes_RequiresLogin(t *testing.T) {
 func TestStart_RequiresLogin(t *testing.T) {
 	useTempConfig(t)
 	m, _ := NewManager()
-	if _, err := m.Start("movie.mp4", t.TempDir(), 4); err == nil {
+	if _, err := m.Start("movie.mp4", tmpDir(t), 4); err == nil {
 		t.Fatal("未登录时 Start 应报错")
 	}
 }
@@ -468,7 +487,7 @@ func TestStartMultiTask_SplitsAcrossSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outDir := t.TempDir()
+	outDir := tmpDir(t)
 	sources := []Source{
 		{URL: s1.URL + "/f.bin", Label: "源A", Kind: "url"},
 		{URL: s2.URL + "/f.bin", Label: "源B", Kind: "url"},
@@ -539,7 +558,7 @@ func TestStartMultiTask_FailingSourceFallsBack(t *testing.T) {
 	defer good.Close()
 
 	m, _ := NewManager()
-	outDir := t.TempDir()
+	outDir := tmpDir(t)
 	sources := []Source{
 		{URL: bad.URL + "/f.bin", Label: "坏源", Kind: "url"},
 		{URL: good.URL + "/f.bin", Label: "好源", Kind: "url"},
@@ -588,7 +607,9 @@ func TestBuildMultiSourceTask_MergesSameFileAcrossServers(t *testing.T) {
 			case "/api/files/download":
 				// 真实 AFD 的下载端点 (Range 支持)
 				body := make([]byte, 4096)
-				for i := range body { body[i] = byte(i) }
+				for i := range body {
+					body[i] = byte(i)
+				}
 				w.Header().Set("Accept-Ranges", "bytes")
 				if r.Method == http.MethodHead {
 					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
@@ -597,11 +618,17 @@ func TestBuildMultiSourceTask_MergesSameFileAcrossServers(t *testing.T) {
 				start, end := 0, len(body)-1
 				if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
 					parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
-					if v, err := strconv.Atoi(parts[0]); err == nil { start = v }
-					if len(parts) == 2 && parts[1] != "" {
-						if v, err := strconv.Atoi(parts[1]); err == nil { end = v }
+					if v, err := strconv.Atoi(parts[0]); err == nil {
+						start = v
 					}
-					if end >= len(body) { end = len(body) - 1 }
+					if len(parts) == 2 && parts[1] != "" {
+						if v, err := strconv.Atoi(parts[1]); err == nil {
+							end = v
+						}
+					}
+					if end >= len(body) {
+						end = len(body) - 1
+					}
 					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(body)))
 					w.WriteHeader(http.StatusPartialContent)
 					_, _ = w.Write(body[start : end+1])
@@ -658,7 +685,7 @@ func TestBuildMultiSourceTask_MergesSameFileAcrossServers(t *testing.T) {
 		t.Fatalf("只在一台的文件应为 1 源, got %+v", o)
 	}
 	// 构建多源任务
-	outDir := t.TempDir()
+	outDir := tmpDir(t)
 	if _, err := m.BuildMultiSourceTask("movie.mp4", outDir, 4); err != nil {
 		t.Fatalf("BuildMultiSourceTask: %v", err)
 	}

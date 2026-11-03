@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -39,6 +40,12 @@ var errRangeUnsupported = errors.New("服务器不支持分段下载 (Range)")
 // errBadContentRange: 服务器回的 Content-Range 与请求的起点不一致。
 // 重试没有意义 (服务器就是给错了), 直接失败 —— 否则会白等 20 多秒。
 var errBadContentRange = errors.New("Content-Range 起点不符")
+
+// errShortRead: 传输中途断开 (读到的字节少于分段长度)。
+//
+// 服务器写超时 (AFD 面板 WriteTimeout 60s) 下, 大段在慢链路上永远传不完 ——
+// 这类错误可以靠**把段拆小**救回来 (见 task.splitChunk)。
+var errShortRead = errors.New("传输中断")
 
 // newTransport: 面板与下载各一份传输层。
 //
@@ -225,6 +232,43 @@ type HTTPError struct{ Code int }
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
 
+// errText: 把错误翻成人话 (UI 直接显示, 别甩 "HTTP 404" 给用户)。
+func errText(err error) string {
+	if err == nil {
+		return "未知错误"
+	}
+	var he *HTTPError
+	if errors.As(err, &he) {
+		switch he.Code {
+		case http.StatusUnauthorized:
+			return "会话已过期, 请在设置里重新连接"
+		case http.StatusForbidden:
+			return "服务器拒绝访问 (内部目录或凭据文件不可下载)"
+		case http.StatusNotFound:
+			return "文件不存在 (可能已被删除或移动)"
+		case http.StatusRequestedRangeNotSatisfiable:
+			return "请求范围超出文件长度 (文件可能已变更)"
+		case http.StatusTooManyRequests:
+			return "服务器限流, 请稍后再试"
+		case http.StatusBadGateway, http.StatusServiceUnavailable:
+			return "服务器暂时不可用"
+		}
+		return fmt.Sprintf("HTTP %d", he.Code)
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "context deadline exceeded"):
+		return "连接超时 (服务器未在时限内响应)"
+	case strings.Contains(msg, "connection refused"):
+		return "连不上服务器 (连接被拒绝)"
+	case strings.Contains(msg, "no such host"):
+		return "域名解析失败"
+	case strings.Contains(msg, "certificate") || strings.Contains(msg, "tls:"):
+		return "TLS 证书校验失败"
+	}
+	return msg
+}
+
 // --- 探测 -------------------------------------------------------------------
 
 // probeResult: 单个下载源的探测结果。
@@ -236,11 +280,12 @@ type probeResult struct {
 // probeSource: 探测源的文件大小与 Range 支持能力。
 //
 // 判定顺序:
-//  ① HEAD + `Range: bytes=0-0` —— AFD 面板 (Go ServeFile) 会回 206, 一次
-//     拿到总长与能力;
-//  ② 若 HEAD 回了 200 (服务器对 HEAD 忽略 Range), 再用 GET + Range 确认 ——
-//     有的服务器只对 GET 支持 Range, 只看 HEAD 会误判成"不支持分段";
-//  ③ 都不行 → 纯 HEAD 兜底。
+//
+//	① HEAD + `Range: bytes=0-0` —— AFD 面板 (Go ServeFile) 会回 206, 一次
+//	   拿到总长与能力;
+//	② 若 HEAD 回了 200 (服务器对 HEAD 忽略 Range), 再用 GET + Range 确认 ——
+//	   有的服务器只对 GET 支持 Range, 只看 HEAD 会误判成"不支持分段";
+//	③ 都不行 → 纯 HEAD 兜底。
 func (c *Client) probeSource(ctx context.Context, s Source) (probeResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
@@ -414,11 +459,41 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64) ([]
 	nr, err := io.ReadFull(resp.Body, buf)
 	if err != nil {
 		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
-			return nil, host, fmt.Errorf("短读 %d/%d", nr, want)
+			// 传输中途断开 —— 大概率是"段太大 / 链路太慢", 交给上层拆段重试
+			return nil, host, fmt.Errorf("%w: 短读 %d/%d", errShortRead, nr, want)
 		}
 		return nil, host, err
 	}
 	return buf, host, nil
+}
+
+// isTransferError: 是否属于"传输中断"类错误 (可拆小重试)。
+//
+// 与 HTTP 状态码错误区分开: 404/403 拆小也没用, 直接换源/报错。
+func isTransferError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errShortRead) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	// http.Transport 的 "server closed idle connection" 之类没有类型化错误
+	msg := err.Error()
+	return strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "unexpected EOF") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "server closed") ||
+		strings.Contains(msg, "connection refused")
 }
 
 // streamSource: 单流下载 (服务器不支持 Range 时的降级路径)。

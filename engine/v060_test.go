@@ -57,7 +57,7 @@ func TestV060_NoRangeServer_DoesNotCorruptFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outDir := t.TempDir()
+	outDir := tmpDir(t)
 	id, err := m.StartURL(srv.URL+"/plain.bin", outDir, 4)
 	if err != nil {
 		t.Fatalf("StartURL: %v", err)
@@ -100,7 +100,7 @@ func TestV060_WrongContentRange_IsRejected(t *testing.T) {
 	defer srv.Close()
 
 	m, _ := NewManager()
-	outDir := t.TempDir()
+	outDir := tmpDir(t)
 	id, err := m.StartURL(srv.URL+"/bad.bin", outDir, 2)
 	if err != nil {
 		t.Fatalf("StartURL: %v", err)
@@ -163,7 +163,7 @@ func TestV060_RestoredTask_CanResume(t *testing.T) {
 	srv := httptest.NewServer(&slowRangeServer{payload: payload, delay: 120 * time.Millisecond})
 	defer srv.Close()
 
-	outDir := t.TempDir()
+	outDir := tmpDir(t)
 	m1, err := NewManager()
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +208,14 @@ interrupted:
 	}
 	restored := findTask(m2.States(), id)
 	if restored == nil {
-		t.Fatal("重启后应恢复出该任务")
+		mb, _ := os.ReadFile(m2.manifestPath)
+		sb, _ := os.ReadFile(filepath.Join(outDir, "resume.bin.afdstate.json"))
+		ents, _ := os.ReadDir(outDir)
+		var names []string
+		for _, e := range ents {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("重启后应恢复出该任务\nmanifest=%s\nstate=%s\noutDir=%v\nm2order=%v", string(mb), string(sb), names, m2.order)
 	}
 	if restored.Status != "paused" {
 		t.Fatalf("恢复出的任务状态 = %q, 期望 paused (不能自动开跑)", restored.Status)
@@ -216,8 +223,18 @@ interrupted:
 	if len(restored.Sources) == 0 {
 		t.Fatal("恢复出的任务没有源 —— 清单必须记源, 否则续传无从下手")
 	}
-	if restored.Done != int64(partial) {
-		t.Fatalf("恢复出的进度 = %d, 期望 %d", restored.Done, partial)
+	// 状态文件可能比实时进度少一个分段 (分段标记完成 → 落盘之间的固有窗口),
+	// 但不能少更多 (那说明落盘的是旧快照)。
+	chunkSize := int64(1 << 20)
+	if len(restored.Chunks) > 0 {
+		chunkSize = restored.Chunks[0].End - restored.Chunks[0].Start + 1
+	}
+	if restored.Done <= 0 || restored.Done > int64(partial) {
+		t.Fatalf("恢复出的进度 = %d, 期望在 (0, %d] 之间", restored.Done, partial)
+	}
+	if int64(partial)-restored.Done > chunkSize {
+		t.Fatalf("恢复出的进度落后 %d 字节 (> 一个分段 %d) —— 落盘的是旧快照",
+			int64(partial)-restored.Done, chunkSize)
 	}
 	// 继续 → 应能下完
 	m2.Resume(id)
@@ -246,7 +263,7 @@ func TestV060_DownloadDir_Applied(t *testing.T) {
 	defer srv.Close()
 
 	m, _ := NewManager()
-	dir := t.TempDir()
+	dir := tmpDir(t)
 	if err := m.SetDownloadDir(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +431,7 @@ func TestV060_MaxConcurrent_QueuesExtraTask(t *testing.T) {
 	if err := m.SetMaxConcurrent(1); err != nil {
 		t.Fatal(err)
 	}
-	outDir := t.TempDir()
+	outDir := tmpDir(t)
 	id1, err := m.StartURL(srv.URL+"/one.bin", outDir, 1)
 	if err != nil {
 		t.Fatal(err)

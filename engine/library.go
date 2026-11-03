@@ -35,11 +35,11 @@ type LibraryView struct {
 
 // LibraryEntry: 文件库条目 —— 同名文件在多台服务器上存在时合并成一条。
 type LibraryEntry struct {
-	Name    string        `json:"name"`
-	Path    string        `json:"path"` // 相对下载根的路径 (斜杠分隔)
-	Size    int64         `json:"size"`
-	ModTime string        `json:"mod_time"`
-	IsDir   bool          `json:"is_dir"`
+	Name    string          `json:"name"`
+	Path    string          `json:"path"` // 相对下载根的路径 (斜杠分隔)
+	Size    int64           `json:"size"`
+	ModTime string          `json:"mod_time"`
+	IsDir   bool            `json:"is_dir"`
 	Sources []LibrarySource `json:"sources"`
 }
 
