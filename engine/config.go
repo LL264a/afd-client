@@ -101,7 +101,7 @@ func (c *Config) save() error {
 // currentServer: 第一台已登录的服务器 (有会话 cookie 的第一台)。
 func (c *Config) currentServer() Server {
 	for _, s := range c.Servers {
-		if s.Cookie != "" {
+		if s.Cookie != "" || s.Token != "" {
 			return s
 		}
 	}

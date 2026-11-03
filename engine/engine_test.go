@@ -381,18 +381,25 @@ func TestConfig_LegacyNodesMigratedToServer(t *testing.T) {
 	}
 }
 
-// TestSessionRequiresCookie: 只有地址没有会话 cookie → 仍是游客态。
-func TestSessionRequiresCookie(t *testing.T) {
+// TestSessionRequiresCredentials: 只有地址、无任何凭据 → 游客态;
+// API Key (Token) 或 web cookie 任一存在 → cluster (v0.8.3 API Key 直连)。
+func TestSessionRequiresCredentials(t *testing.T) {
 	useTempConfig(t)
 	m, err := NewManager()
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
-	m.conf.Servers = []Server{{URL: "https://x.example.com", Token: "api-token-only"}}
+	m.conf.Servers = []Server{{URL: "https://x.example.com"}}
 	m.mu.Unlock()
 	if m.Session().Mode != "empty" {
-		t.Fatalf("仅 API token (无 web 会话) 应为 empty, got %q", m.Session().Mode)
+		t.Fatalf("仅地址无凭据应为 empty, got %q", m.Session().Mode)
+	}
+	m.mu.Lock()
+	m.conf.Servers = []Server{{URL: "https://x.example.com", Token: "afdk_api-key"}}
+	m.mu.Unlock()
+	if m.Session().Mode != "cluster" {
+		t.Fatalf("有 API Key 应为 cluster, got %q", m.Session().Mode)
 	}
 	m.mu.Lock()
 	m.conf.Servers = []Server{{URL: "https://x.example.com", Cookie: "afd_session=s", Token: "t"}}

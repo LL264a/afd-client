@@ -125,7 +125,7 @@ func (m *Manager) loggedServers() []Server {
 	defer m.mu.Unlock()
 	out := make([]Server, 0, len(m.conf.Servers))
 	for _, s := range m.conf.Servers {
-		if s.Cookie != "" {
+		if s.Cookie != "" || s.Token != "" {
 			out = append(out, s)
 		}
 	}

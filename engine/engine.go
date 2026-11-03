@@ -253,12 +253,13 @@ func (m *Manager) resolveOutDir(dir string) string {
 // --- 会话 -------------------------------------------------------------------
 
 // Session: 当前会话状态。
-// v0.4.0: 判据是"真的有 web 会话" (afd_session cookie), 不是"配置里有地址"。
+// 判据是"真的有凭据": web 会话 cookie 或面板签发的 API Key (v0.8.3
+// 支持 API Key 直连 —— 浏览器面板里签发, 客户端免密码登录)。
 func (m *Manager) Session() SessionView {
 	m.mu.Lock()
 	servers := make([]ServerView, 0, len(m.conf.Servers))
 	for _, s := range m.conf.Servers {
-		if s.Cookie == "" {
+		if s.Cookie == "" && s.Token == "" {
 			continue
 		}
 		servers = append(servers, ServerView{URL: s.URL, User: s.User})
