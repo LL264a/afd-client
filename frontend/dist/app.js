@@ -218,14 +218,27 @@ function fallbackCopy(s) {
 // 源是动态的 (不再是硬编码 SZ/HK) — 进度条按各源实际贡献分段着色。
 const SRC_COLORS = ["sz", "hk", "one", "alt"];
 function srcColor(i) { return SRC_COLORS[i % SRC_COLORS.length]; }
-// srcStatsOf: 统一各页的来源口径 —— 永远用 health (引擎的源添加顺序),
-// 没有 health 的旧数据回落 per_node。条、图例、来源表三处必须同序同色,
+// srcStatsOf: 统一各页的来源口径 —— v0.8.4 起以 per_node (实际供数节点,
+// 含面板 302 调度指过去的集群节点) 做字节账; health (配置源) 只按 label
+// 匹配补降级/停用徽标, 没直接出过力的配置源补 0 行保住徽标。旧数据没有
+// per_node 时整体回落 health。条、图例、来源表三处必须同序同色,
 // 否则名字会配上别的源的色块 (v0.8.2 修的错位)。
 function srcStatsOf(d) {
-  if (d.health && d.health.length) {
-    return d.health.map(h => ({ label: h.label, bytes: h.bytes, segs: h.segs, fails: h.fails || 0, down: !!h.down }));
+  const per = d.per_node || [];
+  const health = d.health || [];
+  if (!per.length) {
+    return health.map(h => ({ label: h.label, bytes: h.bytes, segs: h.segs, fails: h.fails || 0, down: !!h.down }));
   }
-  return (d.per_node || []).map(p => ({ label: p.label, bytes: p.bytes, segs: p.segs, fails: 0, down: false }));
+  const rows = per.map(p => {
+    const h = health.find(x => x.label === p.label);
+    return { label: p.label, bytes: p.bytes, segs: p.segs, fails: h ? (h.fails || 0) : 0, down: h ? !!h.down : false, discovered: !h };
+  });
+  for (const h of health) {
+    if (!rows.some(x => x.label === h.label)) {
+      rows.push({ label: h.label, bytes: 0, segs: 0, fails: h.fails || 0, down: !!h.down, discovered: false });
+    }
+  }
+  return rows;
 }
 function taskRow(d) {
   const pct = d.size > 0 ? (d.done / d.size) * 100 : 0;
@@ -355,7 +368,7 @@ function renderDetail() {
     } else {
       const rows = srcStats.map((p, i) => `<tr>
       <td><b>${esc(p.label)}</b></td>
-      <td>并发来源</td>
+      <td>${p.discovered ? "302 调度节点" : "并发来源"}</td>
       <td class="num">${p.segs}</td>
       <td class="num">${(d.speed * p.bytes / Math.max(1, d.done)).toFixed(1)} MB/s</td>
       <td class="num">${fmtSize(p.bytes)}</td>

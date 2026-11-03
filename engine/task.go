@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -180,6 +181,31 @@ func (t *task) pickSource(start int64) *sourceState {
 		}
 	}
 	return best
+}
+
+// servingLabel: 分段记账标签 —— 按**实际供数节点**归属。
+//
+// 面板 302 调度 (v3.19.77 mini-CDN) 会把部分连接轮询指到集群其他节点;
+// fetchRange/streamSource 返回的 host 是跟随重定向后的最终 host。
+// finalHost 与源自身 host 一致 → 数据就是这台源出的, 用展示名 (保持
+// "SZ" 这类可读标签); 不一致 → 数据是别的节点出的, 按 finalHost 记账。
+// 修复前: 无论 302 到哪, 全部字节都记在入口源上 —— 真实集群里 HK 出
+// 了一半字节, UI 却只显示 SZ 一个节点。
+func servingLabel(src Source, finalHost string) string {
+	ownHost := ""
+	if u, err := url.Parse(src.URL); err == nil {
+		ownHost = u.Host
+	}
+	if finalHost != "" && finalHost != ownHost {
+		return finalHost
+	}
+	if src.Label != "" {
+		return src.Label
+	}
+	if finalHost != "" {
+		return finalHost
+	}
+	return ownHost
 }
 
 // recordSuccess: 一个分段成功落盘后的记账。
@@ -352,10 +378,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			if oerr := t.writeChunk(ch.start, data); oerr != nil {
 				lastErr = oerr
 			} else {
-				label := ss.src.Label
-				if label == "" {
-					label = host
-				}
+				label := servingLabel(ss.src, host)
 				t.recordSuccess(ss, label, int64(len(data)))
 				t.mu.Lock()
 				t.chunks[idx].done = true
@@ -452,10 +475,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 		cancel()
 		f.Close()
 		if err == nil {
-			label := ss.src.Label
-			if label == "" {
-				label = host
-			}
+			label := servingLabel(ss.src, host)
 			// 进度回调已经累加过 doneBytes —— 这里只记来源账, 不重复计字节。
 			st := t.statFor(label)
 			st.bytes.Add(t.doneBytes.Load())

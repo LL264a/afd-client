@@ -251,8 +251,9 @@ setTimeout(() => {
     const all = el("lib-body")._html;
     check(all.includes("ubuntu.iso") && all.includes("movie.mp4"), "清空搜索恢复全部");
 
-    // --- 进度条同序同色 (v0.8.2 修的错位) ---
-    // health 顺序 (引擎添加序) 与 per_node 顺序 (字母序) 故意不同 ——
+    // --- 进度条同序同色 (v0.8.2 修的错位) + 按实际供数节点记账 (v0.8.4) ---
+    // v0.8.4 起 per_node (实际供数节点, 引擎按 Label 字母序稳定输出) 是
+    // 字节账的权威口径; health (配置源) 只按 label 匹配补健康徽标。
     // 条、图例必须都用同一份 srcStats, 否则名字会配上别的源的色块。
     const mismatchTask = {
       id: "t9", proto: "多源下载", name: "mismatch.mp4", size: 1000,
@@ -261,28 +262,59 @@ setTimeout(() => {
         { label: "aa", bytes: 100, segs: 1 },
         { label: "bb", bytes: 400, segs: 4 },
       ],
-      health: [ // 添加序: zz(400) 先加, aa(100) 后加
+      health: [ // 配置源: zz 只在 health (没直接出过力), aa 同时在两份里
         { label: "zz", bytes: 400, segs: 4, fails: 0, down: false },
         { label: "aa", bytes: 100, segs: 1, fails: 0, down: false },
       ],
       chunks: [],
     };
     const ss = global.__srcStatsOf(mismatchTask);
-    check(ss[0].label === "zz" && ss[0].bytes === 400, "srcStatsOf 用 health 序 (添加序, 400 在前)");
+    check(ss[0].label === "aa" && ss[0].bytes === 100, "srcStatsOf 以 per_node 为字节账 (aa 在前)");
+    check(ss.some(x => x.label === "bb" && x.discovered), "per_node 有 health 没有的节点 → 标记 discovered (302 调度节点)");
+    check(ss.some(x => x.label === "zz" && x.bytes === 0), "health 有 per_node 没有的配置源 → 补 0 行保住健康徽标");
+    check(ss.find(x => x.label === "aa") && ss.find(x => x.label === "aa").fails === 0, "label 同时在两份里 → health 徽标字段合入");
     global.__setTasks([mismatchTask]);
     global.__openDetail("t9");
     global.__setTab("ov");
     global.__renderDetail();
     const ovHtml = el("dt-ov")._html;
-    // 第一段宽度应配 400/500 (最大贡献), 图例第一个名字也是它 —— 同序
+    // 第一段宽度应配 100/500, 第二段 400/500 —— 同序
     const segWidths = [...ovHtml.matchAll(/style="width:([\d.]+)%"/g)].map(m => parseFloat(m[1]));
     const legendNames = [...ovHtml.matchAll(/class="sw (sz|hk|one|alt)"><\/span>([^<]+) <b>/g)].map(m => m[2]);
     check(segWidths.length >= 2, "概览分段条有多段");
     if (segWidths.length >= 2 && legendNames.length >= 2) {
-      check(segWidths[0] > segWidths[1], "贡献多的源分段更宽 (400 > 100)");
-      check(legendNames[0] === "zz", "图例第一项 = 贡献最多的源名 (同序)");
+      check(segWidths[0] < segWidths[1], "贡献多的源分段更宽 (bb 400 > aa 100)");
+      check(legendNames[0] === "aa", "图例第一项 = per_node 首行 (同序)");
     }
     check(appjs.includes("function srcStatsOf"), "taskRow/概览统一 srcStatsOf 口径");
+
+    // --- v0.8.4: 302 调度节点的字节不再记到入口源 (真实集群场景) ---
+    // SZ 是配置源 (health 有), HK 只出现在 per_node (面板 302 指过去的)。
+    // 修复前: 全部字节记到 SZ 头上, UI 只显示一个节点。
+    const redirectTask = {
+      id: "t10", proto: "多源下载", name: "lib.mp4", size: 2342713011,
+      done: 2342713011, speed: 0, conns: 6, status: "done", source: "",
+      per_node: [
+        { label: "afd.ll264a.xin", bytes: 1171356505, segs: 3 },
+        { label: "afd.ll264a.xyz", bytes: 1171356506, segs: 3 },
+      ],
+      health: [
+        { label: "afd.ll264a.xin", bytes: 2342713011, segs: 6, fails: 0, down: false },
+      ],
+      chunks: [],
+    };
+    const rs = global.__srcStatsOf(redirectTask);
+    check(rs.length === 2, "SZ+HK 两个实际供数节点都显示");
+    check(rs[0].label === "afd.ll264a.xin" && rs[0].bytes === 1171356505, "SZ 只算自己直吐的字节 (不再吞 HK 的)");
+    check(rs[1].label === "afd.ll264a.xyz" && rs[1].discovered, "HK 标记为 302 调度节点");
+    global.__setTasks([redirectTask]);
+    global.__openDetail("t10");
+    global.__setTab("nodes");
+    global.__renderDetail();
+    const nodesHtml = el("dt-nodes")._html;
+    check(nodesHtml.includes("afd.ll264a.xyz"), "来源表列出 302 节点 HK");
+    check(nodesHtml.includes("302 调度节点"), "来源表类型列标出 302 调度节点");
+    check(nodesHtml.includes("供流中"), "health 徽标按 label 合入 (SZ 供流中)");
 
     check(appjs.includes("NotificationsRequest"), "app.js 调用系统通知 API (下载完成)");
 

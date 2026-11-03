@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -224,6 +225,98 @@ func TestV080_DispatchWithoutValidToken_Fails(t *testing.T) {
 		}
 		if st.Error == "" {
 			t.Fatal("失败时应有错误信息")
+		}
+	}
+}
+
+// TestV080_RedirectNodeAttribution: 面板轮询调度 (部分请求自己吐、部分
+// 302 给集群节点) 时, per_node 必须按**实际供数节点**拆分。
+//
+// v0.8.4 修复前: 分段记账取 ss.src.Label (入口源), 302 目标出的字节全部
+// 记到面板源头上 —— 真实集群里 HK 出了一半字节, UI 却只显示 SZ 一个节点。
+func TestV080_RedirectNodeAttribution(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 20<<20) // 20MB → 3 段 (默认 8MB/段)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	node := &dispatchNode{secret: testGossipSecret, payload: payload}
+	nodeSrv := httptest.NewServer(node.handler())
+	defer nodeSrv.Close()
+
+	local := &multiRangeServer{payload: payload} // 面板自己吐 Range
+	var dlHits atomic.Int64                      // 面板收到的下载请求数 (含被 302 的)
+
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/web-auth/login":
+			http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "sess-panel"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "token": "tok-panel"})
+		case "/api/files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"name": "movie.mp4", "size": len(payload), "is_dir": false, "mod_time": "11-04 10:00"},
+			})
+		case "/api/files/download":
+			// 轮询: 第 2、4、6…个请求 302 → 节点, 其余自己吐 (v3.19.77 语义)
+			if dlHits.Add(1)%2 == 0 {
+				name := r.URL.Query().Get("name")
+				exp := time.Now().Add(30 * time.Minute).Unix()
+				loc := nodeSrv.URL + "/api/files/download?name=" + url.QueryEscape(name) +
+					"&xauth=" + dispatchAuth(testGossipSecret, name, exp)
+				http.Redirect(w, r, loc, http.StatusFound)
+				return
+			}
+			local.ServeHTTP(w, r)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer panel.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Login(panel.URL, "u", "p"); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	outDir := tmpDir(t)
+	id, err := m.BuildMultiSourceTask("movie.mp4", outDir, 4)
+	if err != nil {
+		t.Fatalf("BuildMultiSourceTask: %v", err)
+	}
+	st := waitTask(t, m, id, 60*time.Second)
+	if st.Status != "done" {
+		t.Fatalf("状态 = %q err=%q, 期望 done", st.Status, st.Error)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "movie.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(got) != sha256.Sum256(payload) {
+		t.Fatal("经轮询调度下载的内容与源不一致")
+	}
+	// 两个真实供数节点 (面板直吐 + 节点) 都必须出现在 per_node 里
+	if node.served.get() == 0 {
+		t.Fatal("节点没有供任何数据 —— 轮询没生效, 测试失真")
+	}
+	if local.hits.Load() == 0 {
+		t.Fatal("面板没有直接吐过数据 —— 测试失真")
+	}
+	labels := map[string]int64{}
+	for _, p := range st.PerNode {
+		labels[p.Label] = p.Bytes
+	}
+	if len(labels) < 2 {
+		t.Fatalf("应有 ≥2 个实际供数节点, got %+v (302 目标的字节被记到入口源上了)", labels)
+	}
+	nodeHost := strings.TrimPrefix(nodeSrv.URL, "http://")
+	if labels[nodeHost] <= 0 {
+		t.Fatalf("节点 %s 的贡献缺失或为 0, got %+v", nodeHost, labels)
+	}
+	for l, b := range labels {
+		if b <= 0 {
+			t.Fatalf("节点 %s 贡献 0 字节", l)
 		}
 	}
 }
