@@ -102,12 +102,18 @@ func (c *Client) applyAuth(req *http.Request) {
 	applySourceAuth(req, Source{Cookie: srv.Cookie, Token: srv.Token})
 }
 
-// applySourceAuth: 给请求挂上源的凭证。
+// userAgent: 各镜像站 (清华/中科大等) 的 WAF 会封禁非浏览器 UA
+// (Go-http-client 直接 403) —— 带浏览器 UA 前缀 + 客户端自标识尾巴,
+// 既过风控又能让站长在日志里认出我们。
+const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 AFD-Client/0.8"
+
+// applySourceAuth: 给请求挂上源的凭证与 UA。
 //
 // afd 源必须把凭证放进 Cookie (服务端认 afd_session); 跨 host 重定向时
 // Go 会剥掉 Authorization 与 Cookie —— 但 AFD 的 302 调度目标是带签名
 // (xauth) 的 URL, 不依赖 cookie, 所以照常跟随。
 func applySourceAuth(req *http.Request, s Source) {
+	req.Header.Set("User-Agent", userAgent)
 	if s.Cookie != "" {
 		req.Header.Set("Cookie", s.Cookie)
 	}
@@ -141,6 +147,7 @@ func (c *Client) Login(base, user, pass string) (Server, error) {
 		return Server{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", userAgent)
 	resp, err := c.inner.http.Do(req)
 	if err != nil {
 		return Server{}, err

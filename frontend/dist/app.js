@@ -438,7 +438,12 @@ $("#dlg-ok").addEventListener("click", async () => {
         try { host = new URL(u).host; } catch (e) {}
         return { url: u, label: host, kind: "url" };
       });
-      const name = decodeURIComponent((lines[0].split("name=")[1] || "多源任务").split("&")[0]);
+      // 任务名取第一条 URL 的文件名 (无扩展名会丢上下文; 取不到再回退)
+      let name = "多源任务";
+      try {
+        const b = decodeURIComponent((new URL(lines[0]).pathname.split("/").pop() || ""));
+        if (b) name = b;
+      } catch (e) {}
       await App.StartMultiTask(name, sources, saveDir, 8);
       toast("任务已创建 · " + sources.length + " 源并发下载");
     }
