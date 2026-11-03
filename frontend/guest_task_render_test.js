@@ -117,7 +117,7 @@ setTimeout(() => {
   // 注入一个游客直链任务 + 一个集群任务, 然后直接调用内部渲染
   const appjs2 = appjs.replace(
     /\(async function init\(\) \{[\s\S]*?\)\(\);/,
-    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; })();"
+    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; })();"
   );
   new Function(appjs2)();
 
@@ -235,6 +235,22 @@ setTimeout(() => {
     const crumbs = el("lib-crumbs")._html;
     check(crumbs.includes("下载根"), "面包屑含下载根");
     check(html.includes("lib-crumbs"), "index.html 含面包屑容器");
+
+    // --- 文件库搜索 (v0.8.0) ---
+    check(html.includes('id="lib-search"'), "文件库有搜索框");
+    global.__setLibFiles([
+      { name: "ubuntu.iso", path: "ubuntu.iso", size: 10, is_dir: false, sources: [] },
+      { name: "movie.mp4", path: "movie.mp4", size: 20, is_dir: false, sources: [] },
+    ]);
+    global.__setLibQuery("movie");
+    global.__renderLibrary();
+    const filtered = el("lib-body")._html;
+    check(filtered.includes("movie.mp4") && !filtered.includes("ubuntu.iso"), "搜索按文件名过滤");
+    global.__setLibQuery("");
+    global.__renderLibrary();
+    const all = el("lib-body")._html;
+    check(all.includes("ubuntu.iso") && all.includes("movie.mp4"), "清空搜索恢复全部");
+    check(appjs.includes("NotificationsRequest"), "app.js 调用系统通知 API (下载完成)");
 
     // --- 设置页 ---
     global.__renderSettings();

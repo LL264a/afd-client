@@ -314,6 +314,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		maxAttempts = MaxChunkRetry * len(t.sources)
 	}
 	var lastErr error
+	pausedByUser := false
 	tried := map[*sourceState]bool{}
 	for attempt := 0; attempt <= maxAttempts; attempt++ {
 		if t.stale(gen) {
@@ -324,6 +325,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		t.mu.Unlock()
 		if paused {
 			lastErr = errors.New("已暂停")
+			pausedByUser = true
 			break
 		}
 		ss := t.pickSource(ch.start)
@@ -402,7 +404,10 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 	}
 
 	t.mu.Lock()
-	t.errStr = fmt.Sprintf("分段 [%d-%d] 重试 %d 次仍失败: %v", ch.start, ch.end, maxAttempts, errText(lastErr))
+	// 用户主动暂停不是错误 —— 别把任务标成"失败" (界面上会显示红色报错)
+	if !pausedByUser {
+		t.errStr = fmt.Sprintf("分段 [%d-%d] 重试 %d 次仍失败: %v", ch.start, ch.end, maxAttempts, errText(lastErr))
+	}
 	t.paused = true
 	t.chunks[idx].busy = false
 	t.mu.Unlock()

@@ -34,6 +34,16 @@ function toast(msg) {
   toastTimer = setTimeout(() => $("#toast").classList.remove("show"), 2200);
 }
 
+// notify: 系统通知 (下载完成时弹一条, 窗口不在前台也能看到)。
+function notify(title, body) {
+  try {
+    const rt = window.runtime;
+    if (rt && rt.NotificationsRequest) {
+      rt.NotificationsRequest({ id: "afd-" + Date.now(), title: title, body: body });
+    }
+  } catch (e) { /* 不支持就当没通知 */ }
+}
+
 // ---- 视图门控 ----
 // 下载器永远是主界面: 下载页任何时候都可见。连接 AFD 服务器只是设置里的
 // 一项 —— 连上后多出「文件库」入口, 服务器上的文件成为一个下载源。
@@ -103,6 +113,9 @@ function renderFoot() {
 }
 
 // ---- 文件库 (多服务器同名文件合并, 支持子目录) ----
+let libFiles = [];   // 当前目录的全部条目
+let libQuery = "";   // 搜索关键字
+
 async function refreshLibrary(relPath) {
   if (session.mode !== "cluster") { files = []; return; }
   libPath = relPath || "";
@@ -114,12 +127,23 @@ async function refreshLibrary(relPath) {
     tb.innerHTML = `<tr><td colspan="4" class="empty">${esc(String(err))}</td></tr>`;
     return;
   }
-  files = view.entries || [];
+  libFiles = view.entries || [];
   renderCrumbs(libPath);
   $("#lib-sub").textContent = (session.servers || []).length + " 台服务器 · " +
     (view.truncated ? `条目过多, 仅显示前 ${view.total} 项` : "下载根实时视图");
+  renderLibrary();
+}
+
+// renderLibrary: 渲染当前目录 (带搜索过滤)。
+function renderLibrary() {
+  const tb = $("#lib-body");
+  if (!tb) return;
+  const q = libQuery.trim().toLowerCase();
+  files = q
+    ? libFiles.filter(f => (f.name || "").toLowerCase().includes(q))
+    : libFiles.slice();
   if (!files.length) {
-    tb.innerHTML = '<tr><td colspan="4" class="empty">此目录为空</td></tr>';
+    tb.innerHTML = `<tr><td colspan="4" class="empty">${q ? "没有匹配的文件" : "此目录为空"}</td></tr>`;
     return;
   }
   tb.innerHTML = files.map(f => {
@@ -479,6 +503,13 @@ function bindSetting(id, fn) {
 bindSetting("#set-conns", (v) => App.SetMaxConcurrent(parseInt(v, 10) || 0));
 bindSetting("#set-chunk", (v) => App.SetChunkMB(parseInt(v, 10) || 8));
 
+// 文件库: 搜索 (本目录内过滤) 与刷新
+$("#lib-search").addEventListener("input", function () {
+  libQuery = this.value || "";
+  renderLibrary();
+});
+$("#lib-refresh").addEventListener("click", () => refreshLibrary(libPath));
+
 // ---- 轮询 ----
 let pollBusy = false;
 let lastStatus = {}; // 任务状态快照 → 用于"下载完成"提示
@@ -494,6 +525,7 @@ async function pollTasks() {
       const prev = lastStatus[t.id];
       if (prev && prev !== "done" && t.status === "done") {
         toast("「" + t.name + "」下载完成");
+        notify("下载完成", t.name + " 已保存到 " + t.path);
       }
       lastStatus[t.id] = t.status;
     });

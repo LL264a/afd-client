@@ -1,0 +1,272 @@
+package engine
+
+// v080_test.go — v0.8.0 端到端: 跟随 AFD 面板的 302 跨节点调度。
+//
+// 这是客户端最关键的路径, 之前完全没被测过:
+//   面板 GET /api/files/download?name=X
+//     → 302 Location: {节点}/api/files/download?name=X&xauth={exp}.{hmac}
+//   客户端跟随重定向 → 跨 host 时 Go 会剥掉 Cookie 与 Authorization
+//     → 节点只认 xauth 签名放行 (服务端就是这个设计)
+//   Range 头必须**跨重定向保留**, 否则分段下载拿到的不是分段。
+//
+// 用两个 httptest 服务器模拟"面板 + 节点", 签名算法与真实服务端一致:
+//   HMAC-SHA256(gossip_secret, "panel-dl|<相对路径>|<exp>")
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testGossipSecret = "test-gossip-secret"
+
+// dispatchAuth: 生成 xauth (exp.hmac) —— 与 internal/api/webui_dispatch.go 同构。
+func dispatchAuth(secret, rel string, exp int64) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	fmt.Fprintf(mac, "panel-dl|%s|%d", rel, exp)
+	return fmt.Sprintf("%d.%s", exp, hex.EncodeToString(mac.Sum(nil)))
+}
+
+// verifyDispatchAuth: 校验 xauth。
+func verifyDispatchAuth(secret, rel, got string) bool {
+	dot := strings.LastIndex(got, ".")
+	if dot <= 0 {
+		return false
+	}
+	exp, err := strconv.ParseInt(got[:dot], 10, 64)
+	if err != nil || time.Now().Unix() > exp {
+		return false
+	}
+	want := dispatchAuth(secret, rel, exp)
+	return subtle.ConstantTimeCompare([]byte(want), []byte(got)) == 1
+}
+
+// dispatchNode: 模拟集群里的一个节点 —— 只认 xauth 签名 (跨 host 时 cookie
+// 已被客户端剥掉, 真实节点也是这么放行的)。
+type dispatchNode struct {
+	secret  string
+	payload []byte
+	// 统计: 收到的请求里有多少带上了 Range
+	withRange atomic64
+	served    atomic64
+}
+
+type atomic64 struct{ v int64 }
+
+func (a *atomic64) inc()       { a.v++ }
+func (a *atomic64) get() int64 { return a.v }
+
+func (n *dispatchNode) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		xauth := r.URL.Query().Get("xauth")
+		if xauth == "" || !verifyDispatchAuth(n.secret, name, xauth) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid dispatch token","code":401}`))
+			return
+		}
+		total := int64(len(n.payload))
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+			return
+		}
+		start, end := int64(0), total-1
+		rng := r.Header.Get("Range")
+		if rng != "" {
+			n.withRange.inc()
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			if v, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
+				start = v
+			}
+			if len(parts) == 2 && parts[1] != "" {
+				if v, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+					end = v
+				}
+			}
+			if start >= total {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			if end >= total {
+				end = total - 1
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+			w.WriteHeader(http.StatusPartialContent)
+			n.served.inc()
+			_, _ = w.Write(n.payload[start : end+1])
+			return
+		}
+		w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+		n.served.inc()
+		_, _ = w.Write(n.payload)
+	})
+}
+
+// TestV080_Follows302Dispatch: 客户端经面板 302 调度到节点, 仍能分段下完,
+// 且 Range 头跨重定向保留 (否则拿到的不是分段而是整份)。
+func TestV080_Follows302Dispatch(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 5<<20)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	node := &dispatchNode{secret: testGossipSecret, payload: payload}
+	nodeSrv := httptest.NewServer(node.handler())
+	defer nodeSrv.Close()
+
+	// 面板: 登录 / 文件列表 / 下载一律 302 到节点 (带 xauth)
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/web-auth/login":
+			http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "sess-panel"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "token": "tok-panel"})
+		case r.URL.Path == "/api/files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"name": "movie.mp4", "size": len(payload), "is_dir": false, "mod_time": "11-04 10:00"},
+			})
+		case r.URL.Path == "/api/files/download":
+			name := r.URL.Query().Get("name")
+			exp := time.Now().Add(30 * time.Minute).Unix()
+			loc := nodeSrv.URL + "/api/files/download?name=" + url.QueryEscape(name) +
+				"&xauth=" + dispatchAuth(testGossipSecret, name, exp)
+			http.Redirect(w, r, loc, http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer panel.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Login(panel.URL, "u", "p"); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	lib, err := m.FileLibrary("")
+	if err != nil {
+		t.Fatalf("FileLibrary: %v", err)
+	}
+	if len(lib.Entries) != 1 || lib.Entries[0].Name != "movie.mp4" {
+		t.Fatalf("文件库不对: %+v", lib.Entries)
+	}
+	outDir := tmpDir(t)
+	id, err := m.BuildMultiSourceTask("movie.mp4", outDir, 4)
+	if err != nil {
+		t.Fatalf("BuildMultiSourceTask: %v", err)
+	}
+	st := waitTask(t, m, id, 60*time.Second)
+	if st.Status != "done" {
+		t.Fatalf("状态 = %q err=%q, 期望 done", st.Status, st.Error)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "movie.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(got) != sha256.Sum256(payload) {
+		t.Fatal("经 302 调度下载的内容与源不一致")
+	}
+	if node.withRange.get() == 0 {
+		t.Fatal("节点没收到任何 Range 请求 —— Range 头没有跨重定向保留")
+	}
+}
+
+// TestV080_DispatchWithoutValidToken_Fails: 节点拒绝非法签名时, 客户端应
+// 报出可读的错误 (而不是静默卡住或写坏文件)。
+func TestV080_DispatchWithoutValidToken_Fails(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 1<<20)
+	node := &dispatchNode{secret: "another-secret", payload: payload} // 签名密钥不同
+	nodeSrv := httptest.NewServer(node.handler())
+	defer nodeSrv.Close()
+
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/web-auth/login":
+			http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "sess-panel"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "token": "tok"})
+		case r.URL.Path == "/api/files/download":
+			name := r.URL.Query().Get("name")
+			exp := time.Now().Add(30 * time.Minute).Unix()
+			loc := nodeSrv.URL + "/api/files/download?name=" + url.QueryEscape(name) +
+				"&xauth=" + dispatchAuth(testGossipSecret, name, exp)
+			http.Redirect(w, r, loc, http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer panel.Close()
+
+	m, _ := NewManager()
+	if _, err := m.Login(panel.URL, "u", "p"); err != nil {
+		t.Fatal(err)
+	}
+	outDir := tmpDir(t)
+	// 直接起一个任务 (绕过文件库)
+	id, err := m.StartURL(panel.URL+"/api/files/download?name=movie.mp4", outDir, 2)
+	if err == nil {
+		st := waitTask(t, m, id, 30*time.Second)
+		if st.Status == "done" {
+			t.Fatal("签名无效却下载成功了 —— 不应该")
+		}
+		if st.Error == "" {
+			t.Fatal("失败时应有错误信息")
+		}
+	}
+}
+
+// TestV080_PauseIsNotAnError: 暂停任务不应被记成"失败" —— 界面会显示红色
+// 报错 "重试 6 次仍失败: 已暂停", 但这是用户自己点的暂停。
+func TestV080_PauseIsNotAnError(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 24<<20)
+	srv := httptest.NewServer(&slowRangeServer{payload: payload, delay: 150 * time.Millisecond})
+	defer srv.Close()
+	outDir := tmpDir(t)
+	m, _ := NewManager()
+	if err := m.SetChunkMB(2); err != nil {
+		t.Fatal(err)
+	}
+	id, err := m.StartURL(srv.URL+"/p.bin", outDir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 等到有进度再暂停
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, tv := range m.States() {
+			if tv.ID == id && tv.Done > 0 {
+				goto paused
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+paused:
+	m.Pause(id)
+	time.Sleep(500 * time.Millisecond) // 等 worker 退出
+	var st TaskView
+	for _, tv := range m.States() {
+		if tv.ID == id {
+			st = tv
+		}
+	}
+	if st.Status != "paused" {
+		t.Fatalf("暂停后状态 = %q err=%q, 期望 paused", st.Status, st.Error)
+	}
+	if st.Error != "" {
+		t.Fatalf("暂停不该产生错误信息, got %q", st.Error)
+	}
+}
