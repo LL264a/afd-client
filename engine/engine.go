@@ -55,11 +55,12 @@ type NodeStatView struct {
 
 // SourceHealthView: 单源健康度 —— 让 UI 看得见"这个源在拖后腿"。
 type SourceHealthView struct {
-	Label string `json:"label"`
-	Bytes int64  `json:"bytes"`
-	Segs  int64  `json:"segs"`
-	Fails int64  `json:"fails"` // 连续失败次数
-	Down  bool   `json:"down"`  // 已被停用 (连续失败超限)
+	Label string  `json:"label"`
+	Bytes int64   `json:"bytes"`
+	Segs  int64   `json:"segs"`
+	Fails int64   `json:"fails"`          // 连续失败次数
+	Down  bool    `json:"down"`           // 已被停用 (连续失败超限)
+	Speed float64 `json:"speed_mb_s"`     // 实测吞吐 EWMA (MB/s; 0 = 尚无样本)
 }
 
 // TaskView: 任务快照 (UI 数据源)。
@@ -1162,7 +1163,7 @@ func (m *Manager) States() []TaskView {
 		t.statMu.Unlock()
 		sort.Slice(per, func(i, j int) bool { return per[i].Label < per[j].Label })
 
-		// 各源健康度 (UI 显示"降级中/已停用")
+		// 各源健康度 (UI 显示"降级中/已停用" + 实测吞吐)
 		var health []SourceHealthView
 		for _, s := range t.sources {
 			lbl := s.src.Label
@@ -1172,6 +1173,7 @@ func (m *Manager) States() []TaskView {
 			health = append(health, SourceHealthView{
 				Label: lbl, Bytes: s.bytes.Load(), Segs: s.segs.Load(),
 				Fails: s.fails.Load(), Down: s.down.Load(),
+				Speed: float64(s.speed.Load()) / 1e6,
 			})
 		}
 

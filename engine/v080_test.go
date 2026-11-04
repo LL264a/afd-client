@@ -505,6 +505,93 @@ func TestV080_PinEntryLocksToEntryServer(t *testing.T) {
 	}
 }
 
+// TestV080_SlowSourceDemoted: 吞吐感知选源 —— 快慢悬殊时 (慢源 4s/段 vs
+// 快源即时), 慢源只拿首样本+探测份额, 大部分段走快源。旧"字节均分"会把
+// 任务拖到慢源的速度 (实测 HK 0.4MB/s 把 SZ 25MB/s 拖成 0.21MB/s)。
+func TestV080_SlowSourceDemoted(t *testing.T) {
+	useTempConfig(t)
+	big := make([]byte, 8<<20) // 8MB → 8 段 (1MB/段)
+	if _, err := rand.Read(big); err != nil {
+		t.Fatal(err)
+	}
+	fast := &multiRangeServer{payload: big}
+	fastSrv := httptest.NewServer(fast)
+	defer fastSrv.Close()
+	// 慢源: 每 1MB 拖 3s (≈0.33MB/s, 比快源差一个数量级还多)
+	slowHits := atomic.Int64{}
+	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowHits.Add(1)
+		start, end := int64(0), int64(len(big)-1)
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			if v, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
+				start = v
+			}
+			if len(parts) == 2 && parts[1] != "" {
+				if v, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+					end = v
+				}
+			}
+		}
+		time.Sleep(3 * time.Second)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(big)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(big[start : end+1])
+	})
+	slowSrv := httptest.NewServer(slow)
+	defer slowSrv.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetChunkMB(1); err != nil {
+		t.Fatal(err)
+	}
+	outDir := tmpDir(t)
+	start := time.Now()
+	id, err := m.StartMultiTask("f.bin", []Source{
+		{URL: slowSrv.URL + "/f.bin", Label: "慢源", Kind: "url"},
+		{URL: fastSrv.URL + "/f.bin", Label: "快源", Kind: "url"},
+	}, outDir, 4)
+	if err != nil {
+		t.Fatalf("StartMultiTask: %v", err)
+	}
+	st := waitTask(t, m, id, 30*time.Second)
+	elapsed := time.Since(start)
+	if st.Status != "done" {
+		t.Fatalf("状态 = %q err=%q, 期望 done", st.Status, st.Error)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "f.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(got) != sha256.Sum256(big) {
+		t.Fatal("落盘内容与源不一致")
+	}
+	// 慢源只应拿到首样本 (1MB) + 8 段内偶发的探测份额 (<3 段)
+	slowBytes := int64(0)
+	fastBytes := int64(0)
+	for _, h := range st.Health {
+		switch h.Label {
+		case "慢源":
+			slowBytes = h.Bytes
+		case "快源":
+			fastBytes = h.Bytes
+		}
+	}
+	if slowBytes > 3<<20 {
+		t.Fatalf("慢源拿了 %d MB —— 均衡器没有把远慢的源降级", slowBytes>>20)
+	}
+	if fastBytes < 4<<20 {
+		t.Fatalf("快源只出了 %d MB —— 大部分段没走快源", fastBytes>>20)
+	}
+	// 旧均分下 8 段至少 4 段落慢源 = ≥12s; 新逻辑应明显更快
+	if elapsed > 15*time.Second {
+		t.Fatalf("耗时 %v —— 慢源降级没生效", elapsed)
+	}
+}
+
 // TestV080_PauseIsNotAnError: 暂停任务不应被记成"失败" —— 界面会显示红色
 // 报错 "重试 6 次仍失败: 已暂停", 但这是用户自己点的暂停。
 func TestV080_PauseIsNotAnError(t *testing.T) {

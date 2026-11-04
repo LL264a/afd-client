@@ -227,18 +227,24 @@ function srcStatsOf(d) {
   const per = d.per_node || [];
   const health = d.health || [];
   if (!per.length) {
-    return health.map(h => ({ label: h.label, bytes: h.bytes, segs: h.segs, fails: h.fails || 0, down: !!h.down }));
+    return health.map(h => ({ label: h.label, bytes: h.bytes, segs: h.segs, speed: h.speed, fails: h.fails || 0, down: !!h.down }));
   }
   const rows = per.map(p => {
     const h = health.find(x => x.label === p.label);
-    return { label: p.label, bytes: p.bytes, segs: p.segs, fails: h ? (h.fails || 0) : 0, down: h ? !!h.down : false, discovered: !h };
+    return { label: p.label, bytes: p.bytes, segs: p.segs, speed: h ? h.speed : undefined, fails: h ? (h.fails || 0) : 0, down: h ? !!h.down : false, discovered: !h };
   });
   for (const h of health) {
     if (!rows.some(x => x.label === h.label)) {
-      rows.push({ label: h.label, bytes: 0, segs: 0, fails: h.fails || 0, down: !!h.down, discovered: false });
+      rows.push({ label: h.label, bytes: 0, segs: 0, speed: h.speed, fails: h.fails || 0, down: !!h.down, discovered: false });
     }
   }
   return rows;
+}
+// srcSpeedOf: 来源表速度列 —— 引擎实测 EWMA 优先, 旧数据回落按字节占比摊。
+function srcSpeedOf(p, d) {
+  return (typeof p.speed === "number" && p.speed > 0)
+    ? p.speed.toFixed(1)
+    : (d.speed * p.bytes / Math.max(1, d.done)).toFixed(1);
 }
 function taskRow(d) {
   const pct = d.size > 0 ? (d.done / d.size) * 100 : 0;
@@ -370,7 +376,7 @@ function renderDetail() {
       <td><b>${esc(p.label)}</b></td>
       <td>${p.discovered ? "302 调度节点" : "并发来源"}</td>
       <td class="num">${p.segs}</td>
-      <td class="num">${(d.speed * p.bytes / Math.max(1, d.done)).toFixed(1)} MB/s</td>
+      <td class="num">${srcSpeedOf(p, d)} MB/s</td>
       <td class="num">${fmtSize(p.bytes)}</td>
       <td style="width:180px"><div class="bar" style="height:6px"><div class="seg ${srcColor(i)}" style="width:${(p.bytes / Math.max(1, d.done) * 100).toFixed(1)}%"></div></div></td>
       <td>${healthCell(p)}</td></tr>`).join("");

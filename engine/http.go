@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -86,14 +87,62 @@ type innerClient struct {
 type Client struct {
 	inner *innerClient
 	dl    *http.Client // 下载用 (不透明压缩, 无整体超时, 靠 ctx 兜底)
+
+	// hostSpeed: 各最终供数 host 的实测吞吐 EWMA (B/s)。键 = host:port。
+	// 用于 302 自适应避让 —— 混合模式下服务端轮询无条件把一半连接指去
+	// 慢节点, 客户端在跟随前按实测速度拒跟 (v0.8.7)。
+	hostMu    sync.Mutex
+	hostSpeed map[string]*atomic.Int64
+	probeTick atomic.Int64 // 每 32 次跨 host 重定向放行一个探测连接 (测恢复)
 }
 
 // NewClient: 创建客户端。
 func NewClient() *Client {
 	return &Client{
-		inner: &innerClient{http: &http.Client{Transport: panelTransport, Timeout: panelTimeout}},
-		dl:    &http.Client{Transport: dlTransport},
+		inner:     &innerClient{http: &http.Client{Transport: panelTransport, Timeout: panelTimeout}},
+		dl:        &http.Client{Transport: dlTransport},
+		hostSpeed: map[string]*atomic.Int64{},
 	}
+}
+
+// hostStat: 取 (或建) 某 host 的吞吐计数器。
+func (c *Client) hostStat(host string) *atomic.Int64 {
+	c.hostMu.Lock()
+	defer c.hostMu.Unlock()
+	st, ok := c.hostSpeed[host]
+	if !ok {
+		st = &atomic.Int64{}
+		c.hostSpeed[host] = st
+	}
+	return st
+}
+
+// noteHostThroughput: 成功传输后更新 host 吞吐 EWMA (样本权重 1/4)。
+func (c *Client) noteHostThroughput(host string, n int64, elapsed time.Duration) {
+	if host == "" || n <= 0 || elapsed <= 0 {
+		return
+	}
+	st := c.hostStat(host)
+	sample := n * int64(time.Second) / int64(elapsed)
+	for {
+		old := st.Load()
+		next := sample
+		if old > 0 {
+			next = old - old/4 + sample/4
+		}
+		if st.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
+// decayHostThroughput: 传输中断 = host 太慢/抖动的证据, EWMA 减半。
+func (c *Client) decayHostThroughput(host string) {
+	if host == "" {
+		return
+	}
+	st := c.hostStat(host)
+	st.Store(st.Load() / 2)
 }
 
 func (c *Client) applyAuth(req *http.Request) {
@@ -431,7 +480,7 @@ func contentRangeStart(h string) int64 {
 // errDispatchPinned: 已锁定入口节点, 但面板把这次请求 302 到了其它节点。
 // 上层应换一次请求重试 (服务端轮询计数已前进, 下一发大概率命中入口),
 // 不计源失败 —— 这是用户主动的偏好, 不是源故障。
-var errDispatchPinned = errors.New("调度到非入口节点 (已锁定入口节点)")
+var errDispatchPinned = errors.New("调度目标已避让 (锁定入口/实测远慢)")
 
 // sourceHostOf: 从 Location / URL 字符串里取 host (解析失败返回 "")。
 func sourceHostOf(raw string) string {
@@ -444,18 +493,35 @@ func sourceHostOf(raw string) string {
 	return ""
 }
 
-// redirectClient: 返回用于单次抓取的 client。pinHost 非空时, 跨 host 重定向
-// 若指向其它节点 (Location host ≠ pinHost) 则停在该响应 (ErrUseLastResponse),
-// 由 fetchRange/streamSource 识别为 errDispatchPinned —— 只耗一次请求头,
-// 不会拉回任何 body。pinHost = 入口源自身的 host (面板自答时无重定向)。
+// redirectClient: 返回用于单次抓取的 client。两层重定向控制:
+//
+//  1. 硬锁定 (pinHost 非空, 设置「锁定入口节点」): Location host ≠ pinHost
+//     一律拒跟 —— 用户显式偏好, 无条件生效。
+//  2. 自适应避让 (v0.8.7, 始终开启): 混合模式下服务端轮询**无条件**把
+//     一半连接指去集群其它节点, 单源任务也会被慢节点拖死 (实测 SZ
+//     25MB/s / HK 跨境 0.3MB/s, 任务整体被拖到 0.07MB/s)。这里按
+//     hostSpeed 的实测吞吐判断: 目标 host 比来源 host 差一个数量级
+//     (或尚无样本) 时拒跟; 每 32 次跨 host 重定向放行一个探测连接,
+//     慢节点恢复后自动回归。
+//
+// 拒跟 = ErrUseLastResponse, 停在 302 响应本身 —— 只耗一次请求头, 不拉 body。
 func (c *Client) redirectClient(pinHost string) *http.Client {
-	if pinHost == "" {
-		return c.dl
-	}
 	cl := *c.dl
 	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req.URL != nil && req.URL.Host != pinHost {
+		if req.URL == nil {
+			return nil
+		}
+		if pinHost != "" && req.URL.Host != pinHost {
 			return http.ErrUseLastResponse
+		}
+		// 自适应: via[0] = 原始请求 (入口 host), req = 重定向目标 host
+		if pinHost == "" && len(via) > 0 && via[0].URL != nil && req.URL.Host != via[0].URL.Host {
+			origin := c.hostStat(via[0].URL.Host).Load()
+			target := c.hostStat(req.URL.Host).Load()
+			allow := c.probeTick.Add(1)%32 == 0
+			if !allow && origin > 0 && (target == 0 || target*10 < origin) {
+				return http.ErrUseLastResponse
+			}
 		}
 		return nil
 	}
@@ -474,12 +540,13 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 	}
 	applySourceAuth(req, s)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	fetchStart := time.Now()
 	resp, err := c.redirectClient(pinHost).Do(req)
 	if err != nil {
 		return nil, "", err
 	}
 	defer resp.Body.Close()
-	if pinHost != "" && resp.StatusCode == http.StatusFound {
+	if resp.StatusCode == http.StatusFound {
 		return nil, sourceHostOf(resp.Header.Get("Location")), errDispatchPinned
 	}
 
@@ -504,12 +571,15 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 	buf := make([]byte, want)
 	nr, err := io.ReadFull(resp.Body, buf)
 	if err != nil {
-		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
-			// 传输中途断开 —— 大概率是"段太大 / 链路太慢", 交给上层拆段重试
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || errors.Is(err, context.DeadlineExceeded) {
+			// 传输中途断开 —— 大概率是"段太大 / 链路太慢", 交给上层拆段重试。
+			// 同时衰减该 host 的吞吐 EWMA (自适应避让的输入)。
+			c.decayHostThroughput(host)
 			return nil, host, fmt.Errorf("%w: 短读 %d/%d", errShortRead, nr, want)
 		}
 		return nil, host, err
 	}
+	c.noteHostThroughput(host, int64(nr), time.Since(fetchStart))
 	return buf, host, nil
 }
 
@@ -552,12 +622,13 @@ func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProg
 		return 0, "", err
 	}
 	applySourceAuth(req, s)
+	streamStart := time.Now()
 	resp, err := c.redirectClient(pinHost).Do(req)
 	if err != nil {
 		return 0, "", err
 	}
 	defer resp.Body.Close()
-	if pinHost != "" && resp.StatusCode == http.StatusFound {
+	if resp.StatusCode == http.StatusFound {
 		return 0, sourceHostOf(resp.Header.Get("Location")), errDispatchPinned
 	}
 	host := ""
@@ -584,8 +655,10 @@ func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProg
 			break
 		}
 		if rerr != nil {
+			c.decayHostThroughput(host)
 			return total, host, rerr
 		}
 	}
+	c.noteHostThroughput(host, total, time.Since(streamStart))
 	return total, host, nil
 }

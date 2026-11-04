@@ -63,6 +63,7 @@ type sourceState struct {
 	fails   atomic.Int64 // 连续失败次数
 	down    atomic.Bool  // 连续失败超限 → 暂停使用
 	rrIndex atomic.Int64 // round-robin 游标
+	speed   atomic.Int64 // 吞吐 EWMA (B/s, 原子整型存原值; 0 = 未知)
 }
 
 // nodeStat: 单来源供流统计。
@@ -115,6 +116,10 @@ type task struct {
 	// 其它节点时立刻放弃该响应并重试 (不计源失败)。空 = 正常跟随调度。
 	pinHost string
 
+	// probeTick: 选源探测游标 —— 每 32 次选源放行一次慢源, 防止速度恢复
+	// 后永远喂不到段 (饿死)。
+	probeTick atomic.Int64
+
 	doneBytes atomic.Int64
 	perNode   map[string]*nodeStat
 	statMu    sync.Mutex
@@ -155,6 +160,11 @@ func (t *task) claimChunk() (int, bool) {
 
 // pickSource: 选一个可用源 —— 轮转起手, 已提供字节最少优先。
 //
+// v0.8.7 起吞吐感知: 实测速度低于最快源 1/10 的源跳过 (每 32 次选源放行
+// 一个探测段防饿死)。旧的纯"字节均分"在快慢悬殊时是灾难 —— 慢源永远
+// 追不上, 均衡器就一直把段喂给它 (实测 HK 跨境 0.4MB/s vs SZ 25MB/s,
+// 任务被拖到 0.21MB/s, 快源反而闲着)。
+//
 // 连续失败超限的源跳过; 若所有源都被停用则复位一轮 (可能只是网络抖动),
 // 否则任务会永久卡在"所有源均不可用"。
 func (t *task) pickSource(start int64) *sourceState {
@@ -174,6 +184,14 @@ func (t *task) pickSource(start int64) *sourceState {
 			s.fails.Store(0)
 		}
 	}
+	// 当前最快源的吞吐 (0 = 还没有实测数据 → 不做慢源剔除)
+	var fastest int64
+	for _, s := range t.sources {
+		if v := s.speed.Load(); v > fastest {
+			fastest = v
+		}
+	}
+	allowSlow := fastest == 0 || t.probeTick.Add(1)%32 == 0
 	best := (*sourceState)(nil)
 	base := t.sources[0].rrIndex.Add(1) - 1
 	for i := 0; i < len(t.sources); i++ {
@@ -184,8 +202,26 @@ func (t *task) pickSource(start int64) *sourceState {
 		if s.size > 0 && start >= s.size {
 			continue // 该源的文件比任务小, 供不了这一段
 		}
+		if v := s.speed.Load(); !allowSlow && (v == 0 || v*10 < fastest) {
+			// 实测远慢于最快源 → 剔除; 速度未知 (首段还没跑完) → 同样等探测
+			// 份额, 否则冷启动窗口会把段堆到还没验过速的源上 (实测: 首样本
+			// 前的 3s 里, 均衡器把 4 个段全堆给了 0.33MB/s 的慢源)。
+			continue
+		}
 		if best == nil || s.bytes.Load() < best.bytes.Load() {
 			best = s
+		}
+	}
+	// 全被慢源规则剔除 → 放宽 (总得有人干活)
+	if best == nil {
+		for i := 0; i < len(t.sources); i++ {
+			s := t.sources[(int(base)+i)%len(t.sources)]
+			if s.down.Load() || (s.size > 0 && start >= s.size) {
+				continue
+			}
+			if best == nil || s.bytes.Load() < best.bytes.Load() {
+				best = s
+			}
 		}
 	}
 	return best
@@ -229,8 +265,28 @@ func (t *task) servingLabel(src Source, finalHost string) string {
 	return ownHost
 }
 
+// noteThroughput: 更新源吞吐 EWMA (新样本权重 1/4, 首样本直接定标)。
+// 存 B/s 整型; 0 = 未知 (还没完成过任何段)。
+func noteThroughput(ss *sourceState, n int64, elapsed time.Duration) {
+	if elapsed <= 0 || n <= 0 {
+		return
+	}
+	sample := n * int64(time.Second) / int64(elapsed)
+	for {
+		old := ss.speed.Load()
+		next := sample
+		if old > 0 {
+			next = old - old/4 + sample/4
+		}
+		if ss.speed.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
 // recordSuccess: 一个分段成功落盘后的记账。
-func (t *task) recordSuccess(ss *sourceState, label string, n int64) {
+func (t *task) recordSuccess(ss *sourceState, label string, n int64, elapsed time.Duration) {
+	noteThroughput(ss, n, elapsed)
 	st := t.statFor(label)
 	st.bytes.Add(n)
 	st.segs.Add(1)
@@ -392,16 +448,18 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		}
 		tried[ss] = true
 
+		fetchStart := time.Now()
 		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout)
 		data, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end, t.pinHost)
 		cancel()
+		fetchElapsed := time.Since(fetchStart)
 
 		if err == nil {
 			if oerr := t.writeChunk(ch.start, data); oerr != nil {
 				lastErr = oerr
 			} else {
 				label := t.servingLabel(ss.src, host)
-				t.recordSuccess(ss, label, int64(len(data)))
+				t.recordSuccess(ss, label, int64(len(data)), fetchElapsed)
 				t.mu.Lock()
 				t.chunks[idx].done = true
 				t.chunks[idx].by = label
@@ -424,7 +482,10 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			}
 			// 传输中断 (段太大 / 链路不稳) → 把段拆小重试。
 			// 只在第一次遇到这类错误时拆: 拆完还失败说明不是段的问题。
+			// 同时把该源吞吐 EWMA 减半 —— 超时本身就是"太慢"的证据,
+			// 让选源尽快把它降级, 别等它慢慢凑样本。
 			if isTransferError(err) && attempt == 0 {
+				ss.speed.Store(ss.speed.Load() / 2)
 				half := (ch.end - ch.start + 1) / 2
 				if t.splitChunk(idx) {
 					t.shrinkPending(half) // 还没开始的段一并拆小
@@ -517,6 +578,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 			break
 		}
 		t.doneBytes.Store(0)
+		streamStart := time.Now()
 		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout*4)
 		_, host, err := cl.streamSource(ctx, ss.src, f, func(delta int64) { t.doneBytes.Add(delta) }, t.pinHost)
 		cancel()
@@ -535,6 +597,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 		}
 		if err == nil {
 			label := t.servingLabel(ss.src, host)
+			noteThroughput(ss, t.doneBytes.Load(), time.Since(streamStart))
 			// 进度回调已经累加过 doneBytes —— 这里只记来源账, 不重复计字节。
 			st := t.statFor(label)
 			st.bytes.Add(t.doneBytes.Load())
