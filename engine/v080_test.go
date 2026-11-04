@@ -706,6 +706,111 @@ func TestV080_AdaptiveAvoidanceProbesCheaply(t *testing.T) {
 	}
 }
 
+// TestV080_SpeedTestAll: 节点测速 —— 掷骰子命中各节点签名直链, 并发实测
+// 吞吐。慢节点 (每请求拖 600ms) 的测得速度必须显著低于快节点 (即时)。
+func TestV080_SpeedTestAll(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 16<<20)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	// 慢节点: 每个请求拖 600ms (16MB 也要等 600ms 才开始吐)
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(600 * time.Millisecond)
+		start, end := int64(0), int64(len(payload)-1)
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			if v, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
+				start = v
+			}
+			if len(parts) == 2 && parts[1] != "" {
+				if v, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+					end = v
+				}
+			}
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	defer slowSrv.Close()
+
+	var dlHits atomic.Int64
+	local := &multiRangeServer{payload: payload}
+	// SZ 成员的 tracker_url 需要指向面板自身 (Self 判定依据) —— 面板地址
+	// 在 NewServer 之后才可知, 用变量回填 (handler 首次被调时必然已写入)。
+	var panelBase atomic.Value
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/web-auth/login":
+			http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "sess-panel"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "token": "tok-panel"})
+		case "/api/files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"name": "movie.mp4", "size": len(payload), "is_dir": false, "mod_time": "11-05 10:00"},
+			})
+		case "/api/cluster/nodes":
+			base, _ := panelBase.Load().(string)
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"name": "SZ", "addr": "8.8.8.8", "tags": map[string]any{"tracker_url": base + "/announce"}},
+				{"name": "HK200", "addr": "9.9.9.9", "tags": map[string]any{"tracker_url": slowSrv.URL + "/announce"}},
+			})
+		case "/api/files/download":
+			if dlHits.Add(1)%2 == 1 {
+				// 奇数次: 入口自答 (SZ 测速走这里)
+				local.ServeHTTP(w, r)
+				return
+			}
+			// 偶数次: 302 → 慢节点 (HK 测速抓这个签名直链)
+			name := r.URL.Query().Get("name")
+			exp := time.Now().Add(30 * time.Minute).Unix()
+			loc := slowSrv.URL + "/api/files/download?name=" + url.QueryEscape(name) +
+				"&xauth=" + dispatchAuth(testGossipSecret, name, exp)
+			http.Redirect(w, r, loc, http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer panel.Close()
+	panelBase.Store(panel.URL)
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Login(panel.URL, "u", "p"); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	rows, err := m.SpeedTestAll()
+	if err != nil {
+		t.Fatalf("SpeedTestAll: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("应测 2 个节点, got %d", len(rows))
+	}
+	byName := map[string]NodeSpeedView{}
+	for _, r := range rows {
+		byName[r.Name] = r
+	}
+	sz, ok := byName["SZ"]
+	if !ok || sz.Err != "" || sz.MBps <= 0 {
+		t.Fatalf("SZ 测速失败: %+v", sz)
+	}
+	if !sz.Self {
+		t.Fatal("SZ 应标记为入口 (Self)")
+	}
+	hk, ok := byName["HK200"]
+	if !ok || hk.Err != "" || hk.MBps <= 0 {
+		t.Fatalf("HK200 测速失败: %+v", hk)
+	}
+	if hk.MBps >= sz.MBps/2 {
+		t.Fatalf("慢节点 (%.1f MB/s) 不应测出接近快节点 (%.1f MB/s) 的速度", hk.MBps, sz.MBps)
+	}
+	if rows[0].Name != "SZ" {
+		t.Fatalf("入口应排最前, got %s", rows[0].Name)
+	}
+}
+
 // TestV080_PauseIsNotAnError: 暂停任务不应被记成"失败" —— 界面会显示红色
 // 报错 "重试 6 次仍失败: 已暂停", 但这是用户自己点的暂停。
 func TestV080_PauseIsNotAnError(t *testing.T) {

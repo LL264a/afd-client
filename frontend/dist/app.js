@@ -538,6 +538,28 @@ if (pinEl) pinEl.addEventListener("change", async () => {
   try { await App.SetPinEntry(pinEl.checked); toast(pinEl.checked ? "已锁定入口节点 (只影响新建任务)" : "已取消锁定入口节点"); }
   catch (err) { toast("保存失败: " + err); }
 });
+// 节点测速: 并发实测各集群节点从当前网络的吞吐 (v0.8.9)。
+const stBtn = $("#btn-speedtest");
+if (stBtn) stBtn.addEventListener("click", async () => {
+  stBtn.disabled = true;
+  stBtn.textContent = "测速中…";
+  const box = $("#speed-results");
+  box.hidden = false;
+  box.innerHTML = '<div class="empty">正在联系各节点 (16MB 样本, 最长 20s)…</div>';
+  try {
+    const rows = await App.SpeedTestAll();
+    box.innerHTML = rows.map(r => {
+      const speed = r.mbps < 0
+        ? '<span style="color:var(--danger)">失败</span>'
+        : `<b style="color:${r.mbps >= 10 ? "var(--ok,var(--brand))" : r.mbps >= 1 ? "var(--warn,#e0a800)" : "var(--danger)"}">${r.mbps.toFixed(1)}</b> MB/s`;
+      return `<div class="setrow"><div><div class="lab">${esc(r.name)}${r.self ? ' <span class="pill">入口</span>' : ""}</div><div class="desc">${esc(r.err || r.base || "")}</div></div><div>${speed}</div></div>`;
+    }).join("");
+  } catch (e) {
+    box.innerHTML = `<div class="empty">测速失败: ${esc(String(e))}</div>`;
+  }
+  stBtn.disabled = false;
+  stBtn.textContent = "重新测速";
+});
 
 // 文件库: 搜索 (本目录内过滤) 与刷新
 $("#lib-search").addEventListener("input", function () {

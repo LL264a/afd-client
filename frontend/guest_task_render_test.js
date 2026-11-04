@@ -328,6 +328,8 @@ setTimeout(() => {
     check(html.includes('id="set-pin"') && html.includes("锁定入口节点"), "设置页有锁定入口节点开关");
     check(appjs.includes("SetPinEntry"), "app.js 接线锁定入口节点 (SetPinEntry)");
     check(css.includes(".switch"), "锁定开关有滑块样式");
+    check(html.includes('id="btn-speedtest"') && html.includes("节点测速"), "设置页有节点测速按钮");
+    check(appjs.includes("SpeedTestAll"), "app.js 接线节点测速 (SpeedTestAll)");
     check(html.includes('id="btn-chgdir"'), "设置页有更改下载目录按钮");
     check(html.includes('id="dlg-chgdir"'), "新建对话框有更改目录按钮");
     check(!html.includes("dlg-start"), "index.html 已移除死控件「开始方式」");

@@ -17,7 +17,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.8.8"
+const appVersion = "v0.8.9"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -158,6 +158,15 @@ func (a *App) SetChunkMB(n int) error { return a.manager.SetChunkMB(n) }
 
 // SetPinEntry: 锁定入口节点 (拒跟 302 到其它节点, 只影响新建任务)。
 func (a *App) SetPinEntry(on bool) error { return a.manager.SetPinEntry(on) }
+
+// SpeedTestAll: 并发实测集群各节点从当前网络的下载吞吐。
+func (a *App) SpeedTestAll() []engine.NodeSpeedView {
+	v, err := a.manager.SpeedTestAll()
+	if err != nil {
+		return []engine.NodeSpeedView{{Name: "测速失败", MBps: -1, Err: err.Error()}}
+	}
+	return v
+}
 
 // RememberedURL: 上次用过的服务器地址 (登录页预填; 不是凭据)。
 func (a *App) RememberedURL() string { return a.manager.RememberedURL() }

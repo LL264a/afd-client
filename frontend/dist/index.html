@@ -98,6 +98,9 @@
             </select></div>
           <div class="setrow"><div><div class="lab">锁定入口节点</div><div class="desc">拒跟 302 到集群其它节点 — 入口最快时开启 (只影响新建任务)</div></div>
             <label class="switch"><input type="checkbox" id="set-pin"><span class="slider"></span></label></div>
+          <div class="setrow"><div><div class="lab">节点测速</div><div class="desc">并发实测各集群节点从当前网络的下载吞吐 (16MB 样本)</div></div>
+            <button class="btn" type="button" id="btn-speedtest">开始测速</button></div>
+          <div id="speed-results" hidden></div>
         </div>
         <div class="sec">协议</div>
         <div class="card">
