@@ -38,6 +38,11 @@ type Config struct {
 	// ChunkMB: 分段大小 (MB, 0 = 默认 8)。只影响**新建**的任务 ——
 	// 恢复的任务按状态文件里已记录的分段边界继续。
 	ChunkMB int `json:"chunk_mb,omitempty"`
+	// PinEntry: 锁定入口节点 —— 拒绝跟随面板 302 到集群其它节点。
+	// 入口 (通常最近/最快) 直连供流; 某入口远快于跨域节点时开启
+	// (如 SZ 满速 25MB/s 而 HK 跨境 0.4MB/s, 轮询反而拖慢一半)。
+	// 只影响**新建**的任务。
+	PinEntry bool `json:"pin_entry,omitempty"`
 
 	mu sync.Mutex // 串行化落盘 (见 save)
 }

@@ -17,7 +17,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.8.5"
+const appVersion = "v0.8.6"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -155,6 +155,9 @@ func (a *App) SetMaxConcurrent(n int) error { return a.manager.SetMaxConcurrent(
 
 // SetChunkMB: 分段大小 (MB, 只影响新建任务)。
 func (a *App) SetChunkMB(n int) error { return a.manager.SetChunkMB(n) }
+
+// SetPinEntry: 锁定入口节点 (拒跟 302 到其它节点, 只影响新建任务)。
+func (a *App) SetPinEntry(on bool) error { return a.manager.SetPinEntry(on) }
 
 // RememberedURL: 上次用过的服务器地址 (登录页预填; 不是凭据)。
 func (a *App) RememberedURL() string { return a.manager.RememberedURL() }

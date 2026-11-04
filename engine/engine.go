@@ -102,6 +102,7 @@ type SettingsView struct {
 	DownloadDir   string `json:"download_dir"`
 	MaxConcurrent int    `json:"max_concurrent"` // 0 = 不限
 	ChunkMB       int    `json:"chunk_mb"`
+	PinEntry      bool   `json:"pin_entry"` // 锁定入口节点 (拒跟 302 到其它节点)
 }
 
 // Manager: 管理会话与全部下载任务。
@@ -222,6 +223,21 @@ func (m *Manager) SetChunkMB(n int) error {
 	return m.conf.save()
 }
 
+// SetPinEntry: 锁定入口节点 (不跟随 302 到集群其它节点)。只影响新建任务。
+func (m *Manager) SetPinEntry(on bool) error {
+	m.mu.Lock()
+	m.conf.PinEntry = on
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// PinEntry: 当前锁定入口节点设置。
+func (m *Manager) PinEntry() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conf.PinEntry
+}
+
 // Settings: 当前设置。
 func (m *Manager) Settings() SettingsView {
 	m.mu.Lock()
@@ -229,6 +245,7 @@ func (m *Manager) Settings() SettingsView {
 		DownloadDir:   m.conf.DownloadDir,
 		MaxConcurrent: m.conf.MaxConcurrent,
 		ChunkMB:       m.conf.ChunkMB,
+		PinEntry:      m.conf.PinEntry,
 	}
 	m.mu.Unlock()
 	if v.DownloadDir == "" {
@@ -467,6 +484,9 @@ func (m *Manager) loadManifest() {
 		t.stream = e.Stream
 		t.chunkSize = e.ChunkSize
 		t.nameMap = e.NameMap
+		if m.PinEntry() && len(t.sources) > 0 {
+			t.pinHost = sourceHost(t.sources[0].src)
+		}
 		t.doneBytes.Store(done)
 		// 恢复各源贡献统计 (来源页/分段条重启不归零)
 		for _, pn := range e.PerNode {
@@ -749,6 +769,10 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 			t.nameMap = m.nodeNamesFor(s)
 			break
 		}
+	}
+	// 锁定入口节点: 302 指向其它节点时拒跟, 重试直至入口直连。
+	if m.PinEntry() {
+		t.pinHost = sourceHost(sources[0])
 	}
 
 	m.mu.Lock()

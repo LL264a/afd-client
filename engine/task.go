@@ -111,6 +111,10 @@ type task struct {
 	// "HK200"), 来自面板 /api/cluster/nodes。nil = 没取到, 按原始 host 显示。
 	nameMap map[string]string
 
+	// pinHost: 非空 = 锁定入口节点 (设置「锁定入口节点」开启) —— 302 指向
+	// 其它节点时立刻放弃该响应并重试 (不计源失败)。空 = 正常跟随调度。
+	pinHost string
+
 	doneBytes atomic.Int64
 	perNode   map[string]*nodeStat
 	statMu    sync.Mutex
@@ -358,6 +362,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 	}
 	var lastErr error
 	pausedByUser := false
+	pinRetries := 0 // 锁定入口时的纯路由重试 (不消耗 attempt 预算)
 	tried := map[*sourceState]bool{}
 	for attempt := 0; attempt <= maxAttempts; attempt++ {
 		if t.stale(gen) {
@@ -388,7 +393,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		tried[ss] = true
 
 		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout)
-		data, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end)
+		data, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end, t.pinHost)
 		cancel()
 
 		if err == nil {
@@ -431,8 +436,22 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			// 服务端文档明确"客户端判失败后重连原调度 URL, 调度器另挑一台"。
 			// 这是调度层的正常抖动, 不罚入口源 —— 否则几轮竞态就能把健康的
 			// 面板源打成"已停用", 多源任务反而失去轮转能力。
+			// 锁定入口节点时拒跟到其它节点的 302 同理: 重连直至命中入口。
 			var he *HTTPError
-			if errors.As(err, &he) && he.Code == http.StatusNotFound &&
+			if errors.Is(err, errDispatchPinned) {
+				// 轮询计数全局原子递增, 下一发 ~对半命中入口; 32 次封顶防极端。
+				lastErr = err
+				if pinRetries < 32 {
+					pinRetries++
+					attempt-- // 偏好路由不是故障, 不消耗重试预算
+					select {
+					case <-t.ctx.Done():
+						return false
+					case <-time.After(50 * time.Millisecond):
+					}
+					continue
+				}
+			} else if errors.As(err, &he) && he.Code == http.StatusNotFound &&
 				host != "" && host != sourceHost(ss.src) {
 				lastErr = fmt.Errorf("%v (302 目标节点暂无此文件, 重连调度 URL 另挑一台)", err)
 			} else {
@@ -483,6 +502,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 		return
 	}
 	var lastErr error
+	pinRetries := 0
 	for attempt := 0; attempt < MaxChunkRetry; attempt++ {
 		if t.stale(gen) {
 			return
@@ -498,9 +518,21 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 		}
 		t.doneBytes.Store(0)
 		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout*4)
-		_, host, err := cl.streamSource(ctx, ss.src, f, func(delta int64) { t.doneBytes.Add(delta) })
+		_, host, err := cl.streamSource(ctx, ss.src, f, func(delta int64) { t.doneBytes.Add(delta) }, t.pinHost)
 		cancel()
 		f.Close()
+		if errors.Is(err, errDispatchPinned) && pinRetries < 32 {
+			// 锁定入口: 拒跟到其它节点的 302, 重连直至命中 (不消耗预算)。
+			// 注意 doneBytes 已被清零重开, 无需额外处理。
+			pinRetries++
+			attempt--
+			select {
+			case <-t.ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
+		}
 		if err == nil {
 			label := t.servingLabel(ss.src, host)
 			// 进度回调已经累加过 doneBytes —— 这里只记来源账, 不重复计字节。

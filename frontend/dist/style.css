@@ -147,3 +147,11 @@ body {
 
 
 [hidden] { display: none !important; }
+
+/* 锁定入口节点开关 (v0.8.6) */
+.switch { position: relative; display: inline-block; width: 40px; height: 22px; flex: none; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch .slider { position: absolute; inset: 0; background: var(--surface-3); border: 1px solid var(--border); border-radius: 99px; transition: background .15s; }
+.switch .slider::before { content: ""; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px; border-radius: 50%; background: var(--muted); transition: transform .15s, background .15s; }
+.switch input:checked + .slider { background: var(--brand); border-color: var(--brand); }
+.switch input:checked + .slider::before { transform: translateX(18px); background: #fff; }

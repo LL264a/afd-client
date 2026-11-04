@@ -325,6 +325,9 @@ setTimeout(() => {
     check(set.includes('data-disc="https://sz"'), "断开按钮带服务器地址 (按地址断开)");
     check(html.includes('id="set-conns"'), "设置页有同时下载任务数控件");
     check(html.includes('id="set-chunk"'), "设置页有分段大小控件");
+    check(html.includes('id="set-pin"') && html.includes("锁定入口节点"), "设置页有锁定入口节点开关");
+    check(appjs.includes("SetPinEntry"), "app.js 接线锁定入口节点 (SetPinEntry)");
+    check(css.includes(".switch"), "锁定开关有滑块样式");
     check(html.includes('id="btn-chgdir"'), "设置页有更改下载目录按钮");
     check(html.includes('id="dlg-chgdir"'), "新建对话框有更改目录按钮");
     check(!html.includes("dlg-start"), "index.html 已移除死控件「开始方式」");

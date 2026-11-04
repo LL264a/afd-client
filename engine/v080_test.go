@@ -412,6 +412,99 @@ func TestV080_Dispatch404DoesNotPenalizeSource(t *testing.T) {
 	}
 }
 
+// TestV080_PinEntryLocksToEntryServer: 设置「锁定入口节点」后, 面板 302
+// 到集群节点时客户端拒跟 (只损失一次请求头), 重连直至入口直连供流 ——
+// 跨境节点远慢于入口时 (实测 SZ 25MB/s vs HK 0.4MB/s), 锁定反而更快。
+func TestV080_PinEntryLocksToEntryServer(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 12<<20)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	node := &dispatchNode{secret: testGossipSecret, payload: payload}
+	nodeSrv := httptest.NewServer(node.handler())
+	defer nodeSrv.Close()
+
+	// 面板按请求计数: 奇数次 302 → 节点, 偶数次自己吐 (模拟服务端全局
+	// 轮询 —— 客户端拒跟一次后, 下一发命中入口)。若锁不生效, 节点会
+	// 拿到一半字节; 锁生效则节点 served == 0。
+	var dlHits atomic.Int64
+	local := &multiRangeServer{payload: payload}
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/web-auth/login":
+			http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "sess-panel"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "token": "tok-panel"})
+		case "/api/files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"name": "movie.mp4", "size": len(payload), "is_dir": false, "mod_time": "11-04 10:00"},
+			})
+		case "/api/files/download":
+			if dlHits.Add(1)%2 == 1 {
+				name := r.URL.Query().Get("name")
+				exp := time.Now().Add(30 * time.Minute).Unix()
+				loc := nodeSrv.URL + "/api/files/download?name=" + url.QueryEscape(name) +
+					"&xauth=" + dispatchAuth(testGossipSecret, name, exp)
+				http.Redirect(w, r, loc, http.StatusFound)
+				return
+			}
+			local.ServeHTTP(w, r)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer panel.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Login(panel.URL, "u", "p"); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if err := m.SetPinEntry(true); err != nil {
+		t.Fatalf("SetPinEntry: %v", err)
+	}
+	if !m.PinEntry() {
+		t.Fatal("PinEntry 应已开启")
+	}
+	outDir := tmpDir(t)
+	id, err := m.BuildMultiSourceTask("movie.mp4", outDir, 4)
+	if err != nil {
+		t.Fatalf("BuildMultiSourceTask: %v", err)
+	}
+	st := waitTask(t, m, id, 60*time.Second)
+	if st.Status != "done" {
+		t.Fatalf("状态 = %q err=%q, 期望 done (锁定入口不应卡死或报错)", st.Status, st.Error)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "movie.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(got) != sha256.Sum256(payload) {
+		t.Fatal("锁定入口下载的内容与源不一致")
+	}
+	// 锁定后节点不应拿到任何字节: 被拒的 302 没有 body 被读取
+	if node.served.get() != 0 {
+		t.Fatalf("锁定入口后节点仍供流 %d 次 —— 302 没有被拒掉", node.served.get())
+	}
+	// per_node 只剩入口源一个供数节点
+	labels := map[string]int64{}
+	for _, p := range st.PerNode {
+		labels[p.Label] = p.Bytes
+	}
+	if len(labels) != 1 {
+		t.Fatalf("锁定后应只有入口源一个供数节点, got %+v", labels)
+	}
+	// 关掉 → 设置落盘 (只影响新建任务)
+	if err := m.SetPinEntry(false); err != nil {
+		t.Fatalf("SetPinEntry(false): %v", err)
+	}
+	if m.PinEntry() {
+		t.Fatal("PinEntry 应已关闭")
+	}
+}
+
 // TestV080_PauseIsNotAnError: 暂停任务不应被记成"失败" —— 界面会显示红色
 // 报错 "重试 6 次仍失败: 已暂停", 但这是用户自己点的暂停。
 func TestV080_PauseIsNotAnError(t *testing.T) {

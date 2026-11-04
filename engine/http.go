@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -427,22 +428,60 @@ func contentRangeStart(h string) int64 {
 
 // --- 抓取 -------------------------------------------------------------------
 
+// errDispatchPinned: 已锁定入口节点, 但面板把这次请求 302 到了其它节点。
+// 上层应换一次请求重试 (服务端轮询计数已前进, 下一发大概率命中入口),
+// 不计源失败 —— 这是用户主动的偏好, 不是源故障。
+var errDispatchPinned = errors.New("调度到非入口节点 (已锁定入口节点)")
+
+// sourceHostOf: 从 Location / URL 字符串里取 host (解析失败返回 "")。
+func sourceHostOf(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if u, err := url.Parse(raw); err == nil {
+		return u.Host
+	}
+	return ""
+}
+
+// redirectClient: 返回用于单次抓取的 client。pinHost 非空时, 跨 host 重定向
+// 若指向其它节点 (Location host ≠ pinHost) 则停在该响应 (ErrUseLastResponse),
+// 由 fetchRange/streamSource 识别为 errDispatchPinned —— 只耗一次请求头,
+// 不会拉回任何 body。pinHost = 入口源自身的 host (面板自答时无重定向)。
+func (c *Client) redirectClient(pinHost string) *http.Client {
+	if pinHost == "" {
+		return c.dl
+	}
+	cl := *c.dl
+	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL != nil && req.URL.Host != pinHost {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	return &cl
+}
+
 // fetchRange: 抓一个分段 [start, end]。
 //
 // 只认 206: 服务器回 200 说明它忽略了 Range, 把整份 body 按偏移写盘会
 // 写坏文件 —— 这种情况返回 errRangeUnsupported, 由上层改走单流。
-func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64) ([]byte, string, error) {
+// pinHost 非空 = 锁定入口节点 (见 redirectClient)。
+func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pinHost string) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
 	if err != nil {
 		return nil, "", err
 	}
 	applySourceAuth(req, s)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	resp, err := c.dl.Do(req)
+	resp, err := c.redirectClient(pinHost).Do(req)
 	if err != nil {
 		return nil, "", err
 	}
 	defer resp.Body.Close()
+	if pinHost != "" && resp.StatusCode == http.StatusFound {
+		return nil, sourceHostOf(resp.Header.Get("Location")), errDispatchPinned
+	}
 
 	host := ""
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -507,17 +546,20 @@ func isTransferError(err error) bool {
 //
 // 逐块写盘 + 回调进度; 服务器不支持 Range 就没有断点续传 —— 中途断了
 // 只能从头再来。
-func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProgress func(int64)) (int64, string, error) {
+func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProgress func(int64), pinHost string) (int64, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
 	if err != nil {
 		return 0, "", err
 	}
 	applySourceAuth(req, s)
-	resp, err := c.dl.Do(req)
+	resp, err := c.redirectClient(pinHost).Do(req)
 	if err != nil {
 		return 0, "", err
 	}
 	defer resp.Body.Close()
+	if pinHost != "" && resp.StatusCode == http.StatusFound {
+		return 0, sourceHostOf(resp.Header.Get("Location")), errDispatchPinned
+	}
 	host := ""
 	if resp.Request != nil && resp.Request.URL != nil {
 		host = resp.Request.URL.Host

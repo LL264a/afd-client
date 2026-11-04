@@ -526,6 +526,12 @@ function bindSetting(id, fn) {
 }
 bindSetting("#set-conns", (v) => App.SetMaxConcurrent(parseInt(v, 10) || 0));
 bindSetting("#set-chunk", (v) => App.SetChunkMB(parseInt(v, 10) || 8));
+// 锁定入口节点: checkbox 走 change + checked (非 value), 单独绑。
+const pinEl = $("#set-pin");
+if (pinEl) pinEl.addEventListener("change", async () => {
+  try { await App.SetPinEntry(pinEl.checked); toast(pinEl.checked ? "已锁定入口节点 (只影响新建任务)" : "已取消锁定入口节点"); }
+  catch (err) { toast("保存失败: " + err); }
+});
 
 // 文件库: 搜索 (本目录内过滤) 与刷新
 $("#lib-search").addEventListener("input", function () {
@@ -593,9 +599,10 @@ document.body.addEventListener("click", (e) => {
       saveDir = st.download_dir || saveDir;
       defaultDir = saveDir;
       renderSaveDir();
-      const c = $("#set-conns"), ch = $("#set-chunk");
+      const c = $("#set-conns"), ch = $("#set-chunk"), pin = $("#set-pin");
       if (c) c.value = String(st.max_concurrent || 0);
       if (ch) ch.value = String(st.chunk_mb || 8);
+      if (pin) pin.checked = !!st.pin_entry;
     }
   } catch (e) {}
   try {
