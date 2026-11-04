@@ -120,6 +120,15 @@ type task struct {
 	// 后永远喂不到段 (饿死)。
 	probeTick atomic.Int64
 
+	// 冷启动侦察门 (v0.8.8): 任何 host 都还没有实测吞吐时, 只放一个
+	// worker 出门抓段 —— 它带回的样本 (成功或失败) 喂给自适应避让;
+	// 其余 worker 在门前等, 防止首波并发分段被服务端轮询整批指进
+	// 未知 (可能极慢) 的节点。侦察样本"无效" (数据来自其它节点) 时
+	// 换人再来, 门不开。
+	reconDone  atomic.Bool
+	reconClaim atomic.Int64
+	reconGate  chan struct{}
+
 	doneBytes atomic.Int64
 	perNode   map[string]*nodeStat
 	statMu    sync.Mutex
@@ -127,6 +136,39 @@ type task struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+}
+
+// awaitRecon: 冷启动侦察门。返回 true = 我是侦察兵 (放行); false = 侦察
+// 已完成/超时/取消, 直接按避让规则走。
+func (t *task) awaitRecon() bool {
+	if t.reconDone.Load() {
+		return false
+	}
+	if t.reconClaim.CompareAndSwap(0, 1) {
+		return true
+	}
+	select {
+	case <-t.reconGate:
+	case <-time.After(15 * time.Second): // 兜底: 侦察兵卡死也不拖垮任务
+	case <-t.ctx.Done():
+	}
+	return false
+}
+
+// endRecon: 一次抓取结束后的侦察结算。amScout = 我是侦察兵;
+// informative = 本次数据来自入口自身 (能当吞吐基线用)。
+// 有效样本 → 开门; 无效 (数据被 302 指去了别的节点) → 换个侦察兵再来。
+func (t *task) endRecon(amScout, informative bool) {
+	if !amScout {
+		return
+	}
+	if informative {
+		if !t.reconDone.Swap(true) {
+			close(t.reconGate)
+		}
+		return
+	}
+	t.reconClaim.Store(0)
 }
 
 // stale: 本 worker 是否已被新一轮取代 (继续/移除)。
@@ -448,11 +490,15 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		}
 		tried[ss] = true
 
+		amScout := t.awaitRecon()
 		fetchStart := time.Now()
 		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout)
 		data, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end, t.pinHost)
 		cancel()
 		fetchElapsed := time.Since(fetchStart)
+		// 侦察结算: 数据来自入口自身 = 有效基线, 开门; 被调度指去别的
+		// 节点 = 样本无效, 换人再来 (那个段已完成落盘, 不浪费)。
+		t.endRecon(amScout, err == nil && (host == "" || host == sourceHost(ss.src)))
 
 		if err == nil {
 			if oerr := t.writeChunk(ch.start, data); oerr != nil {
@@ -484,7 +530,11 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			// 只在第一次遇到这类错误时拆: 拆完还失败说明不是段的问题。
 			// 同时把该源吞吐 EWMA 减半 —— 超时本身就是"太慢"的证据,
 			// 让选源尽快把它降级, 别等它慢慢凑样本。
-			if isTransferError(err) && attempt == 0 {
+			// v0.8.8: 只对**入口直连**的超时拆段。被调度指到其它节点时的
+			// 超时说明的是"那台节点慢", 不是"段太大" —— 旧逻辑照样全局
+			// 拆段, 段数曾从 781 级联爆炸到 3612, 碎段放大每请求的调度
+			// 开销, 整任务速度崩掉。旁路探测 (maybeSideProbe) 会把它降级。
+			if isTransferError(err) && attempt == 0 && (host == "" || host == sourceHost(ss.src)) {
 				ss.speed.Store(ss.speed.Load() / 2)
 				half := (ch.end - ch.start + 1) / 2
 				if t.splitChunk(idx) {
@@ -578,11 +628,13 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 			break
 		}
 		t.doneBytes.Store(0)
+		amScout := t.awaitRecon()
 		streamStart := time.Now()
 		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout*4)
 		_, host, err := cl.streamSource(ctx, ss.src, f, func(delta int64) { t.doneBytes.Add(delta) }, t.pinHost)
 		cancel()
 		f.Close()
+		t.endRecon(amScout, err == nil && (host == "" || host == sourceHost(ss.src)))
 		if errors.Is(err, errDispatchPinned) && pinRetries < 32 {
 			// 锁定入口: 拒跟到其它节点的 302, 重连直至命中 (不消耗预算)。
 			// 注意 doneBytes 已被清零重开, 无需额外处理。

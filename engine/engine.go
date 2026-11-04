@@ -541,7 +541,8 @@ func (m *Manager) newTask(id, name, relPath, outPath string, conns int, sources 
 		id: id, name: name, relPath: relPath, outPath: outPath, conns: conns, sources: states,
 		size: size, chunks: chunks, chunkSize: ChunkSize,
 		created: time.Now(), perNode: map[string]*nodeStat{},
-		ctx: ctx, cancel: cancel,
+		reconGate: make(chan struct{}),
+		ctx:       ctx, cancel: cancel,
 	}
 	return t
 }

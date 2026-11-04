@@ -236,7 +236,10 @@ func TestV080_DispatchWithoutValidToken_Fails(t *testing.T) {
 // 记到面板源头上 —— 真实集群里 HK 出了一半字节, UI 却只显示 SZ 一个节点。
 func TestV080_RedirectNodeAttribution(t *testing.T) {
 	useTempConfig(t)
-	payload := make([]byte, 20<<20) // 20MB → 3 段 (默认 8MB/段)
+	// 40MB → 5 段: 冷启动侦察门会把首段串行化 (先自答建立入口基线),
+	// 旁路探测需要一两个拒跟周期才能把节点速度测出来放行 —— 任务太短
+	// 会在探测完成前跑完, 节点拿不到段 (竞态 flaky)。
+	payload := make([]byte, 40<<20)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
 	}
@@ -589,6 +592,117 @@ func TestV080_SlowSourceDemoted(t *testing.T) {
 	// 旧均分下 8 段至少 4 段落慢源 = ≥12s; 新逻辑应明显更快
 	if elapsed > 15*time.Second {
 		t.Fatalf("耗时 %v —— 慢源降级没生效", elapsed)
+	}
+}
+
+// TestV080_AdaptiveAvoidanceProbesCheaply: v0.8.8 旁路探测 —— 主管道永远
+// 不下载慢节点的整段 (v0.8.7 的探测是放行真分段, 慢节点上一个段挂 13 秒
+// 还占死 worker); 被拒的 302 用 128KB 小请求异步测速, 慢节点恢复可发现。
+// 同时断言无拆段级联 (慢节点超时不再触发全局 shrinkPending)。
+func TestV080_AdaptiveAvoidanceProbesCheaply(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 16<<20) // 16MB → 4 段 (4MB/段)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	// 慢节点: 每个请求拖 2.5s (≈0.05MB/s @128KB 探测, 数量级差距拉满)
+	var slowFull, slowProbes atomic.Int64
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		time.Sleep(2 * time.Second)
+		start, end := int64(0), int64(len(payload)-1)
+		if strings.HasPrefix(rng, "bytes=") {
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			if v, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
+				start = v
+			}
+			if len(parts) == 2 && parts[1] != "" {
+				if v, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+					end = v
+				}
+			}
+			if end-start+1 > 1<<20 {
+				slowFull.Add(1) // >1MB = 主管道的真分段溜进来了
+			} else {
+				slowProbes.Add(1) // ≤128KB = 旁路探测
+			}
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	defer slowSrv.Close()
+
+	local := &multiRangeServer{payload: payload}
+	var dlHits atomic.Int64
+	// 面板: 第偶数次请求 302 → 慢节点, 第奇数次自己吐 —— 首请求自答,
+	// 先建立入口吞吐基线, 后续 302 全部满足避让条件。
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/web-auth/login":
+			http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "sess-panel"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "token": "tok-panel"})
+		case "/api/files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"name": "movie.mp4", "size": len(payload), "is_dir": false, "mod_time": "11-04 10:00"},
+			})
+		case "/api/files/download":
+			if dlHits.Add(1)%2 == 0 {
+				name := r.URL.Query().Get("name")
+				exp := time.Now().Add(30 * time.Minute).Unix()
+				loc := slowSrv.URL + "/api/files/download?name=" + url.QueryEscape(name) +
+					"&xauth=" + dispatchAuth(testGossipSecret, name, exp)
+				http.Redirect(w, r, loc, http.StatusFound)
+				return
+			}
+			local.ServeHTTP(w, r)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer panel.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Login(panel.URL, "u", "p"); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if err := m.SetChunkMB(4); err != nil {
+		t.Fatal(err)
+	}
+	outDir := tmpDir(t)
+	id, err := m.BuildMultiSourceTask("movie.mp4", outDir, 4)
+	if err != nil {
+		t.Fatalf("BuildMultiSourceTask: %v", err)
+	}
+	start := time.Now()
+	st := waitTask(t, m, id, 30*time.Second)
+	elapsed := time.Since(start)
+	if st.Status != "done" {
+		t.Fatalf("状态 = %q err=%q, 期望 done", st.Status, st.Error)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "movie.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(got) != sha256.Sum256(payload) {
+		t.Fatal("内容与源不一致")
+	}
+	// 冷启动容忍: 首个跨 host 重定向可能与入口测速竞态 (origin EWMA 还没
+	// 建立, 避让规则只能放行), 至多 1 个引导段; 之后再无任何整段。
+	if slowFull.Load() > 1 {
+		t.Fatalf("慢节点供了 %d 个真分段 —— 主管道不该碰慢节点 (引导段至多 1 个)", slowFull.Load())
+	}
+	if slowProbes.Load() == 0 {
+		t.Fatal("慢节点没收到任何旁路探测 —— 恢复发现机制失效")
+	}
+	if len(st.Chunks) != 4 {
+		t.Fatalf("分段数 %d ≠ 初始 4 —— 发生了拆段级联 (慢节点超时误触发全局拆段)", len(st.Chunks))
+	}
+	if elapsed > 20*time.Second {
+		t.Fatalf("耗时 %v —— 探测段还在阻塞主管道", elapsed)
 	}
 }
 

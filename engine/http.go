@@ -49,6 +49,14 @@ var errBadContentRange = errors.New("Content-Range 起点不符")
 // 这类错误可以靠**把段拆小**救回来 (见 task.splitChunk)。
 var errShortRead = errors.New("传输中断")
 
+// sideProbeAdmitRatio: 旁路探测的准入放宽比 —— 128KB 探测请求的固定开销
+// (RTT/TLS/服务端调度探测) 占比远高于 8MB 分段, 同一条链路上探测样本天然
+// 低估分段吞吐约一个数量级。目标探测速度 ≥ 入口速度/64 时, 准入一个真
+// 分段用段对段数据复测 (之后由公平的 10x 规则管辖)。
+// 实测校准: HK 探测 ≈0.1MB/s vs SZ 满速 25MB/s → 25/64≈0.39 → 仍被拒;
+// 正常节点探测 ≫ 阈值 → 放行。
+const sideProbeAdmitRatio = 64
+
 // newTransport: 面板与下载各一份传输层。
 //
 //   - DisableCompression: 下载端必须拿**原始字节**。Go 默认会加
@@ -91,9 +99,9 @@ type Client struct {
 	// hostSpeed: 各最终供数 host 的实测吞吐 EWMA (B/s)。键 = host:port。
 	// 用于 302 自适应避让 —— 混合模式下服务端轮询无条件把一半连接指去
 	// 慢节点, 客户端在跟随前按实测速度拒跟 (v0.8.7)。
-	hostMu    sync.Mutex
-	hostSpeed map[string]*atomic.Int64
-	probeTick atomic.Int64 // 每 32 次跨 host 重定向放行一个探测连接 (测恢复)
+	hostMu     sync.Mutex
+	hostSpeed  map[string]*atomic.Int64
+	sideProbing atomic.Bool // 旁路探测单飞闸 (同时最多一个 128KB 探测请求)
 }
 
 // NewClient: 创建客户端。
@@ -499,12 +507,13 @@ func sourceHostOf(raw string) string {
 //     一律拒跟 —— 用户显式偏好, 无条件生效。
 //  2. 自适应避让 (v0.8.7, 始终开启): 混合模式下服务端轮询**无条件**把
 //     一半连接指去集群其它节点, 单源任务也会被慢节点拖死 (实测 SZ
-//     25MB/s / HK 跨境 0.3MB/s, 任务整体被拖到 0.07MB/s)。这里按
-//     hostSpeed 的实测吞吐判断: 目标 host 比来源 host 差一个数量级
-//     (或尚无样本) 时拒跟; 每 32 次跨 host 重定向放行一个探测连接,
-//     慢节点恢复后自动回归。
+//     25MB/s / HK 跨境 0.3MB/s, 任务整体被拖到 0.07MB/s)。按 hostSpeed
+//     的实测吞吐判断: 目标 host 比来源 host 差一个数量级 (或尚无样本)
+//     时拒跟。
 //
 // 拒跟 = ErrUseLastResponse, 停在 302 响应本身 —— 只耗一次请求头, 不拉 body。
+// 被拒目标的测速由 maybeSideProbe 旁路完成 (v0.8.8): 主管道永不下载慢节
+// 点的字节, 慢节点恢复由 128KB 小请求发现。
 func (c *Client) redirectClient(pinHost string) *http.Client {
 	cl := *c.dl
 	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -518,14 +527,61 @@ func (c *Client) redirectClient(pinHost string) *http.Client {
 		if pinHost == "" && len(via) > 0 && via[0].URL != nil && req.URL.Host != via[0].URL.Host {
 			origin := c.hostStat(via[0].URL.Host).Load()
 			target := c.hostStat(req.URL.Host).Load()
-			allow := c.probeTick.Add(1)%32 == 0
-			if !allow && origin > 0 && (target == 0 || target*10 < origin) {
-				return http.ErrUseLastResponse
+			if origin > 0 {
+				switch {
+				case target == 0:
+					// 还没有目标样本 (探测在飞/失败衰减到 0) → 保守拒跟
+					return http.ErrUseLastResponse
+				case target*10 < origin && target < origin/sideProbeAdmitRatio:
+					// 目标比入口差一个数量级, 且连 128KB 探测都慢于
+					// "入口速度 ÷ 段/探测大小比" → 确认是烂节点, 拒跟
+					return http.ErrUseLastResponse
+				}
+				// target*10 >= origin: 段对段公平比较, 快节点 → 跟随
+				// origin/64 <= target < origin/10: 探测样本固有低估 (128KB
+				// 请求的固定开销占比高), 准入一个真分段用段对段数据复测
 			}
 		}
 		return nil
 	}
 	return &cl
+}
+
+// maybeSideProbe: 旁路测速 —— 128KB 小请求探一下被拒目标节点当前的吞吐,
+// 异步单飞 (同时最多一个), 主管道 worker 零阻塞。v0.8.7 的探测方式是
+// 放行一个真分段, 慢节点上一个段挂 13 秒还连累拆段级联 —— 全砍掉。
+// 探测成功刷新 hostSpeed (慢节点恢复后 redirects 自动放行, 混合回归);
+// 失败/超时衰减。
+func (c *Client) maybeSideProbe(loc string) {
+	if loc == "" || !c.sideProbing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer c.sideProbing.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, loc, nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("Range", "bytes=0-131071") // 128KB 探测样本
+		start := time.Now()
+		resp, err := c.dl.Do(req)
+		if err != nil {
+			c.decayHostThroughput(sourceHostOf(loc))
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+			return
+		}
+		host := ""
+		if resp.Request != nil && resp.Request.URL != nil {
+			host = resp.Request.URL.Host
+		}
+		n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 132000))
+		c.noteHostThroughput(host, n, time.Since(start))
+	}()
 }
 
 // fetchRange: 抓一个分段 [start, end]。
@@ -547,7 +603,13 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusFound {
-		return nil, sourceHostOf(resp.Header.Get("Location")), errDispatchPinned
+		loc := resp.Header.Get("Location")
+		if pinHost == "" {
+			// 旁路测速: 主管道不碰这个节点, 但要盯它的恢复。
+			// 硬锁定时不发 —— 锁定语义 = 与其它节点零流量接触。
+			c.maybeSideProbe(loc)
+		}
+		return nil, sourceHostOf(loc), errDispatchPinned
 	}
 
 	host := ""
@@ -629,7 +691,11 @@ func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProg
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusFound {
-		return 0, sourceHostOf(resp.Header.Get("Location")), errDispatchPinned
+		loc := resp.Header.Get("Location")
+		if pinHost == "" {
+			c.maybeSideProbe(loc)
+		}
+		return 0, sourceHostOf(loc), errDispatchPinned
 	}
 	host := ""
 	if resp.Request != nil && resp.Request.URL != nil {
