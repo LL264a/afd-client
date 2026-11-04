@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"sort"
@@ -24,10 +25,10 @@ import (
 )
 
 const (
-	speedTestRange   = 16 << 20             // 单次测量样本 16MB
-	speedTestTimeout = 20 * time.Second     // 单节点测量上限
-	speedTestTries   = 16                   // 调度掷骰子次数上限
-	speedTestMinFile = 8 << 20              // 测速样本文件最低 8MB
+	speedTestRange   = 16 << 20         // 单次测量样本 16MB
+	speedTestTimeout = 20 * time.Second // 单节点测量上限
+	speedTestTries   = 24               // 调度掷骰子次数上限
+	speedTestMinFile = 8 << 20          // 测速样本文件最低 8MB
 )
 
 // NodeSpeedView: 一个节点的测速结果 (UI 用)。
@@ -119,7 +120,14 @@ func (m *Manager) speedTestOne(mem speedTestMember, relPath string, fileSize int
 	probe := m.cl.redirectClient("\x00disabled") // pinHost 永不匹配 → 停在每个 302
 
 	var measureURL string
+	lastCode := 0
 	for i := 0; i < speedTestTries; i++ {
+		if i > 0 {
+			// 关键: 各节点的探针循环是并发的, 而服务端轮询计数全局递增 ——
+			// 节拍同步的两个探针会锁死在固定相位 (实测 SZ 永远 302 / HK
+			// 永远 206, 16 连发全空)。随机抖动打散节拍。
+			time.Sleep(time.Duration(rand.Int63n(90)) * time.Millisecond)
+		}
 		req, err := http.NewRequest(http.MethodGet, dlURL, nil)
 		if err != nil {
 			v.Err = err.Error()
@@ -134,6 +142,7 @@ func (m *Manager) speedTestOne(mem speedTestMember, relPath string, fileSize int
 		}
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
 		resp.Body.Close()
+		lastCode = resp.StatusCode
 		if resp.StatusCode == http.StatusFound {
 			loc := resp.Header.Get("Location")
 			if u, perr := url.Parse(loc); perr == nil && strings.TrimRight(baseOf(u), "/") == target {
@@ -148,7 +157,7 @@ func (m *Manager) speedTestOne(mem speedTestMember, relPath string, fileSize int
 		}
 	}
 	if measureURL == "" {
-		v.Err = fmt.Sprintf("调度掷骰 %d 次未命中该节点", speedTestTries)
+		v.Err = fmt.Sprintf("调度掷骰 %d 次未命中该节点 (最后 HTTP %d)", speedTestTries, lastCode)
 		return v
 	}
 
@@ -245,3 +254,4 @@ func (m *Manager) SpeedTestAll() ([]NodeSpeedView, error) {
 	})
 	return out, nil
 }
+
