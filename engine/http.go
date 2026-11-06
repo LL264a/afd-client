@@ -106,6 +106,12 @@ type Client struct {
 	hostMu      sync.Mutex
 	hostSpeed   map[string]*atomic.Int64
 	sideProbing atomic.Bool // 旁路探测单飞闸 (同时最多一个 128KB 探测请求)
+
+	// stallTimeout v0.16.0: 卡死看门狗阈值 —— socket 连续这么久零字节推进
+	// 即判定连接僵死, cancel 掉走拆段/换源重试 (旧版要等 chunkTimeout 15
+	// 分钟)。测的是"网络层零字节"而非速率: 限速再慢字节也在到, 不误伤。
+	// 构造后只读 (测试里调低), NewClient 默认 30s。
+	stallTimeout time.Duration
 }
 
 // setRateLimiter: 更换全局限速器 (nil = 不限速)。
@@ -132,10 +138,56 @@ func (rr *rateReader) Read(p []byte) (int, error) {
 // NewClient: 创建客户端。
 func NewClient() *Client {
 	return &Client{
-		inner:     &innerClient{http: &http.Client{Transport: panelTransport, Timeout: panelTimeout}},
-		dl:        &http.Client{Transport: dlTransport},
-		hostSpeed: map[string]*atomic.Int64{},
+		inner:        &innerClient{http: &http.Client{Transport: panelTransport, Timeout: panelTimeout}},
+		dl:           &http.Client{Transport: dlTransport},
+		hostSpeed:    map[string]*atomic.Int64{},
+		stallTimeout: 30 * time.Second,
 	}
+}
+
+// stallReader: 包住 socket 读, 记录最后一个字节到达时刻 (看门狗的观测点)。
+// 必须包在 rateReader **内侧** —— 限速器的等待发生在应用侧, 若在外侧量,
+// 低速限速会被误判为卡死; 包在内侧量的才是"网络还在不在吐字节"。
+type stallReader struct {
+	r    io.Reader
+	last atomic.Int64 // unix nanos; 0 值不会出现 (创建即初始化为当下)
+}
+
+func (sr *stallReader) Read(p []byte) (int, error) {
+	n, err := sr.r.Read(p)
+	if n > 0 {
+		sr.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// watchStall: 每 2s 巡检一次 —— 距最后字节超过 stallTimeout → cancel 读侧
+// ctx, 阻塞中的 Read 立即解除 (错误 = context.Canceled, 归入短读分支,
+// 走既有拆段/换源/吞吐衰减路径)。
+func (c *Client) watchStall(wctx context.Context, cancel context.CancelFunc, sr *stallReader) {
+	tk := time.NewTicker(2 * time.Second)
+	defer tk.Stop()
+	for {
+		select {
+		case <-wctx.Done():
+			return
+		case <-tk.C:
+			if time.Since(time.Unix(0, sr.last.Load())) > c.stallTimeout {
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+// wrapStall: 给 body 套看门狗 —— 返回包装后的 reader。wctx/wcancel 必须
+// 就是请求所挂的那对 (cancel 才能真正解除阻塞中的 Read); 调用方 defer
+// 返回的 stop 收看门狗 goroutine。
+func (c *Client) wrapStall(wctx context.Context, wcancel context.CancelFunc, body io.Reader) (io.Reader, func()) {
+	sr := &stallReader{r: body}
+	sr.last.Store(time.Now().UnixNano()) // 首字节也在管辖内 (连响应头后都卡也能救)
+	go c.watchStall(wctx, wcancel, sr)
+	return sr, func() { wcancel() }
 }
 
 // hostStat: 取 (或建) 某 host 的吞吐计数器。
@@ -677,7 +729,11 @@ func (c *Client) maybeSideProbe(loc string) {
 // 写坏文件 —— 这种情况返回 errRangeUnsupported, 由上层改走单流。
 // pinHost 非空 = 锁定入口节点 (见 redirectClient)。
 func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pinHost string) ([]byte, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
+	// v0.16.0 卡死看门狗: 请求挂在可取消的 wctx 上, socket 零字节推进超过
+	// stallTimeout 即 cancel —— 旧版这种"活死"连接要挂满 chunkTimeout 15 分钟。
+	wctx, wcancel := context.WithCancel(ctx)
+	defer wcancel()
+	req, err := http.NewRequestWithContext(wctx, http.MethodGet, s.URL, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -717,16 +773,20 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 		}
 	}
 	want := end - start + 1
-	var body io.Reader = resp.Body
+	// 看门狗观测点在限速器内侧 (socket 层) —— 见 stallReader 注释。
+	stallR, stopWatch := c.wrapStall(wctx, wcancel, resp.Body)
+	defer stopWatch()
+	var body io.Reader = stallR
 	if l := c.limiter.Load(); l != nil {
-		body = &rateReader{r: resp.Body, l: l, ctx: ctx}
+		body = &rateReader{r: stallR, l: l, ctx: wctx}
 	}
 	buf := make([]byte, want)
 	nr, err := io.ReadFull(body, buf)
 	if err != nil {
-		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || errors.Is(err, context.DeadlineExceeded) {
-			// 传输中途断开 —— 大概率是"段太大 / 链路太慢", 交给上层拆段重试。
-			// 同时衰减该 host 的吞吐 EWMA (自适应避让的输入)。
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			// 传输中途断开 —— 大概率是"段太大 / 链路太慢 / 连接僵死 (看门狗)"。
+			// 交给上层拆段重试; 同时衰减该 host 的吞吐 EWMA (自适应避让的输入)。
 			c.decayHostThroughput(host)
 			return nil, host, fmt.Errorf("%w: 短读 %d/%d", errShortRead, nr, want)
 		}
@@ -770,7 +830,10 @@ func isTransferError(err error) bool {
 // 逐块写盘 + 回调进度; 服务器不支持 Range 就没有断点续传 —— 中途断了
 // 只能从头再来。
 func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProgress func(int64), pinHost string) (int64, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
+	// v0.16.0 卡死看门狗 (同 fetchRange)。
+	wctx, wcancel := context.WithCancel(ctx)
+	defer wcancel()
+	req, err := http.NewRequestWithContext(wctx, http.MethodGet, s.URL, nil)
 	if err != nil {
 		return 0, "", err
 	}
@@ -796,9 +859,12 @@ func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProg
 		return 0, host, &HTTPError{Code: resp.StatusCode}
 	}
 	buf := make([]byte, 1<<20)
-	var body io.Reader = resp.Body
+	// 看门狗观测点在限速器内侧 (socket 层) —— 见 stallReader 注释。
+	stallR, stopWatch := c.wrapStall(wctx, wcancel, resp.Body)
+	defer stopWatch()
+	var body io.Reader = stallR
 	if l := c.limiter.Load(); l != nil {
-		body = &rateReader{r: resp.Body, l: l, ctx: ctx}
+		body = &rateReader{r: stallR, l: l, ctx: wctx}
 	}
 	var total int64
 	for {

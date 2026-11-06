@@ -1155,7 +1155,8 @@ func (m *Manager) requestStart(t *task) {
 }
 
 // createTask: 登记任务并启动。policy: 冲突策略 ("" = 设置默认)。
-func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy string) (string, error) {
+// expectSHA: 预期指纹 (空 = 无比对; 多源 AFD 任务从 /api/files/sha256 拉取)。
+func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy, expectSHA string) (string, error) {
 	if conns < 1 {
 		conns = 1
 	}
@@ -1197,6 +1198,7 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 	t := m.newTask(id, name, relPath, outPath, conns, sources, size, buildChunks(size, chunkSize))
 	t.stream = stream
 	t.chunkSize = chunkSize
+	t.expectSHA256 = expectSHA // v0.16.0: 预期指纹 (完成时自动比对 ✓/✗)
 	// 302 调度目标 → 集群节点显示名 (per_node 里显示 "HK200" 而非裸域名)。
 	// 失败 (旧面板/网络抖动) 就是 nil, 按原始 host 显示, 不挡下载。
 	for _, s := range sources {
@@ -1335,7 +1337,34 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 	for _, p := range final {
 		finalSources = append(finalSources, p.src)
 	}
-	return m.createTask(name, relPath, finalSources, outDir, conns, size, stream, policy)
+	// v0.16.0 预期指纹: 服务端 (v3.19.78) /api/files/sha256 提供下载根文件
+	// 指纹 —— 拉一次填 expectSHA256, 下载完自动比对 (✓/✗)。任何失败都静默
+	// 跳过 (旧面板无此端点 / 大文件未缓存 404), 行为同旧版, 绝不挡下载。
+	// 同名文件多源 = 集群同步出的同一份内容, 任一 AFD 源问一次即可。
+	expectSHA := m.fetchExpectSHA(relPath, finalSources)
+	return m.createTask(name, relPath, finalSources, outDir, conns, size, stream, policy, expectSHA)
+}
+
+// fetchExpectSHA: 按 relPath 向首个 AFD 源所属面板查文件指纹。
+// 未登录/旧面板/大文件未缓存 → 返回 "" (跳过比对)。
+func (m *Manager) fetchExpectSHA(relPath string, sources []Source) string {
+	for _, s := range sources {
+		if s.Kind != "afd" {
+			continue
+		}
+		srv := m.serverForSource(s)
+		if srv.URL == "" {
+			return ""
+		}
+		var resp struct {
+			SHA256 string `json:"sha256"`
+		}
+		if err := m.cl.panelGetWith(srv, "/api/files/sha256?path="+url.QueryEscape(relPath), &resp); err != nil {
+			return ""
+		}
+		return resp.SHA256
+	}
+	return ""
 }
 
 // StartURL: 单源直链下载 (游客可用)。
