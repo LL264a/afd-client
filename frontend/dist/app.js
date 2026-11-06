@@ -23,6 +23,10 @@ let pollTimer = null;
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
 const esc = (s) => { const d = document.createElement("div"); d.textContent = s == null ? "" : String(s); return d.innerHTML; };
+// ico: 动态行内嵌 SVG 图标 (sprite 见 index.html)
+const ico = (name) => `<svg class="ic"><use href="#i-${name}"/></svg>`;
+// STATUS_LABEL: 全站统一的状态文案 (IDM 词汇)
+const STATUS_LABEL = { down: "下载中", queued: "排队中", done: "下载完成", error: "下载失败", paused: "已暂停" };
 const fmtSize = (b) => b >= GB ? (b / GB).toFixed(2) + " GB" : b >= MB ? (b / MB).toFixed(0) + " MB" : b + " B";
 const fmtEta = (sec) => { if (!isFinite(sec) || sec < 0) return "--"; const m = Math.floor(sec / 60), s = Math.round(sec % 60); return m + " 分 " + s + " 秒"; };
 
@@ -49,31 +53,35 @@ function notify(title, body) {
 // 一项 —— 连上后多出「文件库」入口, 服务器上的文件成为一个下载源。
 function applyMode() {
   const cluster = session.mode === "cluster";
-  // 侧栏: 无服务器时隐藏「文件库」
+  // 侧栏: 无服务器时隐藏「集群」与「文件库」
+  // 连接状态展示收口到集群页 (v0.14): 标题栏徽章/侧栏绿点已删
   $$('[data-view="lib"]').forEach(b => { b.hidden = !cluster; });
-  // 标题栏徽章: 普通下载器不显示"游客模式"字样; 连上服务器才显示
-  const badge = $("#mode-badge");
-  if (cluster) {
-    const n = (session.servers || []).length;
-    badge.innerHTML = '<span class="dot ok-dot"></span>' + esc("已连接 " + n + " 台服务器");
-  } else {
-    badge.innerHTML = "";
-  }
+  $$('[data-view="cluster"]').forEach(b => { b.hidden = !cluster; });
   renderSettings();
-  renderFoot();
 }
 
 // ---- 导航 ----
 function showView(v) {
   curView = v;
   $$(".navbtn").forEach(b => b.classList.toggle("active", b.dataset.view === v));
-  ["dl", "lib", "set"].forEach(x => { $("#view-" + x).hidden = (x !== v); });
+  ["dl", "cluster", "lib", "set"].forEach(x => { $("#view-" + x).hidden = (x !== v); });
   $("#view-detail").hidden = true;
+  hideCtxMenu();
 }
 $$(".navbtn").forEach(b => b.addEventListener("click", () => {
   if (b.hidden) return;
   showView(b.dataset.view);
   if (b.dataset.view === "lib") refreshLibrary(libPath);
+  if (b.dataset.view === "cluster") refreshCluster();
+}));
+
+// ---- 下载页搜索/筛选 (纯前端过滤) ----
+let dlFilter = "all", dlQuery = "";
+$("#dl-search").addEventListener("input", function () { dlQuery = (this.value || "").trim().toLowerCase(); renderList(); });
+$$("#dl-filters .fpill").forEach(b => b.addEventListener("click", () => {
+  dlFilter = b.dataset.f;
+  $$("#dl-filters .fpill").forEach(x => x.classList.toggle("active", x === b));
+  renderList();
 }));
 
 // ---- 连接服务器 (设置页) ----
@@ -100,41 +108,39 @@ async function connectServer() {
   }
 }
 
-// ---- 侧栏底部 (已连接服务器数; 无服务器时为空) ----
-function renderFoot() {
-  const fd = $("#foot-dispatch");
-  if (!fd) return;
-  const n = (session.servers || []).length;
-  if (n > 0) {
-    fd.innerHTML = '<span class="ico-sm">⇄</span>已连接 ' + n + ' 台服务器';
-  } else {
-    fd.innerHTML = "";
-  }
-}
+// ---- 侧栏底部绿点已随集群页下线 (连接状态收口到集群页) ----
 
 // ---- 文件库 (多服务器同名文件合并, 支持子目录) ----
-let libFiles = [];   // 当前目录的全部条目
-let libQuery = "";   // 搜索关键字
+let libFiles = [];        // 服务器文件条目 (当前目录)
+let libLocalFiles = [];   // 仅本地存在的文件 (当前目录, v0.14.3)
+let libQuery = "";        // 搜索关键字
+const locSel = new Set(); // 本地组勾选 (key = 本地绝对路径)
+const srvSel = new Set(); // 服务器组勾选 (key = 相对路径)
 
 async function refreshLibrary(relPath) {
-  if (session.mode !== "cluster") { files = []; return; }
+  if (session.mode !== "cluster") { files = []; libFiles = []; libLocalFiles = []; return; }
   libPath = relPath || "";
   const tb = $("#lib-body");
   let view;
   try {
     view = await App.FileLibrary(libPath);
   } catch (err) {
-    tb.innerHTML = `<tr><td colspan="4" class="empty">${esc(String(err))}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="5" class="empty">${esc(String(err))}</td></tr>`;
+    $("#lib-local-section").hidden = true;
     return;
   }
   libFiles = view.entries || [];
+  libLocalFiles = view.local_entries || [];
   renderCrumbs(libPath);
-  $("#lib-sub").textContent = (session.servers || []).length + " 台服务器 · " +
-    (view.truncated ? `条目过多, 仅显示前 ${view.total} 项` : "下载根实时视图");
+  const parts = [(session.servers || []).length + " 台服务器"];
+  parts.push("服务器 " + libFiles.length);
+  if (libLocalFiles.length) parts.push("本地 " + libLocalFiles.length);
+  if (view.truncated) parts.push(`条目过多, 仅显示前 ${view.total} 项`);
+  $("#lib-sub").textContent = parts.join(" · ");
   renderLibrary();
 }
 
-// renderLibrary: 渲染当前目录 (带搜索过滤)。
+// renderLibrary: 渲染当前目录 (带搜索过滤; 服务器/本地两层分开显示 + 勾选批量删除, v0.14.6)。
 function renderLibrary() {
   const tb = $("#lib-body");
   if (!tb) return;
@@ -142,36 +148,114 @@ function renderLibrary() {
   files = q
     ? libFiles.filter(f => (f.name || "").toLowerCase().includes(q))
     : libFiles.slice();
+  const localShown = q
+    ? libLocalFiles.filter(f => (f.name || "").toLowerCase().includes(q))
+    : libLocalFiles.slice();
+
+  // 勾选集剪枝: 只保留当前可见行的勾
+  const srvVisible = new Set(files.map(f => f.path));
+  for (const k of Array.from(srvSel)) if (!srvVisible.has(k)) srvSel.delete(k);
+  const locVisible = new Set(localShown.map(f => f.local_path || f.path));
+  for (const k of Array.from(locSel)) if (!locVisible.has(k)) locSel.delete(k);
+
+  // 本地层 (有数据才显示区块)
+  $("#lib-local-section").hidden = localShown.length === 0;
+
+  // 服务器层
   if (!files.length) {
-    tb.innerHTML = `<tr><td colspan="4" class="empty">${q ? "没有匹配的文件" : "此目录为空"}</td></tr>`;
-    return;
-  }
-  tb.innerHTML = files.map(f => {
+    tb.innerHTML = `<tr><td colspan="6" class="empty">${q ? "没有匹配的文件" : "此目录为空"}</td></tr>`;
+  } else {
+    tb.innerHTML = files.map(f => {
     const srcs = (f.sources || []).map(s => s.server);
     const tag = srcs.length > 1
       ? '<span class="proto" style="color:var(--ok)">' + srcs.length + ' 源</span>'
       : '<span class="proto">1 源</span>';
+    // 状态列 (IDM 逻辑: 状态是一等公民) + 操作列只给一个上下文按钮
+    let stCell = '<span class="st st-none">—</span>';
+    let act = "";
     if (f.is_dir) {
-      return '<tr><td class="fname" title="' + esc(f.path) + '"><span class="ico">▤</span> ' + esc(f.name) + '</td>' +
-        '<td class="num">—</td><td class="num">' + esc(f.mod_time || "") + '</td>' +
+      return '<tr><td><input type="checkbox" class="srv-chk" data-path="' + esc(f.path) + '"' + (srvSel.has(f.path) ? " checked" : "") + '></td>' +
+        '<td class="fname" title="' + esc(f.path) + '"><svg class="ic" style="color:var(--muted);margin-right:8px"><use href="#i-folder"/></svg>' + esc(f.name) + '</td>' +
+        '<td class="num">—</td><td>' + stCell + '</td><td class="num">' + esc(f.mod_time || "") + '</td>' +
         '<td><div class="rowbtns" style="justify-content:flex-end">' + tag +
-        '<button class="btn" data-lib-open="' + esc(f.path) + '" style="padding:4px 10px">打开</button>' +
+        '<button class="btn" data-lib-open="' + esc(f.path) + '" style="padding:4px 10px">' + ico("folder-open") + '打开</button>' +
+        '<button class="btn danger" data-lib-delsrv="' + esc(f.path) + '" style="padding:4px 10px">' + ico("trash") + '删除</button>' +
         '</div></td></tr>';
     }
-    return '<tr><td class="fname" title="' + esc(f.path) + '">' + esc(f.name) + '</td>' +
+    if (f.downloaded) {
+      stCell = '<span class="st st-done">下载完成</span>';
+      act = '<button class="btn primary" data-lib-openfile="' + esc(f.path) + '" data-lib-local="' + esc(f.local_path) + '" style="padding:4px 10px">' + ico("folder-open") + '打开文件</button>';
+    } else if (f.task_id) {
+      const st = f.task_status || "down";
+      if (st === "down") {
+        stCell = '<span class="st st-down">下载中 ' + (f.task_pct || 0).toFixed(0) + '%</span>';
+      } else if (st === "error") {
+        stCell = '<span class="st st-error">下载失败</span>';
+        act = '<button class="btn" data-lib-retry="' + esc(f.task_id) + '" title="从断点恢复下载" style="padding:4px 10px">' + ico("refresh") + '重新下载</button>';
+      } else if (st === "queued") {
+        stCell = '<span class="st st-queue">排队中</span>';
+      } else {
+        stCell = '<span class="st st-paused">已暂停</span>';
+      }
+    } else {
+      // 未下载 → 多源下载 (点一下就拉到本地)
+      stCell = '<span class="st st-none">—</span>';
+      act = '<button class="btn primary" data-lib-dl="' + esc(f.path) + '" style="padding:4px 10px">' + ico("download") + '多源下载</button>';
+    }
+    return '<tr><td><input type="checkbox" class="srv-chk" data-path="' + esc(f.path) + '"' + (srvSel.has(f.path) ? " checked" : "") + '></td>' +
+      '<td class="fname" title="' + esc(f.path) + '"><svg class="ic" style="color:var(--muted);margin-right:8px"><use href="#i-file"/></svg>' + esc(f.name) + '</td>' +
       '<td class="num">' + fmtSize(f.size) + '</td>' +
+      '<td>' + stCell + '</td>' +
       '<td class="num">' + esc(f.mod_time || "") + '</td>' +
       '<td><div class="rowbtns" style="justify-content:flex-end">' +
       tag +
-      '<button class="btn primary" data-lib-dl="' + esc(f.path) + '" style="padding:4px 10px">多源下载</button>' +
+      act +
+      '<button class="btn danger" data-lib-delsrv="' + esc(f.path) + '" style="padding:4px 10px">' + ico("trash") + '删除</button>' +
       '</div></td></tr>';
+    }).join("");
+  }
+
+  // 本地层渲染 (每行: 打开文件 + 删除 — 管理功能)
+  const ltb = $("#lib-local-body");
+  ltb.innerHTML = localShown.map(f => {
+    const key = f.local_path || f.path;
+    return '<tr><td><input type="checkbox" class="loc-chk" data-path="' + esc(key) + '"' + (locSel.has(key) ? " checked" : "") + '></td>' +
+    '<td class="fname" title="' + esc(key) + '"><svg class="ic" style="color:var(--muted);margin-right:8px"><use href="#i-file"/></svg>' + esc(f.name) + '</td>' +
+    '<td class="num">' + fmtSize(f.size) + '</td>' +
+    '<td class="num">' + esc(f.mod_time || "") + '</td>' +
+    '<td><div class="rowbtns" style="justify-content:flex-end">' +
+    '<button class="btn primary" data-lib-openfile="' + esc(f.path) + '" data-lib-local="' + esc(f.local_path) + '" style="padding:4px 10px">' + ico("folder-open") + '打开文件</button>' +
+    '<button class="btn danger" data-lib-delfile="' + esc(key) + '" style="padding:4px 10px">' + ico("trash") + '删除</button>' +
+    '</div></td></tr>';
   }).join("");
+
+  updateLibBatchUI();
+}
+
+// updateLibBatchUI: 批量删除按钮/全选框状态 (两组独立, v0.14.6)。
+function updateLibBatchUI() {
+  const lb = $("#loc-delbatch"), sb = $("#srv-delbatch");
+  if (lb) { lb.disabled = locSel.size === 0; lb.textContent = "删除所选" + (locSel.size ? " (" + locSel.size + ")" : ""); }
+  if (sb) { sb.disabled = srvSel.size === 0; sb.textContent = "删除所选" + (srvSel.size ? " (" + srvSel.size + ")" : ""); }
+  const ls = $("#loc-selall");
+  if (ls) {
+    const n = document.querySelectorAll(".loc-chk").length;
+    ls.checked = n > 0 && locSel.size >= n;
+    ls.indeterminate = locSel.size > 0 && locSel.size < n;
+  }
+  const ss = $("#srv-selall");
+  if (ss) {
+    const n = document.querySelectorAll(".srv-chk").length;
+    ss.checked = n > 0 && srvSel.size >= n;
+    ss.indeterminate = srvSel.size > 0 && srvSel.size < n;
+  }
 }
 
 // renderCrumbs: 目录面包屑 (下载根 / 子目录逐级)。
 function renderCrumbs(p) {
   const box = $("#lib-crumbs");
   if (!box) return;
+  box.hidden = !p; // 下载根时面包屑是废话 → 整条隐藏 (v0.15.0)
   const parts = p ? p.split("/").filter(Boolean) : [];
   let html = '<button class="crumb" data-lib-open="">下载根</button>';
   let acc = "";
@@ -182,6 +266,75 @@ function renderCrumbs(p) {
   });
   box.innerHTML = html;
 }
+
+// ---- 文件库批量勾选 + 删除 (两组独立, v0.14.6) ----
+// 确认弹窗 (服务器删除用): 提示连同集群所有节点一并删除
+let delCb = null;
+function askDeleteConfirm(msg, cb) {
+  $("#del-msg").textContent = msg;
+  delCb = cb;
+  $("#del-dlg").hidden = false;
+}
+$("#del-cancel").addEventListener("click", () => { $("#del-dlg").hidden = true; delCb = null; });
+$("#del-ok").addEventListener("click", () => { $("#del-dlg").hidden = true; const cb = delCb; delCb = null; if (cb) cb(); });
+
+// 勾选: 行复选框 / 全选框 (委托 change 事件)
+document.body.addEventListener("change", (e) => {
+  const t = e.target;
+  if (t.classList && t.classList.contains("loc-chk")) {
+    if (t.checked) locSel.add(t.dataset.path); else locSel.delete(t.dataset.path);
+    updateLibBatchUI();
+    return;
+  }
+  if (t.classList && t.classList.contains("srv-chk")) {
+    if (t.checked) srvSel.add(t.dataset.path); else srvSel.delete(t.dataset.path);
+    updateLibBatchUI();
+    return;
+  }
+  if (t.id === "loc-selall") {
+    document.querySelectorAll(".loc-chk").forEach(c => {
+      if (t.checked) locSel.add(c.dataset.path); else locSel.delete(c.dataset.path);
+      c.checked = t.checked;
+    });
+    updateLibBatchUI();
+    return;
+  }
+  if (t.id === "srv-selall") {
+    document.querySelectorAll(".srv-chk").forEach(c => {
+      if (t.checked) srvSel.add(c.dataset.path); else srvSel.delete(c.dataset.path);
+      c.checked = t.checked;
+    });
+    updateLibBatchUI();
+    return;
+  }
+});
+
+// 本地批量删除: 即点即删 (管理本机文件, 无需弹窗)
+$("#loc-delbatch").addEventListener("click", async () => {
+  if (!locSel.size) return;
+  const paths = Array.from(locSel);
+  const results = await Promise.allSettled(paths.map(p => App.DeleteLocalFile(p)));
+  const fail = results.filter(r => r.status === "rejected").length;
+  locSel.clear();
+  await refreshLibrary(libPath);
+  toast(fail ? `已删除 ${paths.length - fail} 个 · ${fail} 个失败` : `已删除 ${paths.length} 个本地文件`);
+});
+
+// 服务器批量删除: 弹窗确认 (连同集群所有节点)
+$("#srv-delbatch").addEventListener("click", () => {
+  if (!srvSel.size) return;
+  askDeleteConfirm(
+    `将从服务器删除所选的 ${srvSel.size} 个文件/目录。` +
+    `删除会连同集群所有节点上的副本一并移除，本地已下载的副本不受影响。`,
+    async () => {
+      const paths = Array.from(srvSel);
+      const results = await Promise.allSettled(paths.map(p => App.DeleteServerFile(p)));
+      const fail = results.filter(r => r.status === "rejected").length;
+      srvSel.clear();
+      await refreshLibrary(libPath);
+      toast(fail ? `已删除 ${paths.length - fail} 个 · ${fail} 个失败` : `已从服务器删除 ${paths.length} 个`);
+    });
+});
 
 document.body.addEventListener("click", async (e) => {
   const open = e.target.closest("[data-lib-open]");
@@ -197,6 +350,41 @@ document.body.addEventListener("click", async (e) => {
       showView("dl");
       await pollTasks();
     } catch (err) { toast("创建失败: " + err); }
+    return;
+  }
+  // 已下载文件: 打开文件 (v0.13.1); 失败任务: 重新下载 (v0.13.2, 断点续传恢复)
+  const openfile = e.target.closest("[data-lib-openfile]");
+  if (openfile) {
+    App.OpenPath(openfile.dataset.libLocal).then(() => toast("已打开文件")).catch(err => toast("打开失败: " + err));
+    return;
+  }
+  const retry = e.target.closest("[data-lib-retry]");
+  if (retry) {
+    App.ResumeTask(retry.dataset.libRetry);
+    toast("已恢复下载");
+    setTimeout(pollTasks, 300);
+    return;
+  }
+  // 删除 (两步确认: 首次点击变「确认删除」, 3 秒内再点执行)
+  const delfile = e.target.closest("[data-lib-delfile]");
+  if (delfile) {
+    // 本地删除: 点击即删 (管理本机文件)
+    App.DeleteLocalFile(delfile.dataset.libDelfile)
+      .then(() => { toast("本地文件已删除"); locSel.delete(delfile.dataset.libDelfile); refreshLibrary(libPath); })
+      .catch(err => { toast("删除失败: " + err); });
+    return;
+  }
+  const delsrv = e.target.closest("[data-lib-delsrv]");
+  if (delsrv) {
+    // 服务器删除: 弹窗确认 (连同集群所有节点)
+    const name = delsrv.dataset.libDelsrv.split("/").pop();
+    askDeleteConfirm(
+      `将从服务器删除「${name}」。删除会连同集群所有节点上的副本一并移除。`,
+      () => {
+        App.DeleteServerFile(delsrv.dataset.libDelsrv)
+          .then(() => { toast("已从服务器删除"); srvSel.delete(delsrv.dataset.libDelsrv); refreshLibrary(libPath); })
+          .catch(err => { toast("删除失败: " + err); });
+      });
     return;
   }
   const cp = e.target.closest("[data-copy]");
@@ -260,38 +448,135 @@ function taskRow(d) {
   } else {
     bar = `<div class="seg one" style="width:${pct.toFixed(2)}%"></div>`;
   }
-  const stat = d.status === "down" ? `${fmtSize(d.done)} / ${fmtSize(d.size)} · ${pct.toFixed(1)}%`
-    : d.status === "paused" ? `已暂停 · ${pct.toFixed(1)}%`
-    : d.status === "error" ? `失败 · ${pct.toFixed(1)}%`
-    : d.status === "queued" ? `排队中 · ${pct.toFixed(1)}%`
-    : "完成";
+  // IDM 式信息行 (v0.13.1): 已下载/总量 · 百分比 · 实时速度 · 剩余 · 已用
+  const etaTxt = (d.status === "down" && d.speed > 0 && d.size > d.done)
+    ? "剩余 " + fmtEta((d.size - d.done) / (d.speed * MB)) : "";
+  const usedTxt = (d.status === "down" && d.elapsed_sec > 0) ? "已用 " + fmtEta(d.elapsed_sec) : "";
+  const stat = d.status === "down"
+    ? `${fmtSize(d.done)} / ${fmtSize(d.size)} · ${pct.toFixed(1)}% · ${d.speed.toFixed(1)} MB/s` +
+      (etaTxt ? ` · ${etaTxt}` : "") + (usedTxt ? ` · ${usedTxt}` : "")
+    : d.status === "paused" ? `已暂停 · ${fmtSize(d.done)} / ${fmtSize(d.size)} · ${pct.toFixed(1)}%`
+    : d.status === "error" ? `${STATUS_LABEL.error} · ${fmtSize(d.done)} / ${fmtSize(d.size)} · ${pct.toFixed(1)}%`
+    : d.status === "queued" ? `排队中 · 第 ${d.queue_pos || "?"} 位`
+    : doneMark(d);
+  const orderBtns = d.status === "queued"
+    ? `<button class="ibtn" data-act="up" data-id="${d.id}" title="上移 (提前开始下载)">${ico("up")}</button>
+       <button class="ibtn" data-act="down" data-id="${d.id}" title="下移">${ico("down")}</button>`
+    : "";
   const btns = d.status === "down"
-    ? `<button class="ibtn" data-act="pause" data-id="${d.id}" title="暂停">❚❚</button>`
-    : `<button class="ibtn" data-act="resume" data-id="${d.id}" title="继续">▶</button>`;
+    ? `<button class="ibtn" data-act="pause" data-id="${d.id}" title="暂停">${ico("pause")}</button>`
+    : d.status === "done"
+      ? `<button class="ibtn" data-act="openfile" data-path="${esc(d.path)}" title="打开文件">${ico("folder-open")}</button>`
+      : d.status === "error"
+        ? `<button class="ibtn" data-act="resume" data-id="${d.id}" title="重新下载 (断点续传恢复)">${ico("refresh")}</button>`
+        : `<button class="ibtn" data-act="resume" data-id="${d.id}" title="继续">${ico("play")}</button>`;
   const errLine = d.status === "error" ? `<div class="contrib" style="color:var(--danger)">${esc(d.error || "")} · 点继续重试</div>` : "";
   const contrib = stats.length
     ? stats.map((p, i) => `<span><span class="sw ${srcColor(i)}"></span>${esc(p.label)} <b>${fmtSize(p.bytes)}</b> · ${p.segs} 段</span>`).join("") +
-      (d.status === "down" ? `<span>${d.conns} 连接 · ${d.speed.toFixed(1)} MB/s</span>` : "")
-    : `<span>${(d.sources || []).length || 1} 源 · ${d.status === "down" ? d.conns + " 连接 · " + d.speed.toFixed(1) + " MB/s" : ""}</span>`;
+      (d.status === "down" ? `<span>${d.conns} 连接 · 平均 ${(d.avg_speed || d.speed).toFixed(1)} MB/s</span>` : "")
+    : `<span>${(d.sources || []).length || 1} 源 · ${d.status === "down" ? d.conns + " 连接 · 平均 " + (d.avg_speed || d.speed).toFixed(1) + " MB/s" : ""}</span>`;
   return `<div class="card drow" data-open="${d.id}">
     <div class="top"><span class="proto">${esc(d.proto)}</span>
     <span class="fname" title="${esc(d.name)}">${esc(d.name)}</span>
     <span class="size">${stat}</span>
-    <div class="rowbtns">${btns}<button class="ibtn" data-act="remove" data-id="${d.id}" title="移除">✕</button></div></div>
+    <div class="rowbtns">${orderBtns}${btns}<button class="ibtn" data-act="remove" data-id="${d.id}" title="移除">${ico("x")}</button></div></div>
     <div class="bar">${bar}</div>
     <div class="contrib">${contrib}<span style="margin-left:auto;color:var(--brand)">详情 ›</span></div>${errLine}</div>`;
 }
 
+// doneMark: 完成态标签 (附 SHA-256 校验徽标 — IDM 式的"下完就验")。
+function doneMark(d) {
+  let s = STATUS_LABEL.done;
+  if (d.hashing) s += " · 校验中…";
+  else if (d.verify === "ok") s += " · ✓ 已校验";
+  else if (d.verify === "mismatch") s += " · ⚠ 校验不符";
+  return s;
+}
+
+// ---- 多选 (Ctrl/Shift+点击) 与右键菜单 (v0.12) ----
+const selectedIds = new Set();
+let selAnchor = null; // Shift 范围选择的锚点
+
+function applyTaskSelection() {
+  $$("#dl-list .drow").forEach(el => el.classList.toggle("sel", selectedIds.has(el.dataset.open)));
+}
+function clearTaskSelection() { selectedIds.clear(); selAnchor = null; applyTaskSelection(); }
+
+function hideCtxMenu() { const m = $("#ctx-menu"); if (m) m.hidden = true; }
+document.addEventListener("click", (e) => { if (!e.target.closest("#ctx-menu")) hideCtxMenu(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideCtxMenu(); });
+if (typeof window.addEventListener === "function") window.addEventListener("blur", hideCtxMenu);
+
+// 多选过滤后的可见列表 (Shift 范围选择按可见顺序)
+function visibleTasks() {
+  return tasks.filter(t => {
+    if (dlFilter !== "all" && t.status !== dlFilter) return false;
+    if (dlQuery && !(t.name || "").toLowerCase().includes(dlQuery)) return false;
+    return true;
+  });
+}
+
+function buildCtxMenu(sel) {
+  const items = [];
+  const sts = sel.map(id => tasks.find(t => t.id === id)).filter(Boolean);
+  const hasDown = sts.some(t => t.status === "down");
+  const hasPausable = sts.some(t => t.status === "paused" || t.status === "error");
+  const first = sts[0];
+  if (hasDown) items.push({ ico: "pause", label: "暂停", act: () => sts.forEach(t => t.status === "down" && App.PauseTask(t.id)) });
+  if (hasPausable) items.push({ ico: "play", label: "继续", act: () => sts.forEach(t => (t.status === "paused" || t.status === "error") && App.ResumeTask(t.id)) });
+  if (first) {
+    const dir = (first.path || "").replace(/[\\/][^\\/]*$/, "");
+    items.push({ ico: "folder-open", label: "打开所在目录", act: () => App.OpenDir(dir).catch(err => toast("打开目录失败: " + err)) });
+    const urls = (first.source_urls || []).filter(Boolean);
+    if (urls.length) items.push({ ico: "link", label: urls.length > 1 ? `复制链接 (${urls.length})` : "复制下载链接", act: () => copyText(urls.join("\n")) });
+    if (first.sha256) items.push({ ico: "copy", label: "复制 SHA-256", act: () => copyText(first.sha256) });
+  }
+  items.push({ sep: true });
+  items.push({ ico: "trash", label: sel.length > 1 ? `移除 (${sel.length})` : "移除任务", danger: true, act: () => { sts.forEach(t => App.RemoveTask(t.id)); toast("已移除任务"); } });
+  return items;
+}
+
+function showCtxMenu(x, y, sel) {
+  if (!sel.length) return;
+  const m = $("#ctx-menu");
+  const acts = buildCtxMenu(sel);
+  m.innerHTML = acts.map((it, i) => it.sep
+    ? '<div class="ctx-sep"></div>'
+    : `<button class="ctx-item${it.danger ? " danger" : ""}" data-i="${i}">${ico(it.ico)}${esc(it.label)}</button>`).join("");
+  m.querySelectorAll(".ctx-item").forEach(btn => btn.addEventListener("click", () => {
+    const it = acts[+btn.dataset.i];
+    hideCtxMenu();
+    if (it && it.act) { it.act(); pollTasks(); }
+  }));
+  m.hidden = false;
+  // 贴边: 别溢出视口
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.min(x, window.innerWidth - r.width - 8) + "px";
+  m.style.top = Math.min(y, window.innerHeight - r.height - 8) + "px";
+}
+
+// 空态插图 (线稿: 下载箭头入托盘 + 氛围点)
+const EMPTY_ART = '<svg class="emptyart" viewBox="0 0 130 100" fill="none" stroke="var(--muted)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<rect x="32" y="64" width="66" height="13" rx="6.5" opacity=".55"/>' +
+  '<path d="M65 14v34" opacity=".85"/><path d="m51 34 14 14 14-14" opacity=".85"/>' +
+  '<circle cx="106" cy="22" r="4" opacity=".3"/><circle cx="20" cy="32" r="6" opacity=".25"/><circle cx="100" cy="48" r="3" opacity=".4"/></svg>';
+
 function renderList() {
   const el = $("#dl-list");
+  const shown = visibleTasks();
   if (!tasks.length) {
-    el.innerHTML = session.mode === "cluster"
-      ? '<div class="card empty">暂无下载任务 · 从文件库点「多源下载」开始</div>'
-      : '<div class="card empty">暂无下载任务 · 点右上「新建任务」粘贴直链开始</div>';
-  } else { el.innerHTML = tasks.map(taskRow).join(""); }
+    el.innerHTML = '<div class="card"><div class="emptywrap">' + EMPTY_ART +
+      '<div class="emptytitle">还没有下载任务</div><div class="emptyhint">' +
+      (session.mode === "cluster" ? "从左侧文件库点「多源下载」, 或点右上「新建任务」粘贴直链" : "点右上「新建任务」粘贴直链, 也可直接复制链接让剪贴板帮你填") +
+      '</div></div></div>';
+  } else if (!shown.length) {
+    el.innerHTML = '<div class="card empty">没有符合筛选条件的任务</div>';
+  } else { el.innerHTML = shown.map(taskRow).join(""); }
+  $$("#dl-list .drow").forEach(el => el.classList.toggle("sel", selectedIds.has(el.dataset.open)));
   $("#nav-dl-cnt").textContent = tasks.filter(t => t.status !== "done").length;
   const sp = tasks.filter(t => t.status === "down").reduce((a, t) => a + t.speed, 0);
   $("#gs-text").textContent = sp.toFixed(1) + " MB/s";
+  $("#global-speed").classList.toggle("live", sp > 0);
 }
 
 // ---- 任务详情 ----
@@ -332,61 +617,47 @@ function renderDetail() {
       : '<span class="badge-on"><span class="dot ok-dot"></span>供流中</span>';
 
   if (curTab === "ov") {
-    let bar = "";
-    if (multi && stats.length) {
-      bar = stats.map((p, i) => {
-        const w = d.done > 0 ? (p.bytes / d.done) * pct : 0;
-        return `<div class="seg ${srcColor(i)}" style="width:${w.toFixed(2)}%"></div>`;
-      }).join("");
-    } else {
-      bar = `<div class="seg one" style="width:${pct.toFixed(2)}%"></div>`;
-    }
+    // 大进度条: 速度/百分比居中显示 (IDM 式), 来源行带健康度, 状态行收拢剩余/已用/平均
+    const speedTxt = d.status === "down" ? ` · ${d.speed.toFixed(1)} MB/s` : "";
+    const stRow = d.status === "down"
+      ? `<span>剩余 <b>${d.speed > 0 ? fmtEta((d.size - d.done) / (d.speed * MB)) : "--"}</b></span>
+         <span>已用 <b>${d.elapsed_sec > 0 ? fmtEta(d.elapsed_sec) : "--"}</b></span>
+         <span>平均 <b>${d.avg_speed > 0 ? d.avg_speed.toFixed(1) + " MB/s" : "--"}</b></span>
+         <span>${d.conns} 连接</span>`
+      : d.status === "done"
+      ? `<span>下载完成 · 用时与平均速度见下载历史</span>`
+      : "";
+    const srcRows = stats.length
+      ? stats.map((p, i) => {
+          const w = d.done > 0 ? (p.bytes / d.done) * pct : 0;
+          const health = p.down ? '<span style="color:var(--danger)">已停用</span>'
+            : p.fails > 0 ? '<span style="color:var(--warn)">降级中</span>' : "";
+          return `<div class="srcrow"><span class="sw ${srcColor(i)}"></span><b>${esc(p.label)}</b>
+            <span>${fmtSize(p.bytes)} · ${p.segs} 段</span>${health}
+            <span style="margin-left:auto;width:160px"><div class="bar" style="height:5px"><div class="seg ${srcColor(i)}" style="width:${(p.bytes / Math.max(1, d.done) * 100).toFixed(1)}%"></div></div></span></div>`;
+        }).join("")
+      : `<div class="srcrow"><span class="sw one"></span><span>${srcLabels.length || 1} 源</span></div>`;
     $("#dt-ov").innerHTML = `<div class="card">
-      <div class="bar" style="height:10px">${bar}</div>
-      <div class="contrib" style="margin-top:9px">
-        ${stats.length
-          ? stats.map((p, i) => `<span><span class="sw ${srcColor(i)}"></span>${esc(p.label)} <b>${fmtSize(p.bytes)}</b></span>`).join("")
-          : `<span>${srcLabels.length || 1} 源</span>`}
-        <span style="margin-left:auto"><b>${pct.toFixed(1)}%</b> · ${fmtSize(d.done)} / ${fmtSize(d.size)}</span></div></div>
+      <div class="pbar-lg${pct < 25 ? " pct-low" : ""}">
+        <div class="pfill-lg" style="width:${pct.toFixed(1)}%"></div>
+        <div class="pbar-text">${d.status === "down" ? `${d.speed.toFixed(1)} <small>MB/s</small> · ` : ""}${pct.toFixed(1)}%${d.status !== "down" && d.status !== "queued" ? " · " + (STATUS_LABEL[d.status] || "") : ""}</div>
+      </div>
+      ${stRow ? `<div class="strow">${stRow}</div>` : ""}
+      <div class="srcrows" style="margin-top:10px">${srcRows}</div>
+      <div class="contrib" style="margin-top:8px"><span>${fmtSize(d.done)} / ${fmtSize(d.size)}</span></div>
+      </div>
       <div class="card"><div class="kvgrid">
         <div class="kv"><span class="k">类型</span><span>${esc(d.proto)}</span></div>
-        <div class="kv"><span class="k">状态</span><span>${d.status === "down" ? "下载中 · " + d.conns + " 连接" : esc(d.status)}</span></div>
-        <div class="kv"><span class="k">速度</span><span>${d.speed.toFixed(1)} MB/s</span></div>
-        <div class="kv"><span class="k">剩余时间</span><span>${d.status === "down" && d.speed > 0 ? fmtEta((d.size - d.done) / (d.speed * MB)) : "--"}</span></div>
+        <div class="kv"><span class="k">状态</span><span>${d.status === "down" ? "下载中 · " + d.conns + " 连接" : d.status === "queued" ? "排队中 · 第 " + (d.queue_pos || "?") + " 位" : (STATUS_LABEL[d.status] || esc(d.status))}</span></div>
         <div class="kv"><span class="k">来源数</span><span>${srcLabels.length || 1}</span></div>
-        <div class="kv"><span class="k">保存位置</span><span style="user-select:text">${esc(d.path)} <button class="btn" data-act="opendir" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">打开目录</button></span></div>
+        <div class="kv"><span class="k">保存位置</span><span style="user-select:text;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(d.path)}">${esc(d.path)} <button class="btn" data-act="opendir" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">打开目录</button>${d.status === "done" ? ` <button class="btn" data-act="openfile" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">打开文件</button>` : ""}</span></div>
         <div class="kv"><span class="k">创建时间</span><span>${esc(d.created)}</span></div>
+        <div class="kv"><span class="k">SHA-256</span><span>${shaCell(d)}</span></div>
       </div></div>
       ${d.error ? `<div class="card" style="color:var(--danger)">${esc(d.error)}</div>` : ""}`;
   }
   $("#dt-ov").hidden = curTab !== "ov";
 
-  if (curTab === "nodes") {
-    // 页签 = 「来源」— 单源用简洁卡片; 多源用表格 (逐源贡献 + 健康度)
-    const used = srcStats.filter(p => p.bytes > 0 || p.segs > 0);
-    if (srcLabels.length <= 1) {
-      $("#dt-nodes").innerHTML = `<div class="card">
-        <div class="kv"><span class="k">下载来源</span><span>${esc(used.length ? used.map(p => p.label).join(", ") : (srcLabels[0] || d.source || "—"))}</span></div>
-        <div class="kv"><span class="k">来源数</span><span>${srcLabels.length || 1}</span></div>
-        <div class="kv"><span class="k">已拉取</span><span>${fmtSize(d.done)} / ${fmtSize(d.size)}</span></div>
-      </div>
-      <div class="contrib" style="margin-top:10px"><span>单源 · ${d.conns} 连接分段</span></div>`;
-    } else {
-      const rows = srcStats.map((p, i) => `<tr>
-      <td><b>${esc(p.label)}</b></td>
-      <td>${p.discovered ? "302 调度节点" : "并发来源"}</td>
-      <td class="num">${p.segs}</td>
-      <td class="num">${srcSpeedOf(p, d)} MB/s</td>
-      <td class="num">${fmtSize(p.bytes)}</td>
-      <td style="width:180px"><div class="bar" style="height:6px"><div class="seg ${srcColor(i)}" style="width:${(p.bytes / Math.max(1, d.done) * 100).toFixed(1)}%"></div></div></td>
-      <td>${healthCell(p)}</td></tr>`).join("");
-      $("#dt-nodes").innerHTML = `<div class="card pad0"><table class="tbl">
-      <thead><tr><th>来源</th><th>类型</th><th class="num">分段</th><th class="num">速度</th><th class="num">已拉取</th><th style="width:180px">贡献占比</th><th>状态</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="7" class="empty">尚未开始下载, 暂无供流来源</td></tr>'}</tbody></table></div>
-      <div class="contrib" style="margin-top:10px"><span>调度策略: 分段按来源轮转分配 · 每源提供字节最少优先 · 单源故障自动切换</span></div>`;
-    }
-  }
-  $("#dt-nodes").hidden = curTab !== "nodes";
 
   if (curTab === "blocks") {
     const totalBlocks = d.chunks.length;
@@ -430,6 +701,19 @@ function renderDetail() {
   $("#dt-links").hidden = curTab !== "links";
 }
 
+// shaCell: 任务详情里的 SHA-256 单元格 (校验中 / 指纹+复制 / 校验结论)。
+function shaCell(d) {
+  if (d.hashing) return '<span style="color:var(--muted)">校验中…</span>';
+  if (!d.sha256) return '<span style="color:var(--muted)">—</span>';
+  const badge = d.verify === "ok"
+    ? ' <span style="color:var(--ok)">✓ 通过</span>'
+    : d.verify === "mismatch"
+      ? ' <span style="color:var(--danger)">✗ 与预期不符</span>'
+      : "";
+  return `<code style="user-select:text;font-size:11px" title="${esc(d.sha256)}">${esc(d.sha256.slice(0, 16))}…</code> ` +
+    `<button class="btn" data-copy="${esc(d.sha256)}" style="padding:2px 8px;font-size:11px">复制</button>${badge}`;
+}
+
 // ---- 新建任务对话框 ----
 function openDlg() {
   $("#new-dlg").hidden = false;
@@ -444,7 +728,7 @@ $("#dlg-urls").addEventListener("input", function () {
   if (!v) { badge.textContent = "自动识别: 粘贴链接后检测"; return; }
   if (v.startsWith("magnet:")) badge.textContent = "自动识别: BT / 磁力";
   else if (v.startsWith("ftp://") || v.startsWith("sftp://")) badge.textContent = "自动识别: FTP / SFTP";
-  else if (v.startsWith("http")) badge.textContent = "自动识别: HTTP 分段下载";
+  else if (v.startsWith("http")) badge.textContent = "自动识别: 直链下载";
   else badge.textContent = "无法识别的协议";
 });
 $("#dlg-ok").addEventListener("click", async () => {
@@ -454,29 +738,244 @@ $("#dlg-ok").addEventListener("click", async () => {
   const bad = lines.filter(u => !u.startsWith("http"));
   if (bad.length) { toast("仅支持 http(s) 链接 (BT/FTP 规划中)"); return; }
   try {
-    if (lines.length === 1) {
-      await App.StartURL(lines[0], saveDir, 8);
-      toast("任务已创建 · 分段下载已开始");
-    } else {
+    // 下载前确认 (v0.12): 先探测文件名/大小, 确认后再开始 (设置可关)
+    if (await App.ConfirmDownload()) {
+      $("#new-dlg").hidden = true;
+      await openConfirm(lines);
+      return;
+    }
+    await startFromDlg(lines);
+  } catch (err) { toast("创建失败: " + err); }
+});
+
+async function startFromDlg(lines) {
+  if (lines.length === 1) {
+    await App.StartURL(lines[0], saveDir, 8);
+    toast("任务已创建 · 分段下载已开始");
+  } else {
+    const sources = lines.map(u => {
+      let host = u;
+      try { host = new URL(u).host; } catch (e) {}
+      return { url: u, label: host, kind: "url" };
+    });
+    // 任务名取第一条 URL 的文件名 (无扩展名会丢上下文; 取不到再回退)
+    let name = "多源任务";
+    try {
+      const b = decodeURIComponent((new URL(lines[0]).pathname.split("/").pop() || ""));
+      if (b) name = b;
+    } catch (e) {}
+    await App.StartMultiTask(name, sources, saveDir, 8);
+    toast("任务已创建 · " + sources.length + " 源并发下载");
+  }
+  $("#new-dlg").hidden = true;
+  showView("dl");
+  await pollTasks();
+}
+
+// ---- 下载前确认对话框 (v0.12): 探测 → 文件名/目录/连接数/冲突策略 可改 ----
+let confirmCtx = null; // { url, lines }
+
+async function openConfirm(lines) {
+  confirmCtx = { url: lines[0], lines };
+  $("#cf-warn").textContent = "";
+  $("#cf-ok").disabled = true;
+  $("#cf-size").textContent = "探测中…";
+  $("#cf-range").textContent = "—";
+  $("#cf-name").value = "";
+  $("#cf-dir").textContent = saveDir || defaultDir || "—";
+  $("#confirm-dlg").hidden = false;
+  try {
+    const p = await App.ProbeURL(lines[0]);
+    if (!confirmCtx) return; // 用户已取消
+    $("#cf-name").value = p.name;
+    $("#cf-size").textContent = p.size > 0 ? fmtSize(p.size) : "大小未知";
+    $("#cf-range").textContent = p.range_ok ? "支持分段" : "不支持分段 · 单流";
+    let warn = "";
+    if (p.size > 0 && p.free >= 0 && p.free < p.size) {
+      warn = `磁盘空间不足: 需要 ${fmtSize(p.size)}, 目标盘仅剩 ${fmtSize(p.free)}`;
+    }
+    $("#cf-warn").textContent = warn;
+    $("#cf-ok").disabled = warn !== "";
+  } catch (err) {
+    if (!confirmCtx) return;
+    $("#cf-size").textContent = "探测失败";
+    $("#cf-warn").textContent = String(err).replace(/^错误: /, "") + " — 仍可尝试开始";
+    $("#cf-ok").disabled = false;
+  }
+}
+$("#cf-cancel").addEventListener("click", () => { confirmCtx = null; $("#confirm-dlg").hidden = true; });
+$("#cf-ok").addEventListener("click", async () => {
+  if (!confirmCtx) return;
+  const name = $("#cf-name").value.trim();
+  const conns = parseInt($("#cf-conns").value, 10) || 8;
+  const policy = $("#cf-policy").value;
+  const lines = confirmCtx.lines;
+  const url = confirmCtx.url;
+  confirmCtx = null;
+  try {
+    if (lines.length > 1) {
       const sources = lines.map(u => {
         let host = u;
         try { host = new URL(u).host; } catch (e) {}
         return { url: u, label: host, kind: "url" };
       });
-      // 任务名取第一条 URL 的文件名 (无扩展名会丢上下文; 取不到再回退)
-      let name = "多源任务";
-      try {
-        const b = decodeURIComponent((new URL(lines[0]).pathname.split("/").pop() || ""));
-        if (b) name = b;
-      } catch (e) {}
-      await App.StartMultiTask(name, sources, saveDir, 8);
+      await App.StartMultiTask(name || "多源任务", sources, saveDir, conns);
       toast("任务已创建 · " + sources.length + " 源并发下载");
+    } else {
+      await App.StartURLAs(url, name, saveDir, conns, policy);
+      toast("任务已创建 · 分段下载已开始");
     }
-    $("#new-dlg").hidden = true;
+    $("#confirm-dlg").hidden = true;
     showView("dl");
     await pollTasks();
   } catch (err) { toast("创建失败: " + err); }
 });
+$("#cf-chgdir").addEventListener("click", pickDir);
+
+// ---- 关闭询问对话框 (Windows 惯例: 首次询问 + 不再询问) ----
+// 后端 OnBeforeClose 拦下首次关闭并 emit close-requested (带正在下载数)。
+window.runtime?.EventsOn?.("close-requested", (data) => {
+  const active = data && data.active ? data.active : 0;
+  $("#close-warn").hidden = !active;
+  $("#close-warn-text").textContent = `有 ${active} 个任务正在下载/排队 — 放到托盘可让下载继续`;
+  $("#close-dlg").hidden = false;
+});
+$("#close-tray").addEventListener("click", () => resolveClose("tray"));
+$("#close-exit").addEventListener("click", () => resolveClose("exit"));
+async function resolveClose(action) {
+  const remember = $("#close-remember").checked;
+  $("#close-dlg").hidden = true;
+  try { await App.ResolveClose(action, remember); } catch (e) {}
+  if (action === "tray") toast("已缩到托盘 · 下载继续 · 点托盘图标唤回");
+}
+
+// ---- 批量导入 (IDM: 每行一条 = 一个独立任务) + 剪贴板监视 ----
+function openBatch(prefill) {
+  $("#batch-title").textContent = prefill ? "检测到剪贴板链接" : "批量导入下载";
+  $("#batch-urls").value = prefill ? prefill.join("\n") : "";
+  updateBatchCount();
+  $("#batch-dlg").hidden = false;
+}
+$("#btn-batch").addEventListener("click", () => openBatch(null));
+$("#batch-urls").addEventListener("input", updateBatchCount);
+function batchURLs() {
+  return $("#batch-urls").value.split(/\n/).map(s => s.trim()).filter(s => /^https?:\/\//.test(s));
+}
+function updateBatchCount() {
+  const n = batchURLs().length;
+  $("#batch-count").textContent = n + " 条";
+}
+$("#batch-cancel").addEventListener("click", () => { $("#batch-dlg").hidden = true; });
+$("#batch-ok").addEventListener("click", async () => {
+  const urls = batchURLs();
+  if (!urls.length) { toast("请先粘贴下载链接 (http/https)"); return; }
+  try {
+    const results = await App.StartURLBatch(urls, saveDir, 8);
+    const fail = results.filter(r => r.err);
+    toast("已创建 " + (results.length - fail.length) + " 个任务" + (fail.length ? " · " + fail.length + " 个失败" : ""));
+    if ($("#batch-auto").checked) {
+      try { await App.SetClipboardAuto(true); } catch (e) {}
+    }
+    $("#batch-dlg").hidden = true;
+    showView("dl");
+    await pollTasks();
+  } catch (err) { toast("批量导入失败: " + err); }
+});
+// 剪贴板监视: 后端检测到新链接 → 单条走确认框 (开确认时), 多条走批量
+window.runtime?.EventsOn?.("clipboard:urls", async (urls) => {
+  if (!Array.isArray(urls) || !urls.length) return;
+  if (urls.length === 1) {
+    try {
+      if (await App.ConfirmDownload()) { await openConfirm(urls); return; }
+    } catch (e) {}
+  }
+  openBatch(urls);
+});
+window.runtime?.EventsOn?.("clipboard:auto-added", (urls) => {
+  toast("已从剪贴板添加 " + (Array.isArray(urls) ? urls.length : 1) + " 个任务");
+  pollTasks();
+});
+// 全部完成 + 设置了关机 → 提示 60 秒缓冲
+window.runtime?.EventsOn?.("all-done:shutdown", () => {
+  notify("即将关机", "全部下载完成, 60 秒后关机 (运行 shutdown /a 可取消)");
+});
+
+// ---- 全局暂停/继续 (工具栏, 与托盘菜单同源) ----
+$("#btn-pauseall").addEventListener("click", async () => {
+  App.PauseAllTasks();
+  await pollTasks();
+  toast("已暂停全部任务");
+});
+
+// ---- 集群页 (v0.14): 服务器卡片 + 集群统计 + 节点状态 ----
+let clusterBusy = false;
+async function refreshCluster() {
+  if (session.mode !== "cluster" || clusterBusy) return;
+  clusterBusy = true;
+  $("#cluster-sub").textContent = "加载中…";
+  try {
+    const [status, nodes, cards] = await Promise.all([
+      App.ClusterStatus(), App.ClusterNodes(), App.ServerCards()
+    ]);
+    renderCluster(status, nodes, cards);
+  } catch (err) {
+    $("#cluster-sub").textContent = "加载失败: " + err;
+  }
+  clusterBusy = false;
+}
+
+function renderCluster(status, nodes, cards) {
+  const online = status.enabled ? status.online_nodes : nodes.filter(n => n.status === "online").length;
+  const total = status.enabled ? status.total_nodes : nodes.length;
+  $("#cluster-sub").textContent = cards.length + " 台服务器 · " + online + "/" + total + " 节点在线";
+  // 统计行
+  const stats = [];
+  stats.push(["在线节点", status.enabled ? online + " / " + total : online + " / " + nodes.length]);
+  if (status.disk_total > 0) stats.push(["磁盘剩余", fmtSize(status.disk_free) + " / " + fmtSize(status.disk_total)]);
+  if (status.version) stats.push(["服务端版本", status.version]);
+  const diskSum = nodes.reduce((a, n) => a + (n.disk_total || 0), 0);
+  if (status.disk_total <= 0 && diskSum > 0) stats.push(["节点磁盘合计", fmtSize(diskSum)]);
+  $("#cluster-stats").innerHTML = stats.map(([k, v]) =>
+    `<div class="clu-stat"><div class="k">${esc(k)}</div><div class="v">${esc(String(v))}</div></div>`).join("");
+  // 降级警告
+  const deg = $("#cluster-degraded");
+  if (status.enabled && status.degraded) {
+    deg.hidden = false;
+    deg.innerHTML = "⚠ 集群降级: " + esc(status.degraded_reason || "部分节点离线");
+  } else { deg.hidden = true; }
+  // 服务器卡片
+  $("#srv-cards").innerHTML = cards.length ? cards.map(c => {
+    const display = c.nickname || c.username || "—";
+    const avatar = c.avatar_url
+      ? `<img class="srv-ava" src="${esc(c.avatar_url)}" alt="" onerror="this.outerHTML='<div class=&quot;srv-ava srv-ava-fallback&quot;>${esc(display.charAt(0).toUpperCase())}</div>'">`
+      : `<div class="srv-ava srv-ava-fallback">${esc(display.charAt(0).toUpperCase())}</div>`;
+    return `<div class="srv-card">${avatar}
+      <div class="srv-info">
+        <div class="srv-name">${esc(display)}${c.ok ? ' <span class="dot ok-dot"></span>' : ' <span class="dot" style="background:var(--warn)"></span>'}</div>
+        <div class="srv-meta">${esc(c.base)}</div>
+        <div class="srv-meta">${c.version ? "服务端 " + esc(c.version) : "版本未知"} · 账号 ${esc(c.username)}</div>
+      </div></div>`;
+  }).join("") : '<div class="card empty">未连接服务器 — 去设置页添加</div>';
+  // 节点卡片
+  $("#node-cards").innerHTML = nodes.length ? nodes.map(n => {
+    const online = n.status === "online";
+    const cls = online ? "" : " node-offline";
+    const disk = (n.disk_total > 0)
+      ? `<div class="diskbar"><div class="fill ${n.disk_pct > 90 ? "hot" : n.disk_pct > 75 ? "warn" : ""}" style="width:${Math.min(100, n.disk_pct).toFixed(0)}%"></div></div>
+         <div class="node-kv"><span>磁盘 ${fmtSize(n.disk_used)} / ${fmtSize(n.disk_total)} (${n.disk_pct.toFixed(0)}%)</span></div>`
+      : "";
+    const ping = n.ping_ms > 0 ? n.ping_ms + " ms" : "—";
+    const tags = [n.is_local ? "本机" : "", n.region || "", n.mode && n.mode !== "both" ? (n.mode === "upload_only" ? "仅上传" : n.mode === "download_only" ? "仅下载" : n.mode) : ""]
+      .filter(Boolean).map(t => `<span class="pill" style="padding:1px 8px">${esc(t)}</span>`).join(" ");
+    return `<div class="node-card${cls}">
+      <div class="node-head"><span class="dot ${online ? "ok-dot" : ""}" style="${online ? "" : "background:var(--danger)"}"></span>
+        <span class="node-name">${esc(n.name || n.addr)}</span>${tags ? "<span>" + tags + "</span>" : ""}</div>
+      <div class="node-kv"><span>${esc(n.addr)}</span><span>延迟 ${ping}</span><span>负载 ${n.load}</span></div>
+      ${disk}</div>`;
+  }).join("") : '<div class="card empty">集群未启用或没有节点</div>';
+}
+$("#btn-cluster-files").addEventListener("click", () => { showView("lib"); refreshLibrary(libPath); });
+$("#cluster-refresh").addEventListener("click", () => refreshCluster());
 
 // ---- 下载目录 ----
 function renderSaveDir() {
@@ -498,6 +997,236 @@ async function pickDir() {
 }
 $("#btn-chgdir").addEventListener("click", pickDir);
 $("#dlg-chgdir").addEventListener("click", pickDir);
+
+// ---- 外观: 主题 + 背景图 (v0.11.0; v0.13 毛玻璃令牌适配) ----
+// 主题: default/light/black 走 CSS 变量块; custom 用 JS 由 RGB 派生整套
+// 配色 (文字深浅随背景亮度自动翻转), 不依赖 color-mix 等新特性。
+const THEME_VARS = ["--bg", "--surface", "--surface-2", "--surface-3",
+  "--surface-base", "--surface-2-base", "--surface-3-base",
+  "--glass-bg", "--glass-border", "--panel-solid",
+  "--border", "--text", "--text-2", "--muted", "--track"];
+
+function applyTheme(mode, rgbStr) {
+  const root = document.documentElement;
+  // 清 html 与 body 两处的内联变量 (图片取色配色内联在 body 上)
+  THEME_VARS.forEach(v => { root.style.removeProperty(v); document.body.style.removeProperty(v); });
+  mode = mode || "default";
+  curTheme = mode; curThemeRGB = rgbStr || "";
+  document.body.dataset.theme = mode;
+  if (mode === "custom") {
+    const parts = (rgbStr || "").split(",").map(s => parseInt(s, 10));
+    if (parts.length === 3 && parts.every(n => Number.isFinite(n) && n >= 0 && n <= 255)) {
+      applyCustomRGB(parts[0], parts[1], parts[2]);
+    }
+  }
+  // 背景图活跃时, 图片取色的反差配色最后落地 (文字可读性 > 主题配色)
+  if (document.body.classList.contains("has-bg") && lastImgPal) {
+    applyImagePalette(lastImgPal);
+  }
+  const swatch = $("#rgb-swatch");
+  if (swatch) {
+    const r = $("#rgb-r"), g = $("#rgb-g"), b = $("#rgb-b");
+    swatch.style.background = `rgb(${+r.value || 0},${+g.value || 0},${+b.value || 0})`;
+  }
+}
+
+// ---- 背景图取色反差适配 (v0.14.7) ----
+// 图片由 Go 侧转 base64 内联, 这里用 canvas 像素采样算平均色 → 派生整套
+// 反差配色 (暗图配浅字/亮图配深字), 全内嵌无外部依赖。
+let lastImgPal = null;   // 当前背景图的分析结果 {r,g,b}
+let curTheme = "default", curThemeRGB = "";
+
+function analyzeImage(dataURL, cb) {
+  const img = new Image();
+  img.onload = () => {
+    try {
+      const n = 48;
+      const c = document.createElement("canvas");
+      c.width = n; c.height = n;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(img, 0, 0, n, n);
+      const d = ctx.getImageData(0, 0, n, n).data;
+      let r = 0, g = 0, b = 0, count = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 3] < 16) continue;
+        r += d[i]; g += d[i + 1]; b += d[i + 2]; count++;
+      }
+      cb(count ? { r: Math.round(r / count), g: Math.round(g / count), b: Math.round(b / count) } : null);
+    } catch (e) { cb(null); }
+  };
+  img.onerror = () => cb(null);
+  img.src = dataURL;
+}
+
+function recDimFromPal(p) {
+  // 推荐暗化: 按图片平均亮度给个起点 (用户随时可调)
+  const lum = (0.2126 * p.r + 0.7152 * p.g + 0.0722 * p.b) / 255;
+  if (lum > 0.62) return 30;
+  if (lum < 0.35) return 35;
+  return 45;
+}
+
+// applyImagePalette: 把图片平均色派生的反差配色内联到 <body> ——
+// applyImagePalette: 背景图亮度 → 面板不透明度自适应 (v0.14.9)。
+// 文字颜色永远跟主题走 (浅色主题=白面板深字, 暗色主题=暗面板浅字) ——
+// 按图片均色派生文字在"中间亮度/明暗混合"的图上必然翻车 (实测)。
+// 这里只调面板的 alpha: 合成亮度 = α*面板基色 + (1-α)*压暗后的壁纸亮度,
+// 解出让合成亮度落进主题文字可读区间的最小 α, 壁纸在安全范围内尽量透出。
+function applyImagePalette(p) {
+  const cs = getComputedStyle(document.body);
+  const m = (cs.getPropertyValue("--surface-base") || "").match(/rgba?\(([^)]+)\)/);
+  let br = 255, bg = 255, bb = 255;
+  if (m) {
+    const parts = m[1].split(",").map(s => parseFloat(s));
+    if (parts.length >= 3) { br = parts[0]; bg = parts[1]; bb = parts[2]; }
+  }
+  const baseLum = 0.2126 * br + 0.7152 * bg + 0.0722 * bb;
+  const imgLum = 0.2126 * p.r + 0.7152 * p.g + 0.0722 * p.b;
+  const eff = imgLum * (1 - curDim / 100); // 暗化层压过后的壁纸亮度
+  let a;
+  if (baseLum > 128) {
+    // 亮面板 (深字): 合成亮度需 ≥ 215
+    a = (215 - eff) / (baseLum - eff);
+  } else {
+    // 暗面板 (浅字): 合成亮度需 ≤ 75
+    a = eff > 75 ? (eff - 75) / (eff - baseLum) : 0.62;
+  }
+  if (!isFinite(a) || a < 0.62) a = 0.62;
+  if (a > 0.95) a = 0.95;
+  const root = document.body;
+  const rgba = (alpha) => `rgba(${Math.round(br)},${Math.round(bg)},${Math.round(bb)},${alpha.toFixed(2)})`;
+  const setPair = (name, alpha) => {
+    root.style.setProperty(name, rgba(alpha));
+    root.style.setProperty(name + "-base", rgba(alpha));
+  };
+  setPair("--surface", a);
+  setPair("--surface-2", Math.min(0.97, a + 0.06));
+  setPair("--surface-3", Math.min(0.98, a + 0.12));
+  root.style.setProperty("--glass-bg", rgba(Math.max(0.55, a - 0.08)));
+}
+
+// mix: 线性混合两通道; light 背景往黑里混文字, dark 背景往白里混。
+function mixC(c, to, t) { return Math.round(c + (to - c) * t); }
+function applyCustomRGB(r, g, b) {
+  const root = document.documentElement;
+  const light = (0.2126 * r + 0.7152 * g + 0.0722 * b) > 140;
+  const to = light ? 0 : 255; // 文字/描边混合目标: 亮背景→黑, 暗背景→白
+  root.style.setProperty("--bg", `rgb(${r},${g},${b})`);
+  // 生效值与 base 值成对设置 (has-bg 的透明化派生引用 base)
+  const set = (name, t) => {
+    const v = `rgb(${mixC(r, to, t)},${mixC(g, to, t)},${mixC(b, to, t)})`;
+    root.style.setProperty(name, v);
+    root.style.setProperty(name + "-base", v);
+    return v;
+  };
+  if (light) {
+    // 亮背景: 卡片往白提亮, 文字往黑压深
+    set("--surface", -0.75); set("--surface-2", -0.62); set("--surface-3", -0.5);
+    set("--border", -0.22); set("--text", 0.86); set("--text-2", 0.68); set("--muted", 0.5); set("--track", -0.12);
+    root.style.setProperty("--panel-solid", "rgba(255,255,255,.97)");
+    root.style.setProperty("--glass-bg", `rgba(${mixC(r, to, -0.9)},${mixC(g, to, -0.9)},${mixC(b, to, -0.9)},.66)`);
+    root.style.setProperty("--glass-border", "rgba(13,20,40,.12)");
+  } else {
+    set("--surface", 0.07); set("--surface-2", 0.11); set("--surface-3", 0.16);
+    set("--border", 0.2); set("--text", 0.88); set("--text-2", 0.72); set("--muted", 0.54); set("--track", 0.13);
+    const sr = set("--surface", 0.07); // 拿到派生面板色
+    root.style.setProperty("--panel-solid", sr.replace("rgb(", "rgba(").replace(")", ",.97)"));
+    root.style.setProperty("--glass-bg", `rgba(${mixC(r, 255, 0.07)},${mixC(g, 255, 0.07)},${mixC(b, 255, 0.07)},.55)`);
+    root.style.setProperty("--glass-border", "rgba(255,255,255,.08)");
+  }
+}
+
+async function applyBackground(bgPath, dim) {
+  const layer = $("#bg-layer");
+  document.body.classList.toggle("has-bg", !!bgPath);
+  $("#row-bgdim").hidden = !bgPath;
+  $("#btn-bg-clear").hidden = !bgPath;
+  $("#bg-desc").textContent = bgPath ? bgPath : "未设置 — 选择本地图片作为应用壁纸";
+  if (!bgPath) {
+    layer.style.backgroundImage = "";
+    lastImgPal = null;
+    applyTheme(curTheme, curThemeRGB); // 无图 → 还原主题配色
+    return;
+  }
+  try {
+    const dataURL = await App.BGImageData();
+    layer.style.backgroundImage = dataURL ? `url("${dataURL}")` : "";
+    if (dataURL) {
+      analyzeImage(dataURL, p => {
+        lastImgPal = p;
+        if (p) applyImagePalette(p); // 取色反差: 文字/描边/面板按图片均色派生 (内联 body, 压过主题)
+        setBGDim(dim);
+      });
+    }
+  } catch (e) { layer.style.backgroundImage = ""; }
+  setBGDim(dim);
+}
+let curDim = 45;
+function setBGDim(dim) {
+  const d = Math.max(0, Math.min(90, dim | 0));
+  curDim = d;
+  const slider = $("#set-bgdim");
+  if (slider && document.activeElement !== slider) slider.value = String(d);
+  $("#bg-layer").style.boxShadow = `inset 0 0 0 9999px rgba(0,0,0,${(d / 100).toFixed(2)})`;
+  // 暗化改变壁纸有效亮度 → 面板透明度联动重算
+  if (document.body.classList.contains("has-bg") && lastImgPal) applyImagePalette(lastImgPal);
+}
+
+// 设置控件绑定 (外观区)
+const themeEl = $("#set-theme");
+themeEl.addEventListener("change", async () => {
+  const mode = themeEl.value;
+  $("#row-rgb").hidden = mode !== "custom";
+  try {
+    await App.SetTheme(mode);
+    applyTheme(mode, (await App.Settings()).theme_rgb);
+    toast("主题已切换");
+  } catch (err) { toast("保存失败: " + err); }
+});
+["rgb-r", "rgb-g", "rgb-b"].forEach(id => {
+  $("#" + id).addEventListener("change", async () => {
+    const r = Math.max(0, Math.min(255, +$("#rgb-r").value || 0));
+    const g = Math.max(0, Math.min(255, +$("#rgb-g").value || 0));
+    const b = Math.max(0, Math.min(255, +$("#rgb-b").value || 0));
+    $("#rgb-r").value = r; $("#rgb-g").value = g; $("#rgb-b").value = b;
+    $("#rgb-swatch").style.background = `rgb(${r},${g},${b})`;
+    try {
+      await App.SetThemeRGB(`${r},${g},${b}`);
+      applyTheme("custom", `${r},${g},${b}`);
+    } catch (err) { toast("保存失败: " + err); }
+  });
+});
+$("#btn-bg-pick").addEventListener("click", async () => {
+  try {
+    const path = await App.PickBGImage();
+    if (!path) return;
+    const st = await App.Settings();
+    let dim = st.bg_dim || 0;
+    if (!dim) {
+      // 首次设壁纸: 分析图片亮度, 自动推荐暗化起点
+      const dataURL = await App.BGImageData();
+      const p = await new Promise(res => analyzeImage(dataURL, res));
+      dim = p ? recDimFromPal(p) : 45;
+      await App.SetBGDim(dim);
+    }
+    await applyBackground(path, dim);
+    toast("背景已设置 · 已按图片颜色自动适配文字对比度");
+  } catch (err) { toast("设置失败: " + err); }
+});
+$("#btn-bg-clear").addEventListener("click", async () => {
+  try {
+    await App.ClearBGImage();
+    await applyBackground("", 0);
+    toast("背景已清除");
+  } catch (err) { toast("清除失败: " + err); }
+});
+$("#set-bgdim").addEventListener("input", async function () {
+  setBGDim(+this.value);
+  clearTimeout(window.__bgdimT);
+  window.__bgdimT = setTimeout(async () => {
+    try { await App.SetBGDim(+this.value); } catch (e) {}
+  }, 350);
+});
 
 // ---- 设置 ----
 function renderSettings() {
@@ -532,12 +1261,32 @@ function bindSetting(id, fn) {
 }
 bindSetting("#set-conns", (v) => App.SetMaxConcurrent(parseInt(v, 10) || 0));
 bindSetting("#set-chunk", (v) => App.SetChunkMB(parseInt(v, 10) || 8));
-// 锁定入口节点: checkbox 走 change + checked (非 value), 单独绑。
+// 速度上限 / 关闭按钮行为 / 下载完成后动作: select 走通用绑定
+bindSetting("#set-speed", (v) => App.SetSpeedLimitMBps(parseInt(v, 10) || 0));
+bindSetting("#set-close", (v) => App.SetCloseAction(v));
+bindSetting("#set-afterdone", (v) => App.SetAfterDone(v));
+// 锁定入口节点 / 监视剪贴板: checkbox 走 change + checked (非 value), 单独绑。
 const pinEl = $("#set-pin");
 if (pinEl) pinEl.addEventListener("change", async () => {
   try { await App.SetPinEntry(pinEl.checked); toast(pinEl.checked ? "已锁定入口节点 (只影响新建任务)" : "已取消锁定入口节点"); }
   catch (err) { toast("保存失败: " + err); }
 });
+const clipEl = $("#set-clipboard");
+if (clipEl) clipEl.addEventListener("change", async () => {
+  try {
+    await App.SetClipboardMonitor(clipEl.checked);
+    toast(clipEl.checked ? "已开启剪贴板监视 — 复制链接即可添加下载" : "已关闭剪贴板监视");
+  } catch (err) { toast("保存失败: " + err); }
+});
+// 下载前确认 / 重名文件策略 (v0.12)
+const confirmSw = $("#set-confirm");
+if (confirmSw) confirmSw.addEventListener("change", async () => {
+  try {
+    await App.SetConfirmDownload(confirmSw.checked);
+    toast(confirmSw.checked ? "新建任务将先探测确认" : "已跳过下载前确认, 粘贴即下载");
+  } catch (err) { toast("保存失败: " + err); }
+});
+bindSetting("#set-conflict", (v) => App.SetConflictPolicy(v));
 // 节点测速: 并发实测各集群节点从当前网络的吞吐 (v0.8.9)。
 const stBtn = $("#btn-speedtest");
 if (stBtn) stBtn.addEventListener("click", async () => {
@@ -599,17 +1348,52 @@ document.body.addEventListener("click", (e) => {
     if (b.dataset.act === "pause") { App.PauseTask(id); }
     if (b.dataset.act === "resume") { App.ResumeTask(id); }
     if (b.dataset.act === "remove") { App.RemoveTask(id); toast("已移除任务"); }
+    if (b.dataset.act === "up") { App.MoveTask(id, -1); setTimeout(pollTasks, 60); }
+    if (b.dataset.act === "down") { App.MoveTask(id, +1); setTimeout(pollTasks, 60); }
     if (b.dataset.act === "opendir") {
       // 打开所在目录 (取文件所在目录, 不是文件本身)
       const p = b.dataset.path || "";
       const dir = p.replace(/[\\/][^\\/]*$/, "") || p;
       App.OpenDir(dir).catch(err => toast("打开目录失败: " + err));
     }
+    if (b.dataset.act === "openfile") {
+      App.OpenPath(b.dataset.path).then(() => toast("已打开文件")).catch(err => toast("打开失败: " + err));
+    }
     return; // 别把点击按钮也当成打开详情
   }
-  // 点任务卡片 → 详情 (v0.5.0 之前这张卡片没有处理器, 详情页根本进不去)
-  const open = e.target.closest("[data-open]");
-  if (open) { openDetail(open.dataset.open); }
+  // 任务卡片: 普通 = 详情; Ctrl/⌘ = 加入多选; Shift = 范围多选 (v0.12)
+  const open = e.target.closest("#dl-list [data-open]");
+  if (open) {
+    const id = open.dataset.open;
+    if (e.ctrlKey || e.metaKey) {
+      if (selectedIds.has(id)) selectedIds.delete(id); else selectedIds.add(id);
+      selAnchor = id;
+      applyTaskSelection();
+      return;
+    }
+    if (e.shiftKey) {
+      const vis = visibleTasks().map(t => t.id);
+      const a = vis.indexOf(selAnchor !== null ? selAnchor : id);
+      const bidx = vis.indexOf(id);
+      if (a >= 0 && bidx >= 0) {
+        vis.slice(Math.min(a, bidx), Math.max(a, bidx) + 1).forEach(x => selectedIds.add(x));
+        applyTaskSelection();
+      }
+      return;
+    }
+    if (selectedIds.size) { clearTaskSelection(); return; }
+    openDetail(id);
+  }
+});
+
+// 任务卡片右键菜单 (v0.12)
+document.addEventListener("contextmenu", (e) => {
+  const card = e.target.closest("#dl-list [data-open]");
+  if (!card) { hideCtxMenu(); return; }
+  e.preventDefault();
+  const id = card.dataset.open;
+  if (!selectedIds.has(id)) { selectedIds.clear(); selectedIds.add(id); applyTaskSelection(); }
+  showCtxMenu(e.clientX, e.clientY, Array.from(selectedIds));
 });
 
 // ---- 启动 ----
@@ -628,9 +1412,29 @@ document.body.addEventListener("click", (e) => {
       defaultDir = saveDir;
       renderSaveDir();
       const c = $("#set-conns"), ch = $("#set-chunk"), pin = $("#set-pin");
+      const sp = $("#set-speed"), cl = $("#set-close"), clip = $("#set-clipboard"), ad = $("#set-afterdone");
+      const cf = $("#set-confirm"), cpol = $("#set-conflict");
+      const th = $("#set-theme");
       if (c) c.value = String(st.max_concurrent || 0);
       if (ch) ch.value = String(st.chunk_mb || 8);
       if (pin) pin.checked = !!st.pin_entry;
+      if (sp) sp.value = String(st.speed_limit_mbps || 0);
+      if (cl) cl.value = st.close_action || "ask";
+      if (clip) clip.checked = !!st.clipboard_monitor;
+      if (ad) ad.value = st.after_done || "";
+      if (cf) cf.checked = st.confirm_download !== false;
+      if (cpol) cpol.value = st.conflict_policy || "auto-rename";
+      if (th) {
+        th.value = st.theme || "default";
+        $("#row-rgb").hidden = th.value !== "custom";
+        const rgb = (st.theme_rgb || "").split(",");
+        if (rgb.length === 3) {
+          $("#rgb-r").value = rgb[0]; $("#rgb-g").value = rgb[1]; $("#rgb-b").value = rgb[2];
+          $("#rgb-swatch").style.background = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+        }
+      }
+      applyTheme(st.theme, st.theme_rgb);
+      await applyBackground(st.bg_image, st.bg_dim);
     }
   } catch (e) {}
   try {
@@ -640,10 +1444,14 @@ document.body.addEventListener("click", (e) => {
   applyMode();
   renderList();
   renderSettings();
-  renderFoot();
   if (session.mode === "cluster") { await refreshLibrary(libPath); }
+  let clusterTick = 0;
   setInterval(async () => {
     await pollTasks();
+    // 集群页可见时 10s 轮询节点状态 (gossip 心跳粒度)
+    if (curView === "cluster" && session.mode === "cluster" && (++clusterTick % 16 === 0)) {
+      refreshCluster();
+    }
     // 401 → 会话过期 → 弹登录页
     try {
       const expired = await App.Unauthorized();

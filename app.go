@@ -8,21 +8,27 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.9.0"
+const appVersion = "v0.15.2"
 
 // App: 前端可调用的方法集。
 type App struct {
-	ctx     context.Context
-	manager *engine.Manager
+	ctx           context.Context
+	manager       *engine.Manager
+	quitConfirmed atomic.Bool // 用户已明确选择退出 → OnBeforeClose 放行
 }
 
 // NewApp: 创建绑定层 (加载配置 + 恢复任务清单)。会话过期回调挂给前端轮询。
@@ -41,7 +47,67 @@ func NewApp() (*App, error) {
 	return a, nil
 }
 
-func (a *App) startup(ctx context.Context) { a.ctx = ctx; appCtx = ctx }
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+	appCtx = ctx
+	watchSecondInstance(ctx)
+	startClipboardWatcher(a, func(urls []string) { handleClipboardURLs(a, urls) })
+	// 「下载完成后动作」: exit=退出客户端, shutdown=关机 (60s 缓冲, 可 shutdown /a 撤销)
+	a.manager.SetOnAllDone(func(action string) {
+		switch action {
+		case "exit":
+			if a.ctx != nil {
+				a.quitConfirmed.Store(true)
+				wailsruntime.Quit(a.ctx)
+			}
+		case "shutdown":
+			wailsEventsEmit("all-done:shutdown")
+			cmd := exec.Command("shutdown", "/s", "/t", "60")
+			_ = cmd.Start()
+		}
+	})
+}
+
+// beforeClose: 点窗口 × 的总闸 —— 关窗 ≠ 退出 (托盘方案核心)。
+//
+//   - ask (默认): 拦下关闭, 让前端弹「放到托盘 / 关闭并结束」询问框
+//   - tray: 直接藏窗口, 下载继续
+//   - exit: 放行退出 (托盘托盘图标随后由 stopTray 收掉)
+//
+// quitConfirmed: 托盘「退出」/ 关机动作已明确请求过退出, 不再拦。
+func (a *App) beforeClose(ctx context.Context) bool {
+	if a.quitConfirmed.Load() {
+		return false
+	}
+	switch a.manager.CloseAction() {
+	case "tray":
+		wailsruntime.WindowHide(ctx)
+		return true
+	case "exit":
+		return false
+	default:
+		// 带上正在下载/排队的任务数 —— 前端询问框据此显示"中断"警告条
+		wailsEventsEmitData("close-requested", map[string]int{"active": a.manager.ActiveCount()})
+		return true
+	}
+}
+
+// ResolveClose: 关闭询问框的用户选择 (action: tray|exit; remember=不再询问)。
+func (a *App) ResolveClose(action string, remember bool) {
+	if remember {
+		_ = a.manager.SetCloseAction(action)
+	}
+	if action == "tray" {
+		if a.ctx != nil {
+			wailsruntime.WindowHide(a.ctx)
+		}
+		return
+	}
+	a.quitConfirmed.Store(true)
+	if a.ctx != nil {
+		wailsruntime.Quit(a.ctx)
+	}
+}
 
 // Version: 客户端版本号。
 func (a *App) Version() string { return appVersion }
@@ -109,8 +175,26 @@ func (a *App) ResumeTask(id string) { a.manager.Resume(id) }
 // RemoveTask: 移除任务 (保留磁盘文件)。
 func (a *App) RemoveTask(id string) { a.manager.Remove(id) }
 
-// ClusterNodes: 已登录服务器自报的集群成员 (仅登录态)。
+// PauseAllTasks / ResumeAllTasks: 托盘同款的全局暂停/继续 (前端工具栏用)。
+func (a *App) PauseAllTasks() { a.manager.PauseAll() }
+func (a *App) ResumeAllTasks() { a.manager.ResumeAll() }
+
+// MoveTask: 调整任务在列表/队列中的位置 (-1 上移 / +1 下移, 只影响排队中的)。
+func (a *App) MoveTask(id string, dir int) { a.manager.MoveTask(id, dir) }
+
+// StartURLBatch: 批量导入 —— 每条链接各建一个任务 (区别于多源合并)。
+func (a *App) StartURLBatch(urls []string, outDir string, conns int) []engine.BatchResult {
+	return a.manager.StartURLBatch(urls, outDir, conns)
+}
+
+// ClusterNodes: 集群节点列表 (富状态: 在线/磁盘/延迟/负载, 仅登录态)。
 func (a *App) ClusterNodes() ([]engine.NodeView, error) { return a.manager.ClusterNodes() }
+
+// ClusterStatus: 集群统计 (在线数/磁盘/版本/降级, 仅登录态)。
+func (a *App) ClusterStatus() (engine.ClusterStatusView, error) { return a.manager.ClusterStatus() }
+
+// ServerCards: 服务器卡片 (头像/用户名/版本, 逐台已登录服务器)。
+func (a *App) ServerCards() []engine.ServerCardView { return a.manager.ServerCards() }
 
 // OpenDir: 资源管理器打开目录。
 func (a *App) OpenDir(path string) error {
@@ -158,6 +242,124 @@ func (a *App) SetChunkMB(n int) error { return a.manager.SetChunkMB(n) }
 
 // SetPinEntry: 锁定入口节点 (拒跟 302 到其它节点, 只影响新建任务)。
 func (a *App) SetPinEntry(on bool) error { return a.manager.SetPinEntry(on) }
+
+// SetSpeedLimitMBps: 全局下载速度上限 (0 = 不限, 立即生效)。
+func (a *App) SetSpeedLimitMBps(n int) error { return a.manager.SetSpeedLimitMBps(n) }
+
+// SetCloseAction: 点窗口 × 的行为 ("ask" 询问 | "tray" 缩托盘 | "exit" 退出)。
+func (a *App) SetCloseAction(s string) error { return a.manager.SetCloseAction(s) }
+
+// SetClipboardMonitor: 剪贴板监视开关。
+func (a *App) SetClipboardMonitor(on bool) error { return a.manager.SetClipboardMonitor(on) }
+
+// SetClipboardAuto: 检测到链接免确认直接建任务。
+func (a *App) SetClipboardAuto(on bool) error { return a.manager.SetClipboardAuto(on) }
+
+// SetAfterDone: 下载完成后动作 ("" 无 | "exit" 退出客户端 | "shutdown" 关机)。
+func (a *App) SetAfterDone(s string) error { return a.manager.SetAfterDone(s) }
+
+// ConfirmDownload / SetConfirmDownload: 下载前先探测确认 (默认开)。
+func (a *App) ConfirmDownload() bool { return a.manager.ConfirmDownload() }
+
+func (a *App) SetConfirmDownload(on bool) error { return a.manager.SetConfirmDownload(on) }
+
+// ConflictPolicy / SetConflictPolicy: 重名文件策略 (auto-rename | overwrite | ask)。
+func (a *App) ConflictPolicy() string { return a.manager.ConflictPolicy() }
+
+func (a *App) SetConflictPolicy(s string) error { return a.manager.SetConflictPolicy(s) }
+
+// ProbeURL: 下载前确认框的探测 (文件名/大小/分段能力/磁盘剩余, 不下载)。
+func (a *App) ProbeURL(rawURL string) (engine.URLProbeView, error) { return a.manager.ProbeURL(rawURL) }
+
+// StartURLAs: 带显式文件名与冲突策略的单源下载 (确认框 "开始下载" 用)。
+func (a *App) StartURLAs(rawURL, name, outDir string, conns int, policy string) (string, error) {
+	return a.manager.StartURLAs(rawURL, name, outDir, conns, policy)
+}
+
+// OpenPath: 用系统默认程序打开文件 (区别于 OpenDir 的打开目录)。
+func (a *App) OpenPath(path string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("cmd", "/c", "start", "", path)
+	case "darwin":
+		cmd = exec.Command("open", path)
+	default:
+		cmd = exec.Command("xdg-open", path)
+	}
+	return cmd.Start()
+}
+
+// DeleteLocalFile: 删除本地文件 (路径必须在下载目录内)。
+func (a *App) DeleteLocalFile(path string) error { return a.manager.DeleteLocalFile(path) }
+
+// DeleteServerFile: 删除服务器上的文件 (逐台已登录服务器 best-effort)。
+func (a *App) DeleteServerFile(path string) error { return a.manager.DeleteServerFile(path) }
+
+// SetTheme: 应用主题 ("default" | "light" | "black" | "custom")。
+func (a *App) SetTheme(mode string) error { return a.manager.SetTheme(mode) }
+
+// SetThemeRGB: custom 主题背景色 ("R,G,B")。
+func (a *App) SetThemeRGB(rgb string) error { return a.manager.SetThemeRGB(rgb) }
+
+// PickBGImage: 弹原生图片选择框, 选中即设为壁纸 (返回路径; 取消返回空)。
+func (a *App) PickBGImage() (string, error) {
+	if a.ctx == nil {
+		return "", nil
+	}
+	path, err := wailsruntime.OpenFileDialog(a.ctx, wailsruntime.OpenDialogOptions{
+		Title: "选择背景图片",
+		Filters: []wailsruntime.FileFilter{
+			{DisplayName: "图片 (png/jpg/webp/gif/bmp)", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp"},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", nil // 用户取消
+	}
+	if err := a.manager.SetBGImage(path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// ClearBGImage: 清除壁纸。
+func (a *App) ClearBGImage() error { return a.manager.SetBGImage("") }
+
+// SetBGDim: 壁纸暗化百分比 (0-90)。
+func (a *App) SetBGDim(n int) error { return a.manager.SetBGDim(n) }
+
+// BGImageData: 壁纸内容 → data URL (WebView2 禁止页面直接读 file://,
+// 由后端代读后转 base64 内联给前端)。无壁纸/文件读不到返回空串。
+func (a *App) BGImageData() (string, error) {
+	path := a.manager.BGImage()
+	if path == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", nil // 图片可能已被移动/删除: 当作无壁纸, 不打断启动
+	}
+	if len(b) > 20<<20 {
+		return "", errors.New("背景图片超过 20MB, 请换一张小一些的")
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png":
+		return "data:image/png;base64," + base64.StdEncoding.EncodeToString(b), nil
+	case ".jpg", ".jpeg":
+		return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(b), nil
+	case ".webp":
+		return "data:image/webp;base64," + base64.StdEncoding.EncodeToString(b), nil
+	case ".gif":
+		return "data:image/gif;base64," + base64.StdEncoding.EncodeToString(b), nil
+	case ".bmp":
+		return "data:image/bmp;base64," + base64.StdEncoding.EncodeToString(b), nil
+	}
+	return "", errors.New("不支持的图片格式")
+}
 
 // SpeedTestAll: 并发实测集群各节点从当前网络的下载吞吐。
 func (a *App) SpeedTestAll() []engine.NodeSpeedView {
