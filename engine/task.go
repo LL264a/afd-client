@@ -36,6 +36,16 @@ const (
 	stateSuffix = ".afdstate.json"
 )
 
+// 节奏注入点 (包级变量, 测试可改小; 生产代码不碰):
+//   chunkRetryBackoff — runChunk 内部"所有源试过一轮"的退避基数 (乘 attempt+1)
+//   retryTick         — 自动重试巡回 tick
+//   chunkRetryGap     — 段失败间的固定间隔
+var (
+	chunkRetryBackoff = time.Second
+	retryTick         = 5 * time.Second
+	chunkRetryGap     = 200 * time.Millisecond
+)
+
 // Source: 任务的一个下载源。
 //
 // 多源下载器模型: 一个任务带多个源, 客户端把分段摊给各源并发拉。
@@ -118,6 +128,19 @@ type task struct {
 	// "HK200"), 来自面板 /api/cluster/nodes。nil = 没取到, 按原始 host 显示。
 	nameMap map[string]string
 
+	// 自动重试 (v0.17.0, t.mu 保护): 任务级失败 (分段/单流重试耗尽) 后按
+	// 退避表自动重启, 挂机下大文件不用人工守着。retryN = 已连续自动重试
+	// 次数 (手动点继续清零); retryAt 零值 = 没有排程。不持久化 —— 重启后
+	// 重新计数 (恢复任务本来就是暂停态, 首次失败再进退避)。
+	retryN  int
+	retryAt time.Time
+
+	// f: 复用的落盘句柄 (v0.17.0, t.mu 保护) —— 旧版每段 Open/WriteAt/Close,
+	// Windows 上 Defender 会 hook 句柄关闭, 段密集时有感。worker 池收尾
+	// (launch 的 wg.Wait 后) 与 Remove 时关闭, 暂停期间保持打开 (共享读,
+	// 不影响用户预览半成品)。
+	f *os.File
+
 	// pinHost: 非空 = 锁定入口节点 (设置「锁定入口节点」开启) —— 302 指向
 	// 其它节点时立刻放弃该响应并重试 (不计源失败)。空 = 正常跟随调度。
 	pinHost string
@@ -150,7 +173,14 @@ type task struct {
 	statMu    sync.Mutex
 	saveMu    sync.Mutex // 串行化断点状态文件的写入 (见 saveState)
 
-
+	// 断点状态防抖 (v0.17.0, saveMu 保护): 每段落盘成功不再全量写 JSON ——
+	// 500ms 内合并, 尾部定时器兜底; 强制点 (暂停/失败/完成/移除) 仍同步写。
+	// 崩溃窗口从 0 变 ≤500ms, 代价是 resume 可能重下最后一两个段 (幂等)。
+	lastStateSave atomic.Int64 // unix nano
+	stateTimer    *time.Timer
+	// stateGone (t.mu): 完成清理已删除状态文件 —— 防抖尾部 timer 与删除
+	// 竞态时, 写回检查此标志 + all-done, 避免重建孤儿状态文件。
+	stateGone bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -369,21 +399,105 @@ func (t *task) statFor(label string) *nodeStat {
 	return st
 }
 
+// ---- 自动重试 (v0.17.0) ------------------------------------------------
+
+// 任务级失败 (分段/单流重试耗尽) 后按退避表自动重启。指数退避: 1/5/15 分钟,
+// 最多 3 次 —— 服务器重启/网络抖动/宽带重拨这类分钟级故障都能自愈, 硬错误
+// (404/磁盘满) 3 次后停在失败态等人工。手动点「继续」立即重置计数 (用户
+// 介入 = 环境已确认恢复)。退避表包级变量, 测试注入毫秒级。
+var autoRetryBackoff = [3]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
+
+// scheduleAutoRetry: 任务失败落地后排程下一次自动重试 (超过次数上限不排)。
+func (t *task) scheduleAutoRetry() {
+	t.mu.Lock()
+	if t.removed || t.retryN >= len(autoRetryBackoff) {
+		t.retryAt = time.Time{}
+		t.mu.Unlock()
+		return
+	}
+	t.retryAt = time.Now().Add(autoRetryBackoff[t.retryN])
+	t.retryN++
+	t.mu.Unlock()
+}
+
+// retryInSec: 距下次自动重试的秒数 (无排程返回 0)。
+func (t *task) retryInSec() int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.retryAt.IsZero() {
+		return 0
+	}
+	d := time.Until(t.retryAt)
+	if d < 0 {
+		return 0
+	}
+	return int64(d.Seconds()) + 1
+}
+
+// retryLoop: Manager 巡回 —— 到点的自动重试任务清错重启。5s tick 对
+// 分钟级退避足够; requestStart 内部处理并发槽位 (满了自动排队)。
+func (m *Manager) retryLoop() {
+	tk := time.NewTicker(retryTick)
+	defer tk.Stop()
+	for range tk.C {
+		m.mu.Lock()
+		ids := append([]string(nil), m.order...)
+		m.mu.Unlock()
+		for _, id := range ids {
+			t := m.task(id)
+			if t == nil {
+				continue
+			}
+			t.mu.Lock()
+			due := !t.retryAt.IsZero() && !time.Now().Before(t.retryAt) &&
+				t.errStr != "" && !t.removed
+			if due {
+				t.retryAt = time.Time{}
+				t.errStr = "" // 清错 → status 回 paused, requestStart 接续
+			}
+			t.mu.Unlock()
+			if due {
+				m.requestStart(t)
+			}
+		}
+	}
+}
+
 // writeChunk: 分段落盘 (按偏移写, 不动其它字节)。
+//
+// v0.17.0: 句柄复用 —— 任务生命周期内持有一个 O_RDWR 句柄 (Go 打开的文件
+// 共享读, 不影响用户预览半成品), worker 池收尾时关闭。旧版每段开/关,
+// Windows 上 Defender hook 句柄关闭, 碎段场景有感。
 func (t *task) writeChunk(start int64, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(t.outPath), 0o755); err != nil {
-		return err
+	t.mu.Lock()
+	f := t.f
+	if f == nil {
+		if err := os.MkdirAll(filepath.Dir(t.outPath), 0o755); err != nil {
+			t.mu.Unlock()
+			return err
+		}
+		var oerr error
+		f, oerr = os.OpenFile(t.outPath, os.O_CREATE|os.O_RDWR, 0o644)
+		if oerr != nil {
+			t.mu.Unlock()
+			return oerr
+		}
+		t.f = f
 	}
-	f, err := os.OpenFile(t.outPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return err
-	}
+	t.mu.Unlock()
 	_, werr := f.WriteAt(data, start)
-	cerr := f.Close()
-	if werr != nil {
-		return werr
+	return werr
+}
+
+// closeFile: 关闭复用句柄 (worker 池收尾 / Remove 时调用; 幂等)。
+func (t *task) closeFile() {
+	t.mu.Lock()
+	f := t.f
+	t.f = nil
+	t.mu.Unlock()
+	if f != nil {
+		_ = f.Close()
 	}
-	return cerr
 }
 
 // worker: 分段抓取循环。
@@ -405,7 +519,7 @@ func (t *task) worker(m *Manager, cl *Client, gen int) {
 			select {
 			case <-t.ctx.Done():
 				return
-			case <-time.After(200 * time.Millisecond):
+			case <-time.After(chunkRetryGap):
 			}
 			continue
 		}
@@ -505,7 +619,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			select {
 			case <-t.ctx.Done():
 				return false
-			case <-time.After(time.Duration(attempt+1) * time.Second):
+			case <-time.After(time.Duration(attempt+1) * chunkRetryBackoff):
 			}
 		}
 		tried[ss] = true
@@ -530,7 +644,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 				t.chunks[idx].done = true
 				t.chunks[idx].by = label
 				t.mu.Unlock()
-				t.saveState()
+				t.saveStateDebounced()
 				return true
 			}
 		} else {
@@ -599,7 +713,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		select {
 		case <-t.ctx.Done():
 			return false
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(chunkRetryGap):
 		}
 	}
 
@@ -611,6 +725,10 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 	t.paused = true
 	t.chunks[idx].busy = false
 	t.mu.Unlock()
+	if !pausedByUser {
+		t.saveState()         // 强制落盘 (防抖尾部可能还挂着)
+		t.scheduleAutoRetry() // v0.17.0: 排程自动重试 (退避见 autoRetryBackoff)
+	}
 	return false
 }
 
@@ -618,6 +736,21 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 //
 // 一个连接从头拉到尾, 边下边写。没有断点续传: 中途失败只能从头重下。
 func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
+	// 源全部停用 (上次失败遗留) → 复位一轮再选 —— 对齐 pickSource 语义:
+	// 否则自动重试启动后源仍 down, 永远卡"所有源均不可用"且不再退避。
+	allDown := true
+	for _, s := range t.sources {
+		if !s.down.Load() {
+			allDown = false
+			break
+		}
+	}
+	if allDown {
+		for _, s := range t.sources {
+			s.down.Store(false)
+			s.fails.Store(0)
+		}
+	}
 	var ss *sourceState
 	for _, s := range t.sources {
 		if !s.down.Load() {
@@ -630,6 +763,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 		t.errStr = "所有源均不可用"
 		t.paused = true
 		t.mu.Unlock()
+		t.scheduleAutoRetry() // 同样进退避, 服务恢复后能自动回来
 		return
 	}
 	var lastErr error
@@ -710,6 +844,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 	t.errStr = fmt.Sprintf("单流下载失败: %v (该服务器不支持断点续传, 需从头重下)", lastErr)
 	t.paused = true
 	t.mu.Unlock()
+	t.scheduleAutoRetry()
 }
 
 // cleanupStateIfDone: 全部完成后删掉断点状态文件。
@@ -724,6 +859,18 @@ func (t *task) cleanupStateIfDone() {
 	}
 	t.mu.Unlock()
 	if all {
+		// 先撤防抖尾部 (否则定时器 fire 会把刚删的状态文件写回来成孤儿),
+		// 再删状态文件。stateGone 钉住竞态: timer 已 fire 还没拿到锁的场景,
+		// 写回时看到 stateGone+all-done 会放弃。
+		t.saveMu.Lock()
+		if t.stateTimer != nil {
+			t.stateTimer.Stop()
+			t.stateTimer = nil
+		}
+		t.saveMu.Unlock()
+		t.mu.Lock()
+		t.stateGone = true
+		t.mu.Unlock()
 		_ = os.Remove(t.outPath + stateSuffix)
 	}
 }
@@ -811,12 +958,67 @@ func engineChunks(st engineState) []chunk {
 func (t *task) saveState() {
 	t.saveMu.Lock()
 	defer t.saveMu.Unlock()
+	// 强制写: 取消挂着的尾部定时器 (状态即刻一致, 免得再写一遍一样的)。
+	if t.stateTimer != nil {
+		t.stateTimer.Stop()
+		t.stateTimer = nil
+	}
+	t.lastStateSave.Store(time.Now().UnixNano())
+	t.writeStateLocked()
+}
 
+// saveStateDebounced: 热路径 (每段落盘成功) 的防抖版 —— 500ms 内合并为
+// 一次写, 尾部定时器兜底。强制点 (暂停/失败/完成/移除) 走 saveState 同步写。
+func (t *task) saveStateDebounced() {
+	t.saveMu.Lock()
+	defer t.saveMu.Unlock()
+	if t.stateTimer != nil {
+		return // 已有兜底在飞, 定时器 fire 时会拿最新状态写
+	}
+	elapsed := time.Since(time.Unix(0, t.lastStateSave.Load()))
+	if elapsed >= 500*time.Millisecond {
+		t.lastStateSave.Store(time.Now().UnixNano())
+		t.writeStateLocked()
+		return
+	}
+	delay := 500*time.Millisecond - elapsed
+	if delay < 50*time.Millisecond {
+		delay = 50 * time.Millisecond
+	}
+	t.stateTimer = time.AfterFunc(delay, func() {
+		t.saveMu.Lock()
+		t.stateTimer = nil
+		if !t.writeStateLocked() {
+			t.saveMu.Unlock()
+			return // 任务已被移除, 别写回来
+		}
+		t.lastStateSave.Store(time.Now().UnixNano())
+		t.saveMu.Unlock()
+	})
+}
+
+// writeStateLocked: 实际落盘 (saveMu 必须已持有; t.mu 短暂内嵌)。
+// 返回 false = 任务已被移除 (状态文件别写回, 否则留孤儿文件)。
+func (t *task) writeStateLocked() bool {
 	t.mu.Lock()
 	if t.removed {
-		// 任务已被移除 —— 别把状态文件又写回来 (否则留下孤儿状态文件)
 		t.mu.Unlock()
-		return
+		return false
+	}
+	if t.stateGone {
+		all := true
+		for i := range t.chunks {
+			if !t.chunks[i].done {
+				all = false
+				break
+			}
+		}
+		if all {
+			// 完成清理已删过状态文件 (防抖 timer 竞态追上来) → 别重建孤儿。
+			t.mu.Unlock()
+			return false
+		}
+		t.stateGone = false // resume 后有新的未完成段 → 状态文件恢复存在
 	}
 	st := engineState{Size: t.size, Chunks: make([]chunkState, len(t.chunks))}
 	for i, ch := range t.chunks {
@@ -826,6 +1028,7 @@ func (t *task) saveState() {
 
 	b, _ := json.Marshal(st)
 	_ = writeFileAtomic(t.outPath+stateSuffix, b)
+	return true
 }
 
 // writeFileAtomic: 先写临时文件再改名 —— 写一半崩溃也不会留下半个文件。

@@ -470,7 +470,10 @@ function taskRow(d) {
       : d.status === "error"
         ? `<button class="ibtn" data-act="resume" data-id="${d.id}" title="重新下载 (断点续传恢复)">${ico("refresh")}</button>`
         : `<button class="ibtn" data-act="resume" data-id="${d.id}" title="继续">${ico("play")}</button>`;
-  const errLine = d.status === "error" ? `<div class="contrib" style="color:var(--danger)">${esc(d.error || "")} · 点继续重试</div>` : "";
+  const retryTxt = d.retry_in > 0
+    ? ` · <span style="color:var(--warn)">${d.retry_in >= 90 ? Math.round(d.retry_in / 60) + " 分钟" : d.retry_in + " 秒"}后自动重试</span>`
+    : "";
+  const errLine = d.status === "error" ? `<div class="contrib" style="color:var(--danger)">${esc(d.error || "")} · 点继续重试${retryTxt}</div>` : "";
   const contrib = stats.length
     ? stats.map((p, i) => `<span><span class="sw ${srcColor(i)}"></span>${esc(p.label)} <b>${fmtSize(p.bytes)}</b> · ${p.segs} 段</span>`).join("") +
       (d.status === "down" ? `<span>${d.conns} 连接 · 平均 ${(d.avg_speed || d.speed).toFixed(1)} MB/s</span>` : "")
@@ -654,7 +657,7 @@ function renderDetail() {
         <div class="kv"><span class="k">创建时间</span><span>${esc(d.created)}</span></div>
         <div class="kv"><span class="k">SHA-256</span><span>${shaCell(d)}</span></div>
       </div></div>
-      ${d.error ? `<div class="card" style="color:var(--danger)">${esc(d.error)}</div>` : ""}`;
+      ${d.error ? `<div class="card" style="color:var(--danger)">${esc(d.error)}${d.retry_in > 0 ? `<span style="color:var(--warn)"> — ${d.retry_in >= 90 ? Math.round(d.retry_in / 60) + " 分钟" : d.retry_in + " 秒"}后自动重试</span>` : ""}</div>` : ""}`;
   }
   $("#dt-ov").hidden = curTab !== "ov";
 

@@ -335,6 +335,10 @@ setTimeout(() => {
     check(!appjs.includes("view-login"), "app.js 无独立登录页逻辑");
     check(html.includes("srv-base"), "设置页含服务器连接表单");
 
+    // --- 自动重试渲染 (v0.17.0) ---
+    check(appjs.includes("后自动重试"), "任务卡错误行显示自动重试倒计时");
+    check(appjs.includes("d.retry_in"), "任务卡消费 TaskView.retry_in 字段");
+
     console.log(fail === 0 ? "\n全部通过 ✓" : `\n${fail} 项失败`);
     process.exit(fail === 0 ? 0 : 1);
   });

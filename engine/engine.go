@@ -59,38 +59,40 @@ type SourceHealthView struct {
 	Label string  `json:"label"`
 	Bytes int64   `json:"bytes"`
 	Segs  int64   `json:"segs"`
-	Fails int64   `json:"fails"`          // 连续失败次数
-	Down  bool    `json:"down"`           // 已被停用 (连续失败超限)
-	Speed float64 `json:"speed_mb_s"`     // 实测吞吐 EWMA (MB/s; 0 = 尚无样本)
+	Fails int64   `json:"fails"`      // 连续失败次数
+	Down  bool    `json:"down"`       // 已被停用 (连续失败超限)
+	Speed float64 `json:"speed_mb_s"` // 实测吞吐 EWMA (MB/s; 0 = 尚无样本)
 }
 
 // TaskView: 任务快照 (UI 数据源)。
 type TaskView struct {
-	ID      string             `json:"id"`
-	Name    string             `json:"name"`
-	Proto   string             `json:"proto"` // "多源下载" | "HTTP 直链"
-	Source  string             `json:"source"`
-	Path    string             `json:"path"`
-	Created string             `json:"created"`
-	Status  string             `json:"status"` // down | paused | queued | done | error
-	Error   string             `json:"error,omitempty"`
-	Size    int64              `json:"size"`
-	Done    int64              `json:"done"`
-	Speed   float64            `json:"speed"`
-	Conns   int                `json:"conns"`
-	PerNode []NodeStatView     `json:"per_node"`
-	Sources []string           `json:"sources,omitempty"` // 任务的源列表 (Label)
-	Health  []SourceHealthView `json:"health,omitempty"`  // 各源健康度
-	Chunks  []ChunkView        `json:"chunks"`
-	SHA256  string             `json:"sha256,omitempty"`   // 完成后的文件指纹 (后台计算)
-	Hashing bool               `json:"hashing,omitempty"`  // 指纹还在算
-	Verify  string             `json:"verify,omitempty"`   // ok | mismatch (有预期指纹时才有)
-	SourceURLs []string        `json:"source_urls,omitempty"` // 各源下载地址 (去凭证, 复制链接用)
+	ID         string             `json:"id"`
+	Name       string             `json:"name"`
+	Proto      string             `json:"proto"` // "多源下载" | "HTTP 直链"
+	Source     string             `json:"source"`
+	Path       string             `json:"path"`
+	Created    string             `json:"created"`
+	Status     string             `json:"status"` // down | paused | queued | done | error
+	Error      string             `json:"error,omitempty"`
+	Size       int64              `json:"size"`
+	Done       int64              `json:"done"`
+	Speed      float64            `json:"speed"`
+	Conns      int                `json:"conns"`
+	PerNode    []NodeStatView     `json:"per_node"`
+	Sources    []string           `json:"sources,omitempty"` // 任务的源列表 (Label)
+	Health     []SourceHealthView `json:"health,omitempty"`  // 各源健康度
+	Chunks     []ChunkView        `json:"chunks"`
+	SHA256     string             `json:"sha256,omitempty"`      // 完成后的文件指纹 (后台计算)
+	Hashing    bool               `json:"hashing,omitempty"`     // 指纹还在算
+	Verify     string             `json:"verify,omitempty"`      // ok | mismatch (有预期指纹时才有)
+	SourceURLs []string           `json:"source_urls,omitempty"` // 各源下载地址 (去凭证, 复制链接用)
 
 	// IDM 式任务信息 (v0.13.1): 已用秒数 / 平均速度 MB/s / 排队位次 (1 起, 0=不在排队)
 	ElapsedSec int64   `json:"elapsed_sec,omitempty"`
 	AvgSpeed   float64 `json:"avg_speed,omitempty"`
 	QueuePos   int     `json:"queue_pos,omitempty"`
+	// RetryIn v0.17.0: 距下次自动重试的秒数 (error 态且已排程时 > 0; 0 = 无)
+	RetryIn int64 `json:"retry_in,omitempty"`
 }
 
 // SessionView: 会话状态 (UI 门控数据源)。
@@ -111,20 +113,20 @@ type ServerView struct {
 // SettingsView: 客户端设置 (UI 设置页)。
 type SettingsView struct {
 	DownloadDir      string `json:"download_dir"`
-	MaxConcurrent    int    `json:"max_concurrent"`     // 0 = 不限
+	MaxConcurrent    int    `json:"max_concurrent"` // 0 = 不限
 	ChunkMB          int    `json:"chunk_mb"`
-	PinEntry         bool   `json:"pin_entry"`          // 锁定入口节点 (拒跟 302 到其它节点)
-	SpeedLimitMBps   int    `json:"speed_limit_mbps"`   // 全局速度上限 (0 = 不限)
-	CloseAction      string `json:"close_action"`       // 点窗口 X: ""(=ask 询问) | tray | exit
-	ClipboardMonitor bool   `json:"clipboard_monitor"`  // 监视剪贴板链接
-	ClipboardAuto    bool   `json:"clipboard_auto"`     // 检测到链接免确认直接建任务
-	AfterDone        string `json:"after_done"`         // 全部完成后: ""(无) | exit | shutdown
-	Theme            string `json:"theme"`              // default | light | black | custom
-	ThemeRGB         string `json:"theme_rgb"`          // custom 背景色 "R,G,B"
-	BGImage          string `json:"bg_image"`           // 壁纸绝对路径 (空 = 无)
-	BGDim            int    `json:"bg_dim"`             // 壁纸暗化 0-90
-	ConfirmDownload  bool   `json:"confirm_download"`   // 下载前先探测确认 (默认开)
-	ConflictPolicy   string `json:"conflict_policy"`    // auto-rename | overwrite | ask
+	PinEntry         bool   `json:"pin_entry"`         // 锁定入口节点 (拒跟 302 到其它节点)
+	SpeedLimitMBps   int    `json:"speed_limit_mbps"`  // 全局速度上限 (0 = 不限)
+	CloseAction      string `json:"close_action"`      // 点窗口 X: ""(=ask 询问) | tray | exit
+	ClipboardMonitor bool   `json:"clipboard_monitor"` // 监视剪贴板链接
+	ClipboardAuto    bool   `json:"clipboard_auto"`    // 检测到链接免确认直接建任务
+	AfterDone        string `json:"after_done"`        // 全部完成后: ""(无) | exit | shutdown
+	Theme            string `json:"theme"`             // default | light | black | custom
+	ThemeRGB         string `json:"theme_rgb"`         // custom 背景色 "R,G,B"
+	BGImage          string `json:"bg_image"`          // 壁纸绝对路径 (空 = 无)
+	BGDim            int    `json:"bg_dim"`            // 壁纸暗化 0-90
+	ConfirmDownload  bool   `json:"confirm_download"`  // 下载前先探测确认 (默认开)
+	ConflictPolicy   string `json:"conflict_policy"`   // auto-rename | overwrite | ask
 }
 
 // Manager: 管理会话与全部下载任务。
@@ -167,15 +169,15 @@ type nodeNamesEntry struct {
 // Sources 只存地址与标签, **不存 cookie/token** —— 恢复时按服务器地址
 // 重新挂凭证 (凭证只活在配置与会话里)。
 type manifestEntry struct {
-	ID        string          `json:"id"`
-	Name      string          `json:"name"`
-	RelPath   string          `json:"rel_path,omitempty"`
-	OutDir    string          `json:"out_dir"`
-	Conns     int             `json:"conns"`
-	Stream    bool            `json:"stream,omitempty"`
-	ChunkSize int64           `json:"chunk_size,omitempty"`
-	Sources   []Source        `json:"sources,omitempty"`
-	PerNode   []NodeStatView  `json:"per_node,omitempty"` // 各源贡献持久化 (重启不归零)
+	ID        string            `json:"id"`
+	Name      string            `json:"name"`
+	RelPath   string            `json:"rel_path,omitempty"`
+	OutDir    string            `json:"out_dir"`
+	Conns     int               `json:"conns"`
+	Stream    bool              `json:"stream,omitempty"`
+	ChunkSize int64             `json:"chunk_size,omitempty"`
+	Sources   []Source          `json:"sources,omitempty"`
+	PerNode   []NodeStatView    `json:"per_node,omitempty"` // 各源贡献持久化 (重启不归零)
 	NameMap   map[string]string `json:"name_map,omitempty"` // 调度目标 host → 节点显示名 (重启后标签不换名)
 }
 
@@ -192,6 +194,7 @@ func NewManager() (*Manager, error) {
 	m.cl.setSession(m.currentServer())
 	m.applyRateLimit()
 	m.loadManifest()
+	go m.retryLoop() // v0.17.0: 自动重试巡回 (进程生命周期)
 	return m, nil
 }
 
@@ -926,6 +929,12 @@ func (t *task) launch(m *Manager) {
 	}
 	go func() {
 		wg.Wait()
+		t.closeFile() // v0.17.0: 复用句柄随 worker 池收尾关闭 (再启动会重开)
+		// v0.17.0: 收尾强制落盘 —— 防抖尾部可能还挂着 (最后完成的段走
+		// saveStateDebounced), worker 已全部退出此刻状态最完整, 同步写一次
+		// 兜住暂停/失败/完成的所有退出路径; completed 任务由
+		// cleanupStateIfDone 删文件 (stateGone 挡住写回)。
+		t.saveState()
 		t.mu.Lock()
 		t.running = false
 		resume := t.resumeReq && !t.removed
@@ -1496,7 +1505,6 @@ func (m *Manager) ListFiles() ([]FileEntry, error) {
 // ClusterNodes: 集群节点列表 (v0.14.0 起走 /api/cluster/nodes 富字段)。
 // 实现移至 engine/cluster.go。
 
-
 // nodeNamesFor: 面板 /api/cluster/nodes → "302 调度目标 host → 节点显示名"。
 //
 // 调度 Location 的 host = 成员 gossip tags.tracker_url 去掉 /announce
@@ -1589,6 +1597,9 @@ func (m *Manager) Pause(id string) {
 	t.queued = false
 	t.resumeReq = false
 	t.mu.Unlock()
+	// v0.17.0: 暂停即强制落盘断点状态 —— 防抖尾部定时器可能还没到点,
+	// 进程这时退出会丢最后一两个段的进度 (幂等可重下, 但没必要)。
+	t.saveState()
 	m.mu.Lock()
 	for i, pid := range m.pending {
 		if pid == id {
@@ -1599,7 +1610,7 @@ func (m *Manager) Pause(id string) {
 	m.mu.Unlock()
 }
 
-// Resume: 继续 (error 态清错重启)。
+// Resume: 继续 (error 态清错重启)。手动介入 → 自动重试计数清零。
 func (m *Manager) Resume(id string) {
 	t := m.task(id)
 	if t == nil {
@@ -1610,6 +1621,8 @@ func (m *Manager) Resume(id string) {
 	}
 	t.mu.Lock()
 	t.errStr = ""
+	t.retryN = 0
+	t.retryAt = time.Time{}
 	t.mu.Unlock()
 	m.requestStart(t)
 }
@@ -1779,6 +1792,7 @@ func (m *Manager) States() []TaskView {
 			PerNode: per, Chunks: chunks, Sources: srcList, Health: health,
 			SHA256: shaHex, Hashing: hashing, Verify: verify, SourceURLs: srcURLs,
 			ElapsedSec: elapsedSec, AvgSpeed: avgSpeed, QueuePos: qpos,
+			RetryIn: t.retryInSec(),
 		})
 	}
 	return out
