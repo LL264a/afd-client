@@ -49,6 +49,17 @@ func useTempConfig(t *testing.T) string {
 	return p
 }
 
+// useTempDownloadDir: 下载目录隔离到临时路径 —— mergeLocalOnly 会扫真实
+// 下载目录, 不隔离的测试会把用户 E:\Download 里的文件合并进断言 (v0.14.1)。
+func useTempDownloadDir(t *testing.T) {
+	t.Helper()
+	d := tmpDir(t)
+	if err := os.Setenv("AFD_CLIENT_TEST_DLDIR", d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Unsetenv("AFD_CLIENT_TEST_DLDIR") })
+}
+
 // fakePanel: 假面板 — /api/web-auth/login 按脚本返回, /api/files 受 cookie 保护。
 type fakePanel struct {
 	loginStatus int // 200 / 401 / 409 / 429

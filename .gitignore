@@ -2,5 +2,9 @@ afd-client.exe
 afd-client
 *.afdstate.json
 *.bin
-build/
+build/bin/
+build/icon-src/candidates/
+build/installer/output/
+# 验证截图不入库 (每次 UI 轮次都会生成几十张)
+build/installer/*.png
 frontend/dist/wails.js

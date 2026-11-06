@@ -1,5 +1,21 @@
 export namespace engine {
 	
+	export class BatchResult {
+	    url: string;
+	    id?: string;
+	    err?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new BatchResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.url = source["url"];
+	        this.id = source["id"];
+	        this.err = source["err"];
+	    }
+	}
 	export class ChunkView {
 	    start: number;
 	    end: number;
@@ -127,6 +143,26 @@ export namespace engine {
 		    return a;
 		}
 	}
+	export class NodeSpeedView {
+	    name: string;
+	    base: string;
+	    self: boolean;
+	    mbps: number;
+	    err?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new NodeSpeedView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.base = source["base"];
+	        this.self = source["self"];
+	        this.mbps = source["mbps"];
+	        this.err = source["err"];
+	    }
+	}
 	export class NodeStatView {
 	    label: string;
 	    bytes: number;
@@ -219,6 +255,16 @@ export namespace engine {
 	    download_dir: string;
 	    max_concurrent: number;
 	    chunk_mb: number;
+	    pin_entry: boolean;
+	    speed_limit_mbps: number;
+	    close_action: string;
+	    clipboard_monitor: boolean;
+	    clipboard_auto: boolean;
+	    after_done: string;
+	    theme: string;
+	    theme_rgb: string;
+	    bg_image: string;
+	    bg_dim: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new SettingsView(source);
@@ -229,6 +275,16 @@ export namespace engine {
 	        this.download_dir = source["download_dir"];
 	        this.max_concurrent = source["max_concurrent"];
 	        this.chunk_mb = source["chunk_mb"];
+	        this.pin_entry = source["pin_entry"];
+	        this.speed_limit_mbps = source["speed_limit_mbps"];
+	        this.close_action = source["close_action"];
+	        this.clipboard_monitor = source["clipboard_monitor"];
+	        this.clipboard_auto = source["clipboard_auto"];
+	        this.after_done = source["after_done"];
+	        this.theme = source["theme"];
+	        this.theme_rgb = source["theme_rgb"];
+	        this.bg_image = source["bg_image"];
+	        this.bg_dim = source["bg_dim"];
 	    }
 	}
 	export class Source {
@@ -257,6 +313,7 @@ export namespace engine {
 	    segs: number;
 	    fails: number;
 	    down: boolean;
+	    speed_mb_s: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new SourceHealthView(source);
@@ -269,6 +326,7 @@ export namespace engine {
 	        this.segs = source["segs"];
 	        this.fails = source["fails"];
 	        this.down = source["down"];
+	        this.speed_mb_s = source["speed_mb_s"];
 	    }
 	}
 	export class TaskView {
@@ -288,6 +346,9 @@ export namespace engine {
 	    sources?: string[];
 	    health?: SourceHealthView[];
 	    chunks: ChunkView[];
+	    sha256?: string;
+	    hashing?: boolean;
+	    verify?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new TaskView(source);
@@ -311,6 +372,9 @@ export namespace engine {
 	        this.sources = source["sources"];
 	        this.health = this.convertValues(source["health"], SourceHealthView);
 	        this.chunks = this.convertValues(source["chunks"], ChunkView);
+	        this.sha256 = source["sha256"];
+	        this.hashing = source["hashing"];
+	        this.verify = source["verify"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

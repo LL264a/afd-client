@@ -46,6 +46,7 @@ func (s *noRangeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func TestV060_NoRangeServer_DoesNotCorruptFile(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	payload := make([]byte, 3<<20)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
@@ -96,6 +97,7 @@ func (s *badRangeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func TestV060_WrongContentRange_IsRejected(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	srv := httptest.NewServer(&badRangeServer{})
 	defer srv.Close()
 
@@ -156,6 +158,7 @@ func (s *slowRangeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func TestV060_RestoredTask_CanResume(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	payload := make([]byte, 24<<20) // 24MB → 2MB 分段 = 12 段, 够慢
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
@@ -255,6 +258,7 @@ interrupted:
 
 func TestV060_DownloadDir_Applied(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	payload := make([]byte, 1<<20)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
@@ -288,6 +292,7 @@ func TestV060_DownloadDir_Applied(t *testing.T) {
 
 func TestV060_Disconnect_ByURL(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	mk := func(name string) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -354,6 +359,7 @@ func fakePanel2(t *testing.T, files map[string][]map[string]any, envelope bool) 
 
 func TestV060_FileLibrary_Subdirectory(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	files := map[string][]map[string]any{
 		"": {
 			{"name": "movie.mp4", "size": 100, "is_dir": false, "mod_time": "11-02 10:00"},
@@ -391,6 +397,7 @@ func TestV060_FileLibrary_Subdirectory(t *testing.T) {
 
 func TestV060_FileLibrary_EnvelopeShape(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	files := map[string][]map[string]any{
 		"": {{"name": "a.bin", "size": 1, "is_dir": false, "mod_time": "11-02 10:00"}},
 	}
@@ -417,6 +424,7 @@ func TestV060_FileLibrary_EnvelopeShape(t *testing.T) {
 
 func TestV060_MaxConcurrent_QueuesExtraTask(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	payload := make([]byte, 4<<20)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)

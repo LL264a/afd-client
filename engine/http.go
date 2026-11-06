@@ -8,6 +8,7 @@ package engine
 //   - 下载: 关闭透明压缩 + 大连接池, 见 newTransport 的注释。
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -96,12 +97,36 @@ type Client struct {
 	inner *innerClient
 	dl    *http.Client // 下载用 (不透明压缩, 无整体超时, 靠 ctx 兜底)
 
+	// limiter: 全局限速器 (nil = 不限速)。atomic.Pointer 支持运行中热更换。
+	limiter atomic.Pointer[RateLimiter]
+
 	// hostSpeed: 各最终供数 host 的实测吞吐 EWMA (B/s)。键 = host:port。
 	// 用于 302 自适应避让 —— 混合模式下服务端轮询无条件把一半连接指去
 	// 慢节点, 客户端在跟随前按实测速度拒跟 (v0.8.7)。
-	hostMu     sync.Mutex
-	hostSpeed  map[string]*atomic.Int64
+	hostMu      sync.Mutex
+	hostSpeed   map[string]*atomic.Int64
 	sideProbing atomic.Bool // 旁路探测单飞闸 (同时最多一个 128KB 探测请求)
+}
+
+// setRateLimiter: 更换全局限速器 (nil = 不限速)。
+func (c *Client) setRateLimiter(l *RateLimiter) { c.limiter.Store(l) }
+
+// rateReader: 限速读 —— 每读到 n 字节就向全局令牌桶支付 n 字节配额。
+// 读得越细限速越平滑; TCP/TLS 层按 ~16-32KB 交付, 已足够细。
+type rateReader struct {
+	r   io.Reader
+	l   *RateLimiter
+	ctx context.Context
+}
+
+func (rr *rateReader) Read(p []byte) (int, error) {
+	n, err := rr.r.Read(p)
+	if n > 0 {
+		if werr := rr.l.Wait(rr.ctx, int64(n)); werr != nil {
+			return n, werr
+		}
+	}
+	return n, err
 }
 
 // NewClient: 创建客户端。
@@ -292,6 +317,28 @@ func (c *Client) panelGetRaw(srv Server, path string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
 
+// panelPostJSON: 带指定服务器会话的面板 POST (JSON body)。
+func (c *Client) panelPostJSON(srv Server, path string, body []byte) ([]byte, error) {
+	if srv.URL == "" {
+		return nil, errors.New("未登录")
+	}
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(srv.URL, "/")+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	applySourceAuth(req, Source{Cookie: srv.Cookie, Token: srv.Token})
+	resp, err := c.inner.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &HTTPError{Code: resp.StatusCode}
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+}
+
 // HTTPError: 面板请求的非 200 响应。
 type HTTPError struct{ Code int }
 
@@ -338,8 +385,42 @@ func errText(err error) string {
 
 // probeResult: 单个下载源的探测结果。
 type probeResult struct {
-	size    int64 // 文件总长 (字节)
-	rangeOK bool  // 服务器是否支持 Range (决定能否分段)
+	size    int64  // 文件总长 (字节)
+	rangeOK bool   // 服务器是否支持 Range (决定能否分段)
+	name    string // Content-Disposition 文件名 (空 = 未知, 上层回退 URL 推断)
+}
+
+// contentDispositionName: 从 Content-Disposition 头取文件名 (取不到返回 "")。
+// 支持 filename="x" 与 filename*=UTF-8''%E2%80%A6 (RFC 5987)。
+func contentDispositionName(h string) string {
+	if h == "" {
+		return ""
+	}
+	lower := strings.ToLower(h)
+	if i := strings.Index(lower, "filename*="); i >= 0 {
+		v := h[i+len("filename*="):]
+		if j := strings.Index(v, "''"); j >= 0 {
+			v = v[j+2:]
+			if dec, err := url.QueryUnescape(strings.TrimSpace(v)); err == nil {
+				v = dec
+			}
+			v = strings.Trim(v, "\" ")
+			if v != "" {
+				return sanitizeFileName(v)
+			}
+		}
+	}
+	if i := strings.Index(lower, "filename="); i >= 0 {
+		v := strings.TrimSpace(h[i+len("filename="):])
+		v = strings.Trim(v, "\"")
+		if k := strings.IndexAny(v, ";"); k >= 0 {
+			v = strings.TrimSpace(v[:k])
+		}
+		if v != "" {
+			return sanitizeFileName(v)
+		}
+	}
+	return ""
 }
 
 // probeSource: 探测源的文件大小与 Range 支持能力。
@@ -360,6 +441,9 @@ func (c *Client) probeSource(ctx context.Context, s Source) (probeResult, error)
 			return res, nil
 		}
 		if res2, ok2, err2 := c.probeGet(ctx, s); err2 == nil && ok2 {
+			if res2.name == "" {
+				res2.name = res.name
+			}
 			return res2, nil
 		}
 		return res, nil
@@ -383,18 +467,19 @@ func (c *Client) probeHead(ctx context.Context, s Source) (probeResult, bool, er
 		return probeResult{}, false, err
 	}
 	defer resp.Body.Close()
+	name := contentDispositionName(resp.Header.Get("Content-Disposition"))
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		total := contentRangeTotal(resp.Header.Get("Content-Range"))
 		if total <= 0 {
 			return probeResult{}, false, fmt.Errorf("Content-Range 无总长")
 		}
-		return probeResult{size: total, rangeOK: true}, true, nil
+		return probeResult{size: total, rangeOK: true, name: name}, true, nil
 	case http.StatusOK:
 		if resp.ContentLength <= 0 {
 			return probeResult{}, false, fmt.Errorf("HEAD 无 Content-Length")
 		}
-		return probeResult{size: resp.ContentLength, rangeOK: false}, true, nil
+		return probeResult{size: resp.ContentLength, rangeOK: false, name: name}, true, nil
 	}
 	return probeResult{}, false, fmt.Errorf("HTTP %d", resp.StatusCode)
 }
@@ -411,13 +496,14 @@ func (c *Client) probeHeadPlain(ctx context.Context, s Source) (probeResult, err
 		return probeResult{}, err
 	}
 	defer resp.Body.Close()
+	name := contentDispositionName(resp.Header.Get("Content-Disposition"))
 	if resp.StatusCode != http.StatusOK {
 		return probeResult{}, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	if resp.ContentLength <= 0 {
 		return probeResult{}, fmt.Errorf("响应无 Content-Length")
 	}
-	return probeResult{size: resp.ContentLength, rangeOK: false}, nil
+	return probeResult{size: resp.ContentLength, rangeOK: false, name: name}, nil
 }
 
 // probeGet: GET + Range 探测 —— 权威判定 Range 支持。
@@ -433,18 +519,19 @@ func (c *Client) probeGet(ctx context.Context, s Source) (probeResult, bool, err
 		return probeResult{}, false, err
 	}
 	defer resp.Body.Close() // 200 时整份 body 直接丢弃, 不下载
+	name := contentDispositionName(resp.Header.Get("Content-Disposition"))
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		total := contentRangeTotal(resp.Header.Get("Content-Range"))
 		if total <= 0 {
 			return probeResult{}, false, fmt.Errorf("Content-Range 无总长")
 		}
-		return probeResult{size: total, rangeOK: true}, true, nil
+		return probeResult{size: total, rangeOK: true, name: name}, true, nil
 	case http.StatusOK:
 		if resp.ContentLength <= 0 {
 			return probeResult{}, false, fmt.Errorf("响应无 Content-Length")
 		}
-		return probeResult{size: resp.ContentLength, rangeOK: false}, true, nil
+		return probeResult{size: resp.ContentLength, rangeOK: false, name: name}, true, nil
 	}
 	return probeResult{}, false, fmt.Errorf("HTTP %d", resp.StatusCode)
 }
@@ -630,8 +717,12 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 		}
 	}
 	want := end - start + 1
+	var body io.Reader = resp.Body
+	if l := c.limiter.Load(); l != nil {
+		body = &rateReader{r: resp.Body, l: l, ctx: ctx}
+	}
 	buf := make([]byte, want)
-	nr, err := io.ReadFull(resp.Body, buf)
+	nr, err := io.ReadFull(body, buf)
 	if err != nil {
 		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || errors.Is(err, context.DeadlineExceeded) {
 			// 传输中途断开 —— 大概率是"段太大 / 链路太慢", 交给上层拆段重试。
@@ -705,9 +796,13 @@ func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProg
 		return 0, host, &HTTPError{Code: resp.StatusCode}
 	}
 	buf := make([]byte, 1<<20)
+	var body io.Reader = resp.Body
+	if l := c.limiter.Load(); l != nil {
+		body = &rateReader{r: resp.Body, l: l, ctx: ctx}
+	}
 	var total int64
 	for {
-		n, rerr := resp.Body.Read(buf)
+		n, rerr := body.Read(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return total, host, werr

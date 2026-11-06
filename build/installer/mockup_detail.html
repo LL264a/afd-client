@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  width: 1112px; height: 720px; overflow: hidden;
+  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 13px; color: #1a1d24;
+  background:
+    radial-gradient(1100px 760px at 88% -12%, rgba(91,140,255,.14), transparent 62%),
+    radial-gradient(950px 700px at -12% 112%, rgba(124,92,255,.1), transparent 62%),
+    #eef0f6;
+  user-select: none;
+}
+/* 原生标题栏 (示意) */
+.cap { height: 32px; background: #2b2f36; color: #d7dbe2; display: flex; align-items: center; padding: 0 12px; font-size: 12px; }
+.cap .win { margin-left: auto; display: flex; gap: 18px; opacity: .85; font-family: Segoe UI, sans-serif; }
+/* 应用标题栏 */
+.tbar { height: 44px; background: rgba(255,255,255,.66); border-bottom: 1px solid rgba(13,20,40,.1); display: flex; align-items: center; gap: 12px; padding: 0 16px; }
+.logo { width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg,#5b8cff,#7c5cff); display: grid; place-items: center; color: #fff; box-shadow: 0 2px 10px rgba(91,140,255,.4); }
+.logo svg { width: 14px; height: 14px; }
+.tname { font-weight: 600; font-size: 13.5px; }
+.ver { font-size: 11px; color: #5c6472; background: rgba(255,255,255,.6); border: 1px solid rgba(13,20,40,.1); border-radius: 999px; padding: 2px 9px; }
+.spacer { flex: 1; }
+.pill { font-size: 11px; padding: 3px 11px; border-radius: 999px; background: rgba(255,255,255,.6); border: 1px solid rgba(13,20,40,.1); color: #5c6472; display: inline-flex; align-items: center; gap: 6px; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: #22a06b; display: inline-block; }
+.shell { display: flex; height: calc(720px - 32px - 44px); }
+.side { width: 72px; padding: 12px 8px; display: flex; flex-direction: column; align-items: center; gap: 6px; background: rgba(255,255,255,.66); border-right: 1px solid rgba(13,20,40,.1); }
+.nb { position: relative; width: 46px; height: 44px; border-radius: 10px; display: grid; place-items: center; color: #5c6472; }
+.nb.active { background: rgba(91,140,255,.12); border: 1px solid rgba(91,140,255,.35); color: #5b8cff; }
+.nb.active::before { content: ""; position: absolute; left: -10px; top: 10px; bottom: 10px; width: 3px; border-radius: 3px; background: #5b8cff; }
+.nb .cnt { position: absolute; top: 4px; right: 4px; min-width: 16px; height: 15px; border-radius: 999px; background: #5b8cff; color: #fff; font-size: 9.5px; font-weight: 600; line-height: 15px; text-align: center; padding: 0 4px; }
+.main { flex: 1; padding: 24px; overflow: hidden; }
+.viewhead { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+.back { color: #5c6472; font-size: 12px; }
+h2 { font-size: 17px; font-weight: 600; letter-spacing: -.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 620px; }
+.tabs { display: flex; gap: 2px; margin-bottom: 12px; border-bottom: 1px solid rgba(13,20,40,.1); }
+.tab { padding: 8px 16px; font-size: 12.5px; color: #5c6472; border-bottom: 2px solid transparent; font-weight: 500; }
+.tab.active { color: #5b8cff; border-bottom-color: #5b8cff; }
+.card { background: rgba(255,255,255,.74); border: 1px solid rgba(13,20,40,.1); border-radius: 16px; padding: 14px 16px; margin-bottom: 12px; box-shadow: 0 1px 2px rgba(30,40,70,.08), 0 4px 12px rgba(30,40,70,.08); }
+.pbar { height: 12px; border-radius: 999px; background: rgba(13,20,40,.08); overflow: hidden; }
+.pfill { height: 100%; width: 74.7%; border-radius: 999px; background: linear-gradient(90deg,#5b8cff,#6f9bff); }
+.srcrow { display: flex; align-items: center; margin-top: 10px; font-size: 12px; color: #5c6472; }
+.srcdot { width: 7px; height: 7px; border-radius: 50%; background: #22a06b; margin-right: 7px; }
+.srcrow b { color: #1a1d24; font-weight: 500; }
+.srcrow .right { margin-left: auto; font-variant-numeric: tabular-nums; }
+
+/* ====== 新增: 任务速度 hero 条 (本次改动的核心) ====== */
+.hero { display: grid; grid-template-columns: 1.35fr 1fr 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+.hcard { background: rgba(255,255,255,.74); border: 1px solid rgba(13,20,40,.1); border-radius: 16px; padding: 14px 18px 12px; box-shadow: 0 1px 2px rgba(30,40,70,.08), 0 4px 12px rgba(30,40,70,.08); }
+.hcard .k { font-size: 11px; color: #5c6472; display: flex; align-items: center; gap: 6px; }
+.hcard .v { margin-top: 4px; font-weight: 650; font-size: 20px; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+.hcard .v small { font-size: 12px; font-weight: 500; color: #5c6472; margin-left: 4px; }
+/* 实时速度 = 主角: 大一号 + 品牌色 + 呼吸点 */
+.hcard.hero-speed { background: linear-gradient(135deg, rgba(91,140,255,.14), rgba(124,92,255,.10)); border-color: rgba(91,140,255,.35); }
+.hcard.hero-speed .k { color: #5b8cff; font-weight: 600; }
+.hcard.hero-speed .v { color: #5b8cff; font-size: 28px; display: flex; align-items: baseline; }
+.hcard.hero-speed .pulse { width: 8px; height: 8px; border-radius: 50%; background: #22a06b; animation: pu 1.6s ease-in-out infinite; }
+@keyframes pu { 0%,100% { opacity: 1; } 50% { opacity: .4; } }
+/* 标注 (仅预览图用) */
+.tag-new {
+  position: absolute; margin-top: -10px;
+  background: #22a06b; color: #fff; font-size: 11px; font-weight: 600;
+  padding: 3px 10px; border-radius: 999px; box-shadow: 0 4px 12px rgba(34,160,107,.35);
+}
+.hero-wrap { position: relative; }
+/* kv 表 */
+.kvgrid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 28px; }
+.kv { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px dashed rgba(13,20,40,.1); font-size: 12.5px; }
+.kv .k { color: #5c6472; }
+.kv .op { background: rgba(255,255,255,.74); border: 1px solid rgba(13,20,40,.1); border-radius: 6px; padding: 2px 8px; font-size: 11px; color: #1a1d24; }
+svg.ic { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+</style>
+</head>
+<body>
+<div class="cap">AFD 客户端<span class="win">&nbsp;&nbsp;—&nbsp;&nbsp;▢&nbsp;&nbsp;✕</span></div>
+<div class="tbar">
+  <div class="logo"><svg class="ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg></div>
+  <span class="tname">AFD 客户端</span>
+  <span class="ver">v0.14.0</span>
+  <span class="spacer"></span>
+  <span class="pill"><span class="dot"></span><span id="gs">26.0 MB/s</span></span>
+</div>
+<div class="shell">
+  <div class="side">
+    <div class="nb active" style="color:#5b8cff"><svg class="ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg><span class="cnt">1</span></div>
+    <div class="nb"><svg class="ic" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><path d="M6 6.5h.01"/><path d="M6 17.5h.01"/></svg></div>
+    <div class="nb"><svg class="ic" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></div>
+    <div class="nb"><svg class="ic" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg></div>
+    <div class="nb"><svg class="ic" viewBox="0 0 24 24"><path d="M21 4h-7"/><path d="M10 4H3"/><path d="M21 12h-9"/><path d="M8 12H3"/><path d="M21 20h-5"/><path d="M12 20H3"/><path d="M14 2v4"/><path d="M8 10v4"/><path d="M16 18v4"/></svg></div>
+  </div>
+  <div class="main">
+    <div class="viewhead">
+      <span class="back">‹ 返回</span>
+      <h2>【2026-11-01 19-20-29】[十元酱[萌！].flv</h2>
+      <span class="spacer"></span>
+      <span class="pill">下载中 · 8 连接</span>
+    </div>
+    <div class="tabs">
+      <span class="tab active">概览</span><span class="tab">来源</span><span class="tab">分块</span><span class="tab">链接</span>
+    </div>
+    <div class="card">
+      <div class="pbar"><div class="pfill"></div></div>
+      <div class="srcrow"><span class="srcdot"></span><b>zfsz.ll264a.cn</b> 808 MB<span class="right">808 MB / 1.06 GB</span></div>
+    </div>
+    <div class="hero-wrap">
+      <div class="tag-new">新增 · 任务速度一眼可见</div>
+      <div class="hero">
+        <div class="hcard hero-speed">
+          <div class="k"><span class="pulse"></span>实时速度</div>
+          <div class="v">26.0<small>MB/s</small></div>
+        </div>
+        <div class="hcard"><div class="k">剩余时间</div><div class="v">0 分 11 秒</div></div>
+        <div class="hcard"><div class="k">平均速度</div><div class="v">24.5<small>MB/s</small></div></div>
+        <div class="hcard"><div class="k">已用时间</div><div class="v">0 分 33 秒</div></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="kvgrid">
+        <div class="kv"><span class="k">类型</span><span>HTTP 直链</span></div>
+        <div class="kv"><span class="k">状态</span><span>下载中 · 8 连接</span></div>
+        <div class="kv"><span class="k">来源数</span><span>1</span></div>
+        <div class="kv"><span class="k">保存位置</span><span style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">E:\Download\Afd\【2026-11-01 19-20-29】[十元酱[萌！].flv</span></div>
+        <div class="kv"><span class="k">创建时间</span><span>11-06 01:59</span></div>
+        <div class="kv"><span class="k">SHA-256</span><span>—（完成后自动计算）</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

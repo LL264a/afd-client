@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -26,11 +27,13 @@ type FileEntry struct {
 }
 
 // LibraryView: 文件库视图 (当前路径 + 条目 + 截断标记)。
+// Entries = 服务器文件; LocalEntries = 仅本地存在的文件 (两层分开展示, v0.14.3)。
 type LibraryView struct {
-	Path      string         `json:"path"`
-	Entries   []LibraryEntry `json:"entries"`
-	Truncated bool           `json:"truncated"`
-	Total     int            `json:"total"`
+	Path         string         `json:"path"`
+	Entries      []LibraryEntry `json:"entries"`
+	LocalEntries []LibraryEntry `json:"local_entries,omitempty"`
+	Truncated    bool           `json:"truncated"`
+	Total        int            `json:"total"`
 }
 
 // LibraryEntry: 文件库条目 —— 同名文件在多台服务器上存在时合并成一条。
@@ -41,6 +44,14 @@ type LibraryEntry struct {
 	ModTime string          `json:"mod_time"`
 	IsDir   bool            `json:"is_dir"`
 	Sources []LibrarySource `json:"sources"`
+
+	// 本地状态感知 (v0.13.1): 已下载 → 主按钮"打开文件"; v0.13.2 全状态标注。
+	Downloaded  bool    `json:"downloaded"`
+	LocalOnly   bool    `json:"local_only,omitempty"` // 服务器没有、仅本地存在 (v0.14.1)
+	LocalPath   string  `json:"local_path,omitempty"`
+	TaskID      string  `json:"task_id,omitempty"`
+	TaskStatus  string  `json:"task_status,omitempty"` // down | queued | error | paused
+	TaskPct     float64 `json:"task_pct,omitempty"`
 }
 
 // LibrarySource: 文件库条目在某一台服务器上的存在。
@@ -195,7 +206,176 @@ func (m *Manager) FileLibrary(relPath string) (LibraryView, error) {
 		}
 		return out[i].Name < out[j].Name
 	})
-	return LibraryView{Path: relPath, Entries: out, Truncated: truncated, Total: len(out)}, nil
+	m.annotateLocalState(out)
+	// 本地合并 (v0.14.3): 本地已有但服务器列表没有的文件 → 独立的
+	// LocalEntries (前端分"服务器文件/本地文件"两层展示, 不混排)
+	locals := m.mergeLocalOnly(out, relPath)
+	return LibraryView{Path: relPath, Entries: out, LocalEntries: locals, Truncated: truncated, Total: len(out)}, nil
+}
+
+// mergeLocalOnly: 找出下载目录 (含 relPath 子目录) 里"本地存在但服务器列表
+// 没列"的文件, 作为独立切片返回 (LocalOnly=true, Downloaded=true)。
+func (m *Manager) mergeLocalOnly(entries []LibraryEntry, relPath string) []LibraryEntry {
+	known := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		known[e.Path] = true
+	}
+	dlDir := m.DownloadDir()
+	sub := filepath.FromSlash(relPath)
+	scanDir := dlDir
+	if sub != "" {
+		scanDir = filepath.Join(dlDir, sub)
+	}
+	var locals []LibraryEntry
+	seen := map[string]bool{}
+
+	add := func(full, rel, name string, size int64, modTime string) {
+		if seen[rel] || known[rel] {
+			return
+		}
+		seen[rel] = true
+		locals = append(locals, LibraryEntry{
+			Name: name, Path: rel, Size: size, ModTime: modTime,
+			Downloaded: true, LocalOnly: true, LocalPath: full,
+		})
+	}
+	// 磁盘扫描: 当前目录层级里"服务器没列"的本地文件补进来
+	// (直链下载 / 服务器已删的文件都靠这里显示)
+	if fis, err := os.ReadDir(scanDir); err == nil {
+		for _, de := range fis {
+			if de.IsDir() {
+				continue
+			}
+			info, err := de.Info()
+			if err != nil {
+				continue
+			}
+			rel := de.Name()
+			if relPath != "" {
+				rel = relPath + "/" + de.Name()
+			}
+			if known[rel] || seen[rel] {
+				continue
+			}
+			full := filepath.Join(scanDir, de.Name())
+			add(full, rel, de.Name(), info.Size(), info.ModTime().Format("2006-01-02 15:04"))
+		}
+	}
+	if len(locals) == 0 {
+		return nil
+	}
+	sort.SliceStable(locals, func(i, j int) bool {
+		return locals[i].Name < locals[j].Name
+	})
+	return locals
+}
+
+// annotateLocalState: 给文件库条目标注本地状态 (v0.13.1; v0.13.2 扩展全状态)。
+//
+// IDM 逻辑: 状态是一等公民 —— 行上显示 下载完成/下载中/下载失败/排队中/已暂停,
+// 操作只按状态给: 完成→打开文件, 失败→重新下载, 未下载→下载。
+// 优先级: 任务 (非 done 的都算, 含失败/暂停) > 历史命中 > 磁盘同名同大小。
+func (m *Manager) annotateLocalState(entries []LibraryEntry) {
+	m.mu.Lock()
+	type act struct {
+		id, st string
+		pct    float64
+	}
+	active := map[string]act{}
+	for _, t := range m.tasks {
+		t.mu.Lock()
+		rel, id := t.relPath, t.id
+		pct := 0.0
+		if t.size > 0 {
+			pct = float64(t.doneBytes.Load()) / float64(t.size) * 100
+		}
+		t.mu.Unlock()
+		// status() 自己要拿 t.mu —— 必须在释放后再调 (Mutex 不可重入)
+		if rel == "" {
+			continue
+		}
+		if st := t.status(); st != "done" {
+			if _, ok := active[rel]; !ok {
+				active[rel] = act{id: id, st: st, pct: pct}
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	dlDir := m.DownloadDir()
+
+	for i := range entries {
+		e := &entries[i]
+		if e.IsDir {
+			continue
+		}
+		// ① 同 relPath 的任务 (非 done): 下载中/排队/失败/暂停都算
+		if a, ok := active[e.Path]; ok {
+			e.TaskID, e.TaskStatus, e.TaskPct = a.id, a.st, a.pct
+			continue
+		}
+		// ② 磁盘命中: 下载目录同名同大小 → 已下载
+		p := filepath.Join(dlDir, filepath.FromSlash(e.Path))
+		if fi, err := os.Stat(p); err == nil && fi.Size() == e.Size {
+			e.Downloaded, e.LocalPath = true, p
+		}
+	}
+}
+
+// DeleteLocalFile: 删除本地文件 (文件库「本地文件」组的删除)。
+// 路径必须在下载目录内 (防穿越); 断点状态文件一并清理。
+func (m *Manager) DeleteLocalFile(full string) error {
+	full = strings.TrimSpace(full)
+	if full == "" {
+		return errors.New("路径为空")
+	}
+	dlDir, err := filepath.Abs(m.DownloadDir())
+	if err != nil {
+		return err
+	}
+	abs, err := filepath.Abs(full)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(dlDir, abs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errors.New("路径不在下载目录内")
+	}
+	if err := os.Remove(abs); err != nil {
+		return err
+	}
+	_ = os.Remove(abs + stateSuffix) // 断点状态一并清 (没有则忽略)
+	return nil
+}
+
+// DeleteServerFile: 删除服务器上的文件 (POST /api/files/delete, 逐台已登录
+// 服务器 best-effort)。任意一台删成功即视为成功; 全部失败返回聚合错误。
+func (m *Manager) DeleteServerFile(relPath string) error {
+	if m.Session().Mode != "cluster" {
+		return errors.New("未登录服务器")
+	}
+	relPath = strings.Trim(path.Clean("/"+strings.ReplaceAll(relPath, "\\", "/")), "/")
+	if relPath == "" {
+		return errors.New("路径为空")
+	}
+	body, _ := json.Marshal(map[string]string{"path": relPath})
+	servers := m.loggedServers()
+	if len(servers) == 0 {
+		return errors.New("未登录服务器")
+	}
+	var errs []string
+	deleted := 0
+	for _, srv := range servers {
+		if _, err := m.cl.panelPostJSON(srv, "/api/files/delete", body); err != nil {
+			errs = append(errs, srv.URL+": "+err.Error())
+			continue
+		}
+		deleted++
+	}
+	if deleted == 0 {
+		return fmt.Errorf("删除失败: %s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 // sourcesForFile: 在所有已登录服务器上找同一个相对路径的文件 → 生成多源列表。

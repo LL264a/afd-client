@@ -120,6 +120,7 @@ func (n *dispatchNode) handler() http.Handler {
 // 且 Range 头跨重定向保留 (否则拿到的不是分段而是整份)。
 func TestV080_Follows302Dispatch(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	payload := make([]byte, 5<<20)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
@@ -189,6 +190,7 @@ func TestV080_Follows302Dispatch(t *testing.T) {
 // 报出可读的错误 (而不是静默卡住或写坏文件)。
 func TestV080_DispatchWithoutValidToken_Fails(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	payload := make([]byte, 1<<20)
 	node := &dispatchNode{secret: "another-secret", payload: payload} // 签名密钥不同
 	nodeSrv := httptest.NewServer(node.handler())
@@ -236,6 +238,7 @@ func TestV080_DispatchWithoutValidToken_Fails(t *testing.T) {
 // 记到面板源头上 —— 真实集群里 HK 出了一半字节, UI 却只显示 SZ 一个节点。
 func TestV080_RedirectNodeAttribution(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	// 40MB → 5 段: 冷启动侦察门会把首段串行化 (先自答建立入口基线),
 	// 旁路探测需要一两个拒跟周期才能把节点速度测出来放行 —— 任务太短
 	// 会在探测完成前跑完, 节点拿不到段 (竞态 flaky)。
@@ -336,6 +339,7 @@ func TestV080_RedirectNodeAttribution(t *testing.T) {
 // 面板源打成"已停用", 多源任务失去轮转能力。
 func TestV080_Dispatch404DoesNotPenalizeSource(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	payload := make([]byte, 20<<20) // 20MB → 3 段
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
@@ -420,6 +424,7 @@ func TestV080_Dispatch404DoesNotPenalizeSource(t *testing.T) {
 // 跨境节点远慢于入口时 (实测 SZ 25MB/s vs HK 0.4MB/s), 锁定反而更快。
 func TestV080_PinEntryLocksToEntryServer(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	payload := make([]byte, 12<<20)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
@@ -513,6 +518,7 @@ func TestV080_PinEntryLocksToEntryServer(t *testing.T) {
 // 任务拖到慢源的速度 (实测 HK 0.4MB/s 把 SZ 25MB/s 拖成 0.21MB/s)。
 func TestV080_SlowSourceDemoted(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	big := make([]byte, 8<<20) // 8MB → 8 段 (1MB/段)
 	if _, err := rand.Read(big); err != nil {
 		t.Fatal(err)
@@ -601,6 +607,7 @@ func TestV080_SlowSourceDemoted(t *testing.T) {
 // 同时断言无拆段级联 (慢节点超时不再触发全局 shrinkPending)。
 func TestV080_AdaptiveAvoidanceProbesCheaply(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	payload := make([]byte, 16<<20) // 16MB → 4 段 (4MB/段)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
@@ -710,6 +717,7 @@ func TestV080_AdaptiveAvoidanceProbesCheaply(t *testing.T) {
 // 吞吐。慢节点 (每请求拖 600ms) 的测得速度必须显著低于快节点 (即时)。
 func TestV080_SpeedTestAll(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	payload := make([]byte, 16<<20)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
@@ -815,6 +823,7 @@ func TestV080_SpeedTestAll(t *testing.T) {
 // 报错 "重试 6 次仍失败: 已暂停", 但这是用户自己点的暂停。
 func TestV080_PauseIsNotAnError(t *testing.T) {
 	useTempConfig(t)
+	useTempDownloadDir(t)
 	payload := make([]byte, 24<<20)
 	srv := httptest.NewServer(&slowRangeServer{payload: payload, delay: 150 * time.Millisecond})
 	defer srv.Close()

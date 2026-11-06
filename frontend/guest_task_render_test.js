@@ -142,27 +142,25 @@ setTimeout(() => {
   let fail = 0;
   const check = (cond, msg) => { console.log((cond ? "PASS " : "FAIL ") + msg); if (!cond) fail++; };
 
-  // --- 游客任务 ---
+  // --- 游客任务 (来源信息并入概览, v0.13.2) ---
   global.__setTasks([guestTask]);
   global.__openDetail("u1");
-  global.__setTab("nodes");
+  global.__setTab("ov");
   global.__renderDetail();
-  const g = el("dt-nodes")._html;
-  check(g.includes("下载来源"), "游客任务节点页签显示「下载来源」");
+  const g = el("dt-ov")._html;
+  check(g.includes("127.0.0.1"), "游客任务概览显示下载来源主机");
   check(!g.includes("供流中"), "游客任务不含「供流中」");
   check(!g.includes("节点进度"), "游客任务不含「节点进度」表头");
   check(!g.includes("SZ") && !g.includes("HK"), "游客任务不含 SZ/HK");
-  check(g.includes("127.0.0.1"), "游客任务显示下载来源主机");
 
   // --- 集群任务 ---
   global.__setTasks([clusterTask]);
   global.__openDetail("t1");
-  global.__setTab("nodes");
+  global.__setTab("ov");
   global.__renderDetail();
-  const c = el("dt-nodes")._html;
-  check(c.includes("供流中"), "多源任务来源页签显示「供流中」");
-  check(c.includes("贡献占比"), "多源任务含贡献占比列 (v0.8.2 改口径)");
-  check(c.includes("SZ") && c.includes("HK"), "集群任务显示 SZ/HK 各自分段");
+  const c = el("dt-ov")._html;
+  check(c.includes("SZ") && c.includes("HK"), "集群任务概览显示 SZ/HK 各自分段");
+  check(c.includes('class="bar"'), "来源行带贡献占比小条 (v0.8.2 口径)");
 
   // --- 链接页签 ---
   global.__setTab("links");
@@ -179,7 +177,7 @@ setTimeout(() => {
 
   // --- 任务卡片可打开详情 ---
   check(row.includes('data-open="u1"'), "任务卡片带 data-open");
-  check(appjs.includes('closest("[data-open]")'), "app.js 有 data-open 点击处理器");
+  check(appjs.includes('closest("#dl-list [data-open]")'), "app.js 有 data-open 点击处理器");
 
   // --- 排队态 ---
   const queued = Object.assign({}, guestTask, { status: "queued" });
@@ -199,12 +197,11 @@ setTimeout(() => {
   };
   global.__setTasks([sickTask]);
   global.__openDetail("t2");
-  global.__setTab("nodes");
+  global.__setTab("ov");
   global.__renderDetail();
-  const h = el("dt-nodes")._html;
+  const h = el("dt-ov")._html;
   check(h.includes("已停用"), "停用的源显示「已停用」");
   check(h.includes("降级中") || h.includes("已停用"), "失败过的源有降级标记");
-  check(h.includes("供流中"), "正常源显示「供流中」");
 
   // --- 概览页: 打开所在目录 ---
   global.__setTab("ov");
@@ -229,7 +226,8 @@ setTimeout(() => {
   global.__refreshLibrary("").then(() => {
     const lb = el("lib-body")._html;
     check(lb.includes("movie.mp4"), "文件库列出文件");
-    check(lb.includes("多源下载"), "文件库文件有多源下载按钮");
+    check(lb.includes('data-lib-dl="movie.mp4"'), "未下载文件有下载按钮");
+    check(lb.includes(">多源下载<"), "未下载文件按钮文案为「多源下载」");
     check(lb.includes("2 源"), "同名文件在两台服务器上 → 标记 2 源");
     check(lb.includes("data-lib-open=\"sub\""), "目录条目有打开按钮");
     const crumbs = el("lib-crumbs")._html;
@@ -277,10 +275,10 @@ setTimeout(() => {
     global.__openDetail("t9");
     global.__setTab("ov");
     global.__renderDetail();
-    const ovHtml = el("dt-ov")._html;
+    const ovHtml131 = el("dt-ov")._html;
     // 第一段宽度应配 100/500, 第二段 400/500 —— 同序
-    const segWidths = [...ovHtml.matchAll(/style="width:([\d.]+)%"/g)].map(m => parseFloat(m[1]));
-    const legendNames = [...ovHtml.matchAll(/class="sw (sz|hk|one|alt)"><\/span>([^<]+) <b>/g)].map(m => m[2]);
+    const segWidths = [...ovHtml131.matchAll(/style="width:([\d.]+)%"/g)].map(m => parseFloat(m[1]));
+    const legendNames = [...ovHtml131.matchAll(/class="sw (sz|hk|one|alt)"><\/span>([^<]+) <b>/g)].map(m => m[2]);
     check(segWidths.length >= 2, "概览分段条有多段");
     if (segWidths.length >= 2 && legendNames.length >= 2) {
       check(segWidths[0] < segWidths[1], "贡献多的源分段更宽 (bb 400 > aa 100)");
@@ -309,12 +307,11 @@ setTimeout(() => {
     check(rs[1].label === "afd.ll264a.xyz" && rs[1].discovered, "HK 标记为 302 调度节点");
     global.__setTasks([redirectTask]);
     global.__openDetail("t10");
-    global.__setTab("nodes");
+    global.__setTab("ov");
     global.__renderDetail();
-    const nodesHtml = el("dt-nodes")._html;
-    check(nodesHtml.includes("afd.ll264a.xyz"), "来源表列出 302 节点 HK");
-    check(nodesHtml.includes("302 调度节点"), "来源表类型列标出 302 调度节点");
-    check(nodesHtml.includes("供流中"), "health 徽标按 label 合入 (SZ 供流中)");
+    const ovHtmlV1312 = el("dt-ov")._html;
+    check(ovHtmlV1312.includes("afd.ll264a.xyz"), "概览来源行列出 302 节点 HK");
+    check(ovHtmlV1312.includes("afd.ll264a.xin"), "概览来源行列出配置源 SZ");
 
     check(appjs.includes("NotificationsRequest"), "app.js 调用系统通知 API (下载完成)");
 

@@ -6,6 +6,7 @@ package engine
 // 等同于"已登录", 泄露即等于泄露面板账号。写入一律 0600。
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -43,6 +44,28 @@ type Config struct {
 	// (如 SZ 满速 25MB/s 而 HK 跨境 0.4MB/s, 轮询反而拖慢一半)。
 	// 只影响**新建**的任务。
 	PinEntry bool `json:"pin_entry,omitempty"`
+	// SpeedLimitMBps: 全局下载速度上限 (MB/s, 0 = 不限)。
+	SpeedLimitMBps int `json:"speed_limit_mbps,omitempty"`
+	// CloseAction: 点窗口右上角 × 的行为: ""(=ask 首次询问) | tray 缩到托盘 | exit 直接退出。
+	CloseAction string `json:"close_action,omitempty"`
+	// ClipboardMonitor: 监视剪贴板中的下载链接。
+	ClipboardMonitor bool `json:"clipboard_monitor,omitempty"`
+	// ClipboardAuto: 检测到链接后免确认直接建任务 (配合 ClipboardMonitor)。
+	ClipboardAuto bool `json:"clipboard_auto,omitempty"`
+	// AfterDone: 全部任务完成后的动作: ""(无) | exit 退出客户端 | shutdown 关机。
+	AfterDone string `json:"after_done,omitempty"`
+	// SkipConfirm: 跳过下载前确认对话框 (默认 false = 先探测确认, IDM 惯例)。
+	SkipConfirm bool `json:"skip_confirm,omitempty"`
+	// ConflictPolicy: 重名文件策略: ""(=auto-rename) | overwrite | ask。
+	ConflictPolicy string `json:"conflict_policy,omitempty"`
+	// Theme: 应用主题: ""(=default 默认暗色) | light 白色 | black 纯黑 | custom 自定义。
+	Theme string `json:"theme,omitempty"`
+	// ThemeRGB: custom 主题的背景色 "R,G,B" (各 0-255)。
+	ThemeRGB string `json:"theme_rgb,omitempty"`
+	// BGImage: 背景图片绝对路径 (空 = 无壁纸)。
+	BGImage string `json:"bg_image,omitempty"`
+	// BGDim: 背景图暗化百分比 0-90 (0 = 不暗化)。
+	BGDim int `json:"bg_dim,omitempty"`
 
 	mu sync.Mutex // 串行化落盘 (见 save)
 }
@@ -73,12 +96,11 @@ func LoadConfig() (*Config, error) {
 		}
 		return nil, err
 	}
-	var c Config
-	if err := json.Unmarshal(b, &c); err == nil && (len(c.Servers) > 0 || c.RememberedURL != "" ||
-		c.DownloadDir != "" || c.MaxConcurrent != 0 || c.ChunkMB != 0) {
-		return &c, nil
-	}
-	// 旧格式: 只取地址, 不取 token
+	// 容错: 用户拿记事本手工改配置, 存出来常带 UTF-8 BOM —— json 会整体
+	// 解析失败, 所有设置静默丢失。剥掉 BOM 再解。
+	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+	// 旧格式 (顶层 "nodes" 数组): 只取地址, 不取 token —— 必须先于新格式判断,
+	// 否则旧文件也能解进 Config (字段全零) 而丢掉迁移。
 	var legacy struct {
 		Nodes []struct {
 			URL   string `json:"url"`
@@ -91,7 +113,56 @@ func LoadConfig() (*Config, error) {
 		_ = c.save()
 		return c, nil
 	}
+	// 新格式: 能解就收。不再逐字段判"是否值得收" —— 每加一个设置字段都得
+	// 记得改那个判断, 已经为它修过两次 (v0.10.0 BOM/主题两坑)。
+	var c Config
+	if err := json.Unmarshal(b, &c); err == nil {
+		return &c, nil
+	}
+	// 解析失败 → 试一次容错修复: 手写配置里 Windows 路径常写成单反斜杠
+	// (E:\Download\wall.png —— "\W" 是非法 JSON 转义, 整份配置会被判死,
+	// 全部设置静默回默认)。把非法的 "\X" 修正为 "\\X" 再试。
+	if json.Unmarshal(repairInvalidEscapes(b), &c) == nil {
+		return &c, nil
+	}
 	return &Config{}, nil
+}
+
+// repairInvalidEscapes: 字符串外把非法的 "\X" (X 不属于合法转义字符)
+// 修正为 "\\X"; 合法转义 (\" \\ \/ \b \f \n \r \t \uXXXX) 原样保留。
+func repairInvalidEscapes(b []byte) []byte {
+	out := make([]byte, 0, len(b)+16)
+	inStr := false
+	for i := 0; i < len(b); i++ {
+		ch := b[i]
+		if !inStr {
+			if ch == '"' {
+				inStr = true
+			}
+			out = append(out, ch)
+			continue
+		}
+		if ch == '\\' && i+1 < len(b) {
+			n := b[i+1]
+			switch n {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				out = append(out, ch, n) // 合法转义
+				i++
+				continue
+			case 'u':
+				out = append(out, ch, n) // \uXXXX 信任为合法
+				i++
+				continue
+			}
+			out = append(out, ch, ch) // 非法转义 → 双写成 "\\X"
+			continue
+		}
+		if ch == '"' {
+			inStr = false
+		}
+		out = append(out, ch)
+	}
+	return out
 }
 
 func (c *Config) save() error {
@@ -117,7 +188,11 @@ func (c *Config) currentServer() Server {
 //
 // Windows: 有 E: 盘用 E:\Download, 否则用户目录下的 Downloads;
 // 其他平台: ~/Downloads。
+// 测试钩子: AFD_CLIENT_TEST_DLDIR 环境变量优先 (useTempDownloadDir)。
 func DefaultDownloadDir() string {
+	if p := os.Getenv("AFD_CLIENT_TEST_DLDIR"); p != "" {
+		return p
+	}
 	if runtime.GOOS == "windows" {
 		if _, err := os.Stat("E:\\"); err == nil {
 			return `E:\Download`

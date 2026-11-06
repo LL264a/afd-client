@@ -14,4 +14,11 @@ func wailsEventsEmit(event string) {
 	}
 }
 
+// wailsEventsEmitData: 带数据的事件 (剪贴板检测结果等)。
+func wailsEventsEmitData(event string, data ...interface{}) {
+	if appCtx != nil {
+		runtime.EventsEmit(appCtx, event, data...)
+	}
+}
+
 var appCtx context.Context

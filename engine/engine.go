@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,6 +82,15 @@ type TaskView struct {
 	Sources []string           `json:"sources,omitempty"` // 任务的源列表 (Label)
 	Health  []SourceHealthView `json:"health,omitempty"`  // 各源健康度
 	Chunks  []ChunkView        `json:"chunks"`
+	SHA256  string             `json:"sha256,omitempty"`   // 完成后的文件指纹 (后台计算)
+	Hashing bool               `json:"hashing,omitempty"`  // 指纹还在算
+	Verify  string             `json:"verify,omitempty"`   // ok | mismatch (有预期指纹时才有)
+	SourceURLs []string        `json:"source_urls,omitempty"` // 各源下载地址 (去凭证, 复制链接用)
+
+	// IDM 式任务信息 (v0.13.1): 已用秒数 / 平均速度 MB/s / 排队位次 (1 起, 0=不在排队)
+	ElapsedSec int64   `json:"elapsed_sec,omitempty"`
+	AvgSpeed   float64 `json:"avg_speed,omitempty"`
+	QueuePos   int     `json:"queue_pos,omitempty"`
 }
 
 // SessionView: 会话状态 (UI 门控数据源)。
@@ -100,10 +110,21 @@ type ServerView struct {
 
 // SettingsView: 客户端设置 (UI 设置页)。
 type SettingsView struct {
-	DownloadDir   string `json:"download_dir"`
-	MaxConcurrent int    `json:"max_concurrent"` // 0 = 不限
-	ChunkMB       int    `json:"chunk_mb"`
-	PinEntry      bool   `json:"pin_entry"` // 锁定入口节点 (拒跟 302 到其它节点)
+	DownloadDir      string `json:"download_dir"`
+	MaxConcurrent    int    `json:"max_concurrent"`     // 0 = 不限
+	ChunkMB          int    `json:"chunk_mb"`
+	PinEntry         bool   `json:"pin_entry"`          // 锁定入口节点 (拒跟 302 到其它节点)
+	SpeedLimitMBps   int    `json:"speed_limit_mbps"`   // 全局速度上限 (0 = 不限)
+	CloseAction      string `json:"close_action"`       // 点窗口 X: ""(=ask 询问) | tray | exit
+	ClipboardMonitor bool   `json:"clipboard_monitor"`  // 监视剪贴板链接
+	ClipboardAuto    bool   `json:"clipboard_auto"`     // 检测到链接免确认直接建任务
+	AfterDone        string `json:"after_done"`         // 全部完成后: ""(无) | exit | shutdown
+	Theme            string `json:"theme"`              // default | light | black | custom
+	ThemeRGB         string `json:"theme_rgb"`          // custom 背景色 "R,G,B"
+	BGImage          string `json:"bg_image"`           // 壁纸绝对路径 (空 = 无)
+	BGDim            int    `json:"bg_dim"`             // 壁纸暗化 0-90
+	ConfirmDownload  bool   `json:"confirm_download"`   // 下载前先探测确认 (默认开)
+	ConflictPolicy   string `json:"conflict_policy"`    // auto-rename | overwrite | ask
 }
 
 // Manager: 管理会话与全部下载任务。
@@ -125,6 +146,10 @@ type Manager struct {
 
 	// manifestMu: 串行化任务清单的落盘 (见 saveManifest)。
 	manifestMu sync.Mutex
+
+	// 「下载完成后动作」(全部任务结束且无暂停任务时触发一次; 新任务启动时复位)
+	onAllDoneFn    func(action string)
+	afterDoneFired atomic.Bool
 
 	// 节点显示名缓存 (见 nodeNamesFor): key = 服务器 URL, TTL 5 分钟。
 	nodeNameMu    sync.Mutex
@@ -165,6 +190,7 @@ func NewManager() (*Manager, error) {
 		manifestPath: filepath.Join(filepath.Dir(ConfigPath()), "afd-client-tasks.json"),
 	}
 	m.cl.setSession(m.currentServer())
+	m.applyRateLimit()
 	m.loadManifest()
 	return m, nil
 }
@@ -243,12 +269,26 @@ func (m *Manager) PinEntry() bool {
 func (m *Manager) Settings() SettingsView {
 	m.mu.Lock()
 	v := SettingsView{
-		DownloadDir:   m.conf.DownloadDir,
-		MaxConcurrent: m.conf.MaxConcurrent,
-		ChunkMB:       m.conf.ChunkMB,
-		PinEntry:      m.conf.PinEntry,
+		DownloadDir:      m.conf.DownloadDir,
+		MaxConcurrent:    m.conf.MaxConcurrent,
+		ChunkMB:          m.conf.ChunkMB,
+		PinEntry:         m.conf.PinEntry,
+		SpeedLimitMBps:   m.conf.SpeedLimitMBps,
+		CloseAction:      m.conf.CloseAction,
+		ClipboardMonitor: m.conf.ClipboardMonitor,
+		ClipboardAuto:    m.conf.ClipboardAuto,
+		AfterDone:        m.conf.AfterDone,
+		Theme:            m.conf.Theme,
+		ThemeRGB:         m.conf.ThemeRGB,
+		BGImage:          m.conf.BGImage,
+		BGDim:            m.conf.BGDim,
+		ConfirmDownload:  !m.conf.SkipConfirm,
+		ConflictPolicy:   m.conflictPolicyLocked(),
 	}
 	m.mu.Unlock()
+	if v.Theme == "" {
+		v.Theme = "default"
+	}
 	if v.DownloadDir == "" {
 		v.DownloadDir = DefaultDownloadDir()
 	}
@@ -256,6 +296,285 @@ func (m *Manager) Settings() SettingsView {
 		v.ChunkMB = int(ChunkSize >> 20)
 	}
 	return v
+}
+
+// SetSpeedLimitMBps: 全局下载速度上限 (MB/s, 0 = 不限)。立即生效。
+func (m *Manager) SetSpeedLimitMBps(n int) error {
+	if n < 0 {
+		n = 0
+	}
+	if n > 20000 {
+		n = 20000
+	}
+	m.mu.Lock()
+	m.conf.SpeedLimitMBps = n
+	m.mu.Unlock()
+	m.applyRateLimit()
+	return m.conf.save()
+}
+
+// applyRateLimit: 把配置里的限速换算成令牌桶挂到下载客户端 (0 = 不限)。
+func (m *Manager) applyRateLimit() {
+	m.mu.Lock()
+	n := m.conf.SpeedLimitMBps
+	m.mu.Unlock()
+	if n > 0 {
+		m.cl.setRateLimiter(NewRateLimiter(int64(n) << 20))
+	} else {
+		m.cl.setRateLimiter(nil)
+	}
+}
+
+// CloseAction: 点窗口 X 的行为 ("" = ask)。
+func (m *Manager) CloseAction() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.conf.CloseAction == "" {
+		return "ask"
+	}
+	return m.conf.CloseAction
+}
+
+// SetCloseAction: 设置点窗口 X 的行为 ("ask" | "tray" | "exit")。
+func (m *Manager) SetCloseAction(s string) error {
+	switch s {
+	case "ask", "tray", "exit":
+	default:
+		return errors.New("无效的关闭行为: " + s)
+	}
+	m.mu.Lock()
+	if s == "ask" {
+		s = ""
+	}
+	m.conf.CloseAction = s
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// ClipboardMonitor / SetClipboardMonitor: 剪贴板监视开关。
+func (m *Manager) ClipboardMonitor() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conf.ClipboardMonitor
+}
+
+func (m *Manager) SetClipboardMonitor(on bool) error {
+	m.mu.Lock()
+	m.conf.ClipboardMonitor = on
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// ClipboardAuto / SetClipboardAuto: 检测到链接是否免确认直接建任务。
+func (m *Manager) ClipboardAuto() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conf.ClipboardAuto
+}
+
+func (m *Manager) SetClipboardAuto(on bool) error {
+	m.mu.Lock()
+	m.conf.ClipboardAuto = on
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// AfterDone / SetAfterDone: 下载完成后动作 ("" | "exit" | "shutdown")。
+func (m *Manager) SetAfterDone(s string) error {
+	switch s {
+	case "", "exit", "shutdown":
+	default:
+		return errors.New("无效的完成后动作: " + s)
+	}
+	m.mu.Lock()
+	m.conf.AfterDone = s
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// SetTheme: 应用主题 ("default" | "light" | "black" | "custom")。
+func (m *Manager) SetTheme(mode string) error {
+	switch mode {
+	case "default", "light", "black", "custom":
+	default:
+		return errors.New("无效的主题: " + mode)
+	}
+	m.mu.Lock()
+	if mode == "default" {
+		mode = ""
+	}
+	m.conf.Theme = mode
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// ThemeRGB: custom 主题背景色 "R,G,B"。
+func (m *Manager) ThemeRGB() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conf.ThemeRGB
+}
+
+// SetThemeRGB: 设置 custom 主题背景色 (格式 "R,G,B", 各 0-255)。
+func (m *Manager) SetThemeRGB(rgb string) error {
+	parts := strings.Split(strings.TrimSpace(rgb), ",")
+	if len(parts) != 3 {
+		return errors.New(`RGB 格式应为 "R,G,B"`)
+	}
+	for _, p := range parts {
+		v, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil || v < 0 || v > 255 {
+			return errors.New("RGB 分量须为 0-255 的整数")
+		}
+	}
+	m.mu.Lock()
+	m.conf.ThemeRGB = rgb
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// BGImage: 壁纸绝对路径 (空 = 无)。
+func (m *Manager) BGImage() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conf.BGImage
+}
+
+// SetBGImage: 设置壁纸 (空串清除)。路径不存在会被拒绝, 防止误存失效路径。
+// 反斜杠统一归一化为正斜杠 (Windows API 两者通吃, 正斜杠让配置文件在
+// 手编时不再有 JSON 转义问题)。
+func (m *Manager) SetBGImage(path string) error {
+	path = strings.TrimSpace(path)
+	if path != "" {
+		path = strings.ReplaceAll(path, "\\", "/")
+		if _, err := os.Stat(path); err != nil {
+			return fmt.Errorf("图片不存在: %v", err)
+		}
+	}
+	m.mu.Lock()
+	m.conf.BGImage = path
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// BGDim / SetBGDim: 壁纸暗化百分比 (0-90)。
+func (m *Manager) SetBGDim(n int) error {
+	if n < 0 {
+		n = 0
+	}
+	if n > 90 {
+		n = 90
+	}
+	m.mu.Lock()
+	m.conf.BGDim = n
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// conflictPolicyLocked: 生效的冲突策略 ("" = auto-rename)。调用方持锁。
+func (m *Manager) conflictPolicyLocked() string {
+	if m.conf.ConflictPolicy == "" {
+		return "auto-rename"
+	}
+	return m.conf.ConflictPolicy
+}
+
+// ConfirmDownload / SetConfirmDownload: 下载前先探测确认 (默认开)。
+func (m *Manager) ConfirmDownload() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.conf.SkipConfirm
+}
+
+func (m *Manager) SetConfirmDownload(on bool) error {
+	m.mu.Lock()
+	m.conf.SkipConfirm = !on
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// ConflictPolicy / SetConflictPolicy: 重名文件策略 (auto-rename | overwrite | ask)。
+func (m *Manager) ConflictPolicy() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conflictPolicyLocked()
+}
+
+func (m *Manager) SetConflictPolicy(s string) error {
+	switch s {
+	case "auto-rename", "overwrite", "ask":
+	default:
+		return errors.New("无效的冲突策略: " + s)
+	}
+	m.mu.Lock()
+	if s == "auto-rename" {
+		s = ""
+	}
+	m.conf.ConflictPolicy = s
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// ActiveCount: 下载中 + 排队的任务数 (退出警告/任务栏聚合用)。
+func (m *Manager) ActiveCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, t := range m.tasks {
+		if st := t.status(); st == "down" || st == "queued" {
+			n++
+		}
+	}
+	return n
+}
+
+// humanBytes: 字节数人话化 (错误文案用)。
+func humanBytes(n int64) string {
+	const GB = 1 << 30
+	const MB = 1 << 20
+	const KB = 1 << 10
+	switch {
+	case n >= GB:
+		return fmt.Sprintf("%.2f GB", float64(n)/GB)
+	case n >= MB:
+		return fmt.Sprintf("%d MB", n/MB)
+	case n >= KB:
+		return fmt.Sprintf("%d KB", n/KB)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+// SetOnAllDone: 注册「下载完成后动作」回调 (app 层把它接到退出/关机)。
+func (m *Manager) SetOnAllDone(fn func(action string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onAllDoneFn = fn
+}
+
+// maybeAfterDone: 任务完成路径调用 —— 没有任何 down/queued/paused 任务时
+// 触发一次完成后动作 (有暂停中的任务视为"还没完", 用户按住的不算完)。
+func (m *Manager) maybeAfterDone() {
+	m.mu.Lock()
+	act := m.conf.AfterDone
+	blocked := false
+	for _, t := range m.tasks {
+		st := t.status()
+		if st == "down" || st == "queued" || st == "paused" {
+			blocked = true
+			break
+		}
+	}
+	fn := m.onAllDoneFn
+	m.mu.Unlock()
+	if act == "" || blocked || fn == nil {
+		return
+	}
+	// 多个 worker 同时收工 → 只触发一次; 新任务启动时复位 (见 requestStart)
+	if !m.afterDoneFired.CompareAndSwap(false, true) {
+		return
+	}
+	go fn(act)
 }
 
 // chunkSize: 生效的分段大小 (字节)。
@@ -584,6 +903,9 @@ func (t *task) launch(m *Manager) {
 	t.errStr = ""
 	t.queued = false
 	t.running = true
+	if t.startedAt.IsZero() {
+		t.startedAt = time.Now() // 首次开始 (继续/恢复不重置)
+	}
 	t.gen++
 	gen := t.gen
 	conns := t.conns
@@ -658,6 +980,7 @@ func (m *Manager) releaseSlot(t *task) {
 }
 
 // pump: 队列里等着的任务, 有槽位就起。
+// 出队顺序 = m.order 列表顺序 (列表位置即队列优先级, ▲▼ 上移下移改的就是它)。
 func (m *Manager) pump() {
 	for {
 		m.mu.Lock()
@@ -665,8 +988,22 @@ func (m *Manager) pump() {
 			m.mu.Unlock()
 			return
 		}
-		id := m.pending[0]
-		m.pending = m.pending[1:]
+		// 取 m.order 里最靠前的排队任务
+		pendingSet := make(map[string]bool, len(m.pending))
+		for _, id := range m.pending {
+			pendingSet[id] = true
+		}
+		id := ""
+		for _, oid := range m.order {
+			if pendingSet[oid] {
+				id = oid
+				break
+			}
+		}
+		if id == "" {
+			id = m.pending[0] // 兜底 (order 与 pending 理论上不会失配)
+		}
+		m.pending = removeID(m.pending, id)
 		t := m.tasks[id]
 		if t == nil {
 			m.mu.Unlock()
@@ -688,8 +1025,90 @@ func (m *Manager) pump() {
 	}
 }
 
+// removeID: 从切片里摘掉第一个等于 id 的元素 (保持其余顺序)。
+func removeID(ids []string, id string) []string {
+	for i, x := range ids {
+		if x == id {
+			return append(ids[:i], ids[i+1:]...)
+		}
+	}
+	return ids
+}
+
+// MoveTask: 调整任务在列表/队列中的位置 (dir: -1 上移 / +1 下移)。
+// 只与相邻方向的**排队中**任务交换 —— 下载中/已完成的行不受影响 (IDM 语义:
+// 排序只对等待队列生效)。交换后立即 pump: 若新队首有空闲槽位马上开跑。
+func (m *Manager) MoveTask(id string, dir int) {
+	m.mu.Lock()
+	idx := -1
+	for i, oid := range m.order {
+		if oid == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		m.mu.Unlock()
+		return
+	}
+	swap := -1
+	if dir < 0 {
+		for i := idx - 1; i >= 0; i-- {
+			if t := m.tasks[m.order[i]]; t != nil && t.status() == "queued" {
+				swap = i
+				break
+			}
+		}
+	} else {
+		for i := idx + 1; i < len(m.order); i++ {
+			if t := m.tasks[m.order[i]]; t != nil && t.status() == "queued" {
+				swap = i
+				break
+			}
+		}
+	}
+	if swap < 0 {
+		m.mu.Unlock()
+		return
+	}
+	m.order[idx], m.order[swap] = m.order[swap], m.order[idx]
+	m.mu.Unlock()
+	m.saveManifest()
+	m.pump()
+}
+
+// PauseAll: 暂停全部下载中的任务 (托盘/前端「暂停全部」)。
+func (m *Manager) PauseAll() {
+	m.mu.Lock()
+	ids := append([]string(nil), m.order...)
+	m.mu.Unlock()
+	for _, id := range ids {
+		if t := m.task(id); t != nil && t.status() == "down" {
+			m.Pause(id)
+		}
+	}
+}
+
+// ResumeAll: 继续全部暂停/失败的任务 (排队中的保持排队, 不重复入队)。
+func (m *Manager) ResumeAll() {
+	m.mu.Lock()
+	ids := append([]string(nil), m.order...)
+	m.mu.Unlock()
+	for _, id := range ids {
+		t := m.task(id)
+		if t == nil {
+			continue
+		}
+		if st := t.status(); st == "paused" || st == "error" {
+			m.Resume(id)
+		}
+	}
+}
+
 // requestStart: 请求启动一个任务 (新建 / 继续)。拿不到槽位就排队。
 func (m *Manager) requestStart(t *task) {
+	// 有任务 (重新)开始 → 完成后动作重新武装 (上次可能已触发过一次)
+	m.afterDoneFired.Store(false)
 	t.mu.Lock()
 	if t.removed {
 		t.mu.Unlock()
@@ -735,8 +1154,8 @@ func (m *Manager) requestStart(t *task) {
 	t.launch(m)
 }
 
-// createTask: 登记任务并启动。
-func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool) (string, error) {
+// createTask: 登记任务并启动。policy: 冲突策略 ("" = 设置默认)。
+func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy string) (string, error) {
 	if conns < 1 {
 		conns = 1
 	}
@@ -750,6 +1169,13 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 	}
 	outPath := filepath.Join(outDir, filepath.FromSlash(rel))
 
+	// 磁盘空间预检 (大小已知时): 剩余 < 文件大小 → 直接拒绝
+	if size > 0 {
+		if free := DiskFree(outDir); free >= 0 && free < size {
+			return "", fmt.Errorf("磁盘空间不足: 需要 %s, 目标盘仅剩 %s", humanBytes(size), humanBytes(free))
+		}
+	}
+
 	m.mu.Lock()
 	for _, t := range m.tasks {
 		if t.name == name && t.outPath == outPath && t.status() != "done" {
@@ -758,6 +1184,13 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 		}
 	}
 	m.mu.Unlock()
+
+	// 冲突处理 (v0.12): 目标文件/断点已存在 → 按策略改名或覆盖。
+	// 断点续传 (.afdstate 存在的任务恢复) 不经过这里, 不受影响。
+	if policy == "ask" {
+		policy = "auto-rename" // ask 只在确认框里落地为显式选择
+	}
+	outPath, name = m.resolveConflict(outPath, name, policy)
 
 	chunkSize := m.chunkSize()
 	id := fmt.Sprintf("m%03d", m.counter.Add(1))
@@ -787,16 +1220,63 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 	return id, nil
 }
 
+// resolveConflict: 目标文件/断点已存在时按策略处理, 返回最终 outPath 与任务名。
+//
+//	auto-rename (默认): 找 "name (n).ext" 空位 (IDM 默认行为)
+//	overwrite:          删旧文件与旧断点, 原名重下
+//	ask / 其它:         视同 auto-rename (确认框流程会把选定结果显式传入)
+//
+// 注意: 正常断点续传 (重启恢复) 走 loadManifest, 不经过这里。
+func (m *Manager) resolveConflict(outPath, name, policy string) (string, string) {
+	if policy == "" {
+		m.mu.Lock()
+		policy = m.conflictPolicyLocked()
+		m.mu.Unlock()
+	}
+	exists := func() bool {
+		if _, err := os.Stat(outPath); err == nil {
+			return true
+		}
+		if _, err := os.Stat(outPath + stateSuffix); err == nil {
+			return true
+		}
+		return false
+	}
+	if !exists() {
+		return outPath, name
+	}
+	if policy == "overwrite" {
+		_ = os.Remove(outPath)
+		_ = os.Remove(outPath + stateSuffix)
+		return outPath, name
+	}
+	// auto-rename: "name (1).ext" 递增找空位
+	dir := filepath.Dir(outPath)
+	ext := filepath.Ext(name)
+	base := strings.TrimSuffix(name, ext)
+	for n := 1; n < 1000; n++ {
+		cand := fmt.Sprintf("%s (%d)%s", base, n, ext)
+		p := filepath.Join(dir, cand)
+		if _, err := os.Stat(p); err != nil {
+			if _, err := os.Stat(p + stateSuffix); err != nil {
+				return p, cand
+			}
+		}
+	}
+	return outPath, name // 改不动 (极端) → 原名
+}
+
 // StartMultiTask: 多源分段下载 —— 一个任务带多个源, 客户端把分段摊给各源并发拉。
 //
 // 探测阶段决定形态: 所有源都支持 Range → 分段模式; 都不支持 → 单流模式
 // (服务器忽略 Range 时硬按分段写会写坏文件)。
 func (m *Manager) StartMultiTask(name string, sources []Source, outDir string, conns int) (string, error) {
-	return m.startMulti("", name, sources, outDir, conns)
+	return m.startMulti("", name, sources, outDir, conns, "")
 }
 
 // startMulti: 真正的多源任务入口 (relPath 非空 = 来自服务器文件库)。
-func (m *Manager) startMulti(relPath, name string, sources []Source, outDir string, conns int) (string, error) {
+// policy: 冲突策略 ("": 用设置默认; 确认框流程会带显式选择)。
+func (m *Manager) startMulti(relPath, name string, sources []Source, outDir string, conns int, policy string) (string, error) {
 	if len(sources) == 0 {
 		return "", errors.New("至少需要一个下载源")
 	}
@@ -855,18 +1335,88 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 	for _, p := range final {
 		finalSources = append(finalSources, p.src)
 	}
-	return m.createTask(name, relPath, finalSources, outDir, conns, size, stream)
+	return m.createTask(name, relPath, finalSources, outDir, conns, size, stream, policy)
 }
 
 // StartURL: 单源直链下载 (游客可用)。
 func (m *Manager) StartURL(rawURL, outDir string, conns int) (string, error) {
+	return m.StartURLAs(rawURL, "", outDir, conns, "")
+}
+
+// URLProbeView: 下载前确认框的探测结果。
+type URLProbeView struct {
+	Name    string `json:"name"`     // 推断的文件名 (Content-Disposition 优先, 回退 URL)
+	Size    int64  `json:"size"`     // 文件总长 (0 = 未知)
+	RangeOK bool   `json:"range_ok"` // 支持分段
+	Free    int64  `json:"free"`     // 目标盘剩余字节 (-1 未知)
+}
+
+// ProbeURL: 下载前确认 —— 先探测文件名/大小/分段能力 (不下载)。
+func (m *Manager) ProbeURL(rawURL string) (URLProbeView, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return URLProbeView{}, errors.New("仅支持 http(s):// 链接")
+	}
+	p, err := m.cl.probeSource(context.Background(), Source{URL: rawURL, Kind: "url"})
+	if err != nil {
+		return URLProbeView{}, err
+	}
+	name := p.name
+	if name == "" {
+		name = sanitizeFileName(filepath.Base(u.Path))
+	}
+	if name == "" || name == "." || name == "/" {
+		name = "download.bin"
+	}
+	return URLProbeView{Name: name, Size: p.size, RangeOK: p.rangeOK, Free: DiskFree(m.DownloadDir())}, nil
+}
+
+// StartURLAs: 带显式文件名与冲突策略的单源下载 (确认对话框用)。
+// name 为空 → 从 URL 推断; policy 为空 → 用设置默认。
+func (m *Manager) StartURLAs(rawURL, name, outDir string, conns int, policy string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", errors.New("仅支持 http(s):// 链接")
 	}
-	name := sanitizeFileName(filepath.Base(u.Path))
-	host := u.Host
-	return m.startMulti("", name, []Source{{URL: rawURL, Label: host, Kind: "url"}}, outDir, conns)
+	// 空名先回退到 URL 推断再统一 sanitize —— sanitizeFileName 对空串自带
+	// "download.bin" 兜底, 先 sanitize 会把空名判断短路 (v0.12 首build踩过)
+	raw := strings.TrimSpace(name)
+	if raw == "" || raw == "." || raw == "/" {
+		raw = filepath.Base(u.Path)
+	}
+	name = sanitizeFileName(raw)
+	if name == "" || name == "." || name == ".." {
+		name = "download.bin"
+	}
+	return m.startMulti("", name, []Source{{URL: rawURL, Label: u.Host, Kind: "url"}}, outDir, conns, policy)
+}
+
+// BatchResult: 批量导入的单条结果。
+type BatchResult struct {
+	URL string `json:"url"`
+	ID  string `json:"id,omitempty"`
+	Err string `json:"err,omitempty"`
+}
+
+// StartURLBatch: 批量导入 —— 每条链接各建一个任务 (IDM 的 Import Batch)。
+// 与多源合并 (StartMultiTask) 是两回事: 这里的多行 = 多个不同文件。
+func (m *Manager) StartURLBatch(urls []string, outDir string, conns int) []BatchResult {
+	out := make([]BatchResult, 0, len(urls))
+	for _, u := range urls {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		r := BatchResult{URL: u}
+		id, err := m.StartURL(u, outDir, conns)
+		if err != nil {
+			r.Err = errText(err)
+		} else {
+			r.ID = id
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // Start: 已登录服务器上的文件 (下载根相对路径) → 多源任务。
@@ -882,7 +1432,7 @@ func (m *Manager) Start(name, outDir string, conns int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return m.startMulti(rel, filepath.Base(rel), sources, outDir, conns)
+	return m.startMulti(rel, filepath.Base(rel), sources, outDir, conns, "")
 }
 
 // BuildMultiSourceTask: 文件库条目 → 多源下载任务 (所有持有该文件的服务器
@@ -896,7 +1446,7 @@ func (m *Manager) BuildMultiSourceTask(relPath, outDir string, conns int) (strin
 	if err != nil {
 		return "", err
 	}
-	return m.startMulti(rel, filepath.Base(rel), sources, outDir, conns)
+	return m.startMulti(rel, filepath.Base(rel), sources, outDir, conns, "")
 }
 
 // ListFiles: 列出已登录服务器下载根文件 (未登录报错)。
@@ -914,46 +1464,9 @@ func (m *Manager) ListFiles() ([]FileEntry, error) {
 	return files, err
 }
 
-// ClusterNodes: 登录服务器自报的集群成员 (bt/status nodes, 仅登录态可见)。
-func (m *Manager) ClusterNodes() ([]NodeView, error) {
-	if m.Session().Mode != "cluster" {
-		return nil, errors.New("未登录")
-	}
-	var payload struct {
-		Data struct {
-			Nodes []struct {
-				Name   string `json:"name"`
-				Addr   string `json:"addr"`
-				Status string `json:"status"`
-				ID     string `json:"id"`
-			} `json:"nodes"`
-		} `json:"data"`
-	}
-	if err := m.cl.PanelGet("/api/bt/status", &payload); err != nil {
-		var he *HTTPError
-		if errors.As(err, &he) && he.Code == http.StatusUnauthorized {
-			m.markUnauthorized()
-		}
-		return nil, err
-	}
-	out := make([]NodeView, 0, len(payload.Data.Nodes))
-	for _, n := range payload.Data.Nodes {
-		if n.ID == "__bt_peers__" {
-			continue // 面板伪条目: BT 对端聚合, 非真实成员
-		}
-		out = append(out, NodeView{Name: n.Name, Addr: n.Addr, Status: n.Status, ID: n.ID, IsLocal: false})
-	}
-	return out, nil
-}
+// ClusterNodes: 集群节点列表 (v0.14.0 起走 /api/cluster/nodes 富字段)。
+// 实现移至 engine/cluster.go。
 
-// NodeView: 服务器自报的集群成员 (登录态节点页)。
-type NodeView struct {
-	Name    string `json:"name"`
-	Addr    string `json:"addr"`
-	Status  string `json:"status"`
-	ID      string `json:"id"`
-	IsLocal bool   `json:"is_local"`
-}
 
 // nodeNamesFor: 面板 /api/cluster/nodes → "302 调度目标 host → 节点显示名"。
 //
@@ -1111,6 +1624,17 @@ func (m *Manager) States() []TaskView {
 			tasks = append(tasks, t)
 		}
 	}
+	// 排队位次: 按 order 顺序给 queued 任务编号 (IDM 的队列位置)
+	queuePos := map[string]int{}
+	{
+		n := 0
+		for _, oid := range m.order {
+			if t, ok := m.tasks[oid]; ok && t.status() == "queued" {
+				n++
+				queuePos[oid] = n
+			}
+		}
+	}
 	m.mu.Unlock()
 
 	now := time.Now()
@@ -1136,16 +1660,53 @@ func (m *Manager) States() []TaskView {
 		created := t.created
 		conns := t.conns
 		proto := "HTTP 直链"
+		shaHex := t.sha256Hex
+		hashing := t.hashState == "hashing"
+		verify := ""
+		if t.expectSHA256 != "" && t.sha256Hex != "" {
+			if strings.EqualFold(t.sha256Hex, t.expectSHA256) {
+				verify = "ok"
+			} else {
+				verify = "mismatch"
+			}
+		}
+		// IDM 式信息: 已用秒数 + 平均速度 (下载中; 基准 = 首次开始时刻)
+		var elapsedSec int64
+		var avgSpeed float64
+		if st == "down" && !t.startedAt.IsZero() {
+			elapsedSec = int64(now.Sub(t.startedAt).Seconds())
+			if elapsedSec > 0 && done > 0 {
+				avgSpeed = float64(done) / float64(elapsedSec) / (1 << 20)
+			}
+		}
+		qpos := queuePos[t.id]
 		var srcList []string
+		var srcURLs []string
 		for _, s := range t.sources {
 			lbl := s.src.Label
 			if lbl == "" {
 				lbl = s.src.URL
 			}
 			srcList = append(srcList, lbl)
+			srcURLs = append(srcURLs, s.src.stripCredentials().URL)
 		}
-		if len(t.sources) > 1 {
-			proto = "多源下载"
+		// 任务标签去协议化 (v0.14.4): 按用户的下载动作命名, 不显示 HTTP/BT 协议字样。
+		//   文件库任务 (有 afd 源): 多源 = 多源下载, 单源 = AFD下载
+		//   直链任务 (全 url 源):   直链下载
+		hasAfd := false
+		for _, s := range t.sources {
+			if s.src.Kind == "afd" {
+				hasAfd = true
+				break
+			}
+		}
+		if hasAfd {
+			proto = "AFD下载"
+			if len(t.sources) > 1 {
+				proto = "多源下载"
+			}
+		} else {
+			proto = "直链下载"
 		}
 		if t.stream {
 			proto = "单流下载"
@@ -1187,6 +1748,8 @@ func (m *Manager) States() []TaskView {
 			Created: created.Format("01-02 15:04"), Status: st, Error: errStr,
 			Size: t.size, Done: done, Speed: speed, Conns: conns,
 			PerNode: per, Chunks: chunks, Sources: srcList, Health: health,
+			SHA256: shaHex, Hashing: hashing, Verify: verify, SourceURLs: srcURLs,
+			ElapsedSec: elapsedSec, AvgSpeed: avgSpeed, QueuePos: qpos,
 		})
 	}
 	return out

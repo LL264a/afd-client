@@ -9,9 +9,12 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -91,6 +94,9 @@ type task struct {
 	size    int64
 	created time.Time
 
+	// startedAt: 首次开始下载的时刻 (继续/恢复不重置) —— "已用时间"与平均速度的基准。
+	startedAt time.Time
+
 	mu        sync.Mutex
 	chunks    []chunk
 	paused    bool
@@ -120,6 +126,16 @@ type task struct {
 	// 后永远喂不到段 (饿死)。
 	probeTick atomic.Int64
 
+	// SHA-256 完整性校验 (下载完成后后台计算, 以下字段由 t.mu 保护):
+	//   hashState "" | "hashing" | "done" | "failed"
+	//   sha256Hex 完成后的十六进制指纹
+	//   expectSHA256 预期指纹 (非空时自动比对) —— 目前 AFD 面板 /api/files
+	//   还不返回文件指纹, 字段为服务端暴露指纹后预留; 为空则只记录哈希
+	//   供人工比对 (IDM 的"校验"同样依赖外部指纹来源)。
+	hashState    string
+	sha256Hex    string
+	expectSHA256 string
+
 	// 冷启动侦察门 (v0.8.8): 任何 host 都还没有实测吞吐时, 只放一个
 	// worker 出门抓段 —— 它带回的样本 (成功或失败) 喂给自适应避让;
 	// 其余 worker 在门前等, 防止首波并发分段被服务端轮询整批指进
@@ -133,6 +149,8 @@ type task struct {
 	perNode   map[string]*nodeStat
 	statMu    sync.Mutex
 	saveMu    sync.Mutex // 串行化断点状态文件的写入 (见 saveState)
+
+
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -377,7 +395,9 @@ func (t *task) worker(m *Manager, cl *Client, gen int) {
 		idx, allDone := t.claimChunk()
 		if allDone {
 			t.cleanupStateIfDone()
+			t.startHashing()
 			m.saveManifest() // 任务完成 → 从清单里摘掉
+			m.maybeAfterDone()
 			return
 		}
 		if idx < 0 {
@@ -666,7 +686,9 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 			t.mu.Unlock()
 			t.saveState()
 			t.cleanupStateIfDone()
+			t.startHashing()
 			m.saveManifest()
+			m.maybeAfterDone()
 			return
 		}
 		lastErr = err
@@ -704,6 +726,38 @@ func (t *task) cleanupStateIfDone() {
 	if all {
 		_ = os.Remove(t.outPath + stateSuffix)
 	}
+}
+
+// startHashing: 下载完成后后台流式计算 SHA-256 (不阻塞 UI/并发槽位)。
+// 只跑一次; 大文件逐块读盘, 与 io.Copy 默认 32KB 缓冲一致。
+func (t *task) startHashing() {
+	t.mu.Lock()
+	if t.hashState != "" {
+		t.mu.Unlock()
+		return
+	}
+	t.hashState = "hashing"
+	t.mu.Unlock()
+
+	go func() {
+		h := sha256.New()
+		var herr error
+		if f, err := os.Open(t.outPath); err != nil {
+			herr = err
+		} else {
+			_, herr = io.Copy(h, f)
+			_ = f.Close()
+		}
+		t.mu.Lock()
+		if herr != nil {
+			t.hashState = "failed"
+			t.mu.Unlock()
+			return
+		}
+		t.sha256Hex = hex.EncodeToString(h.Sum(nil))
+		t.hashState = "done"
+		t.mu.Unlock()
+	}()
 }
 
 // --- 断点状态 ---------------------------------------------------------------
