@@ -49,9 +49,11 @@ type ChunkView struct {
 
 // NodeStatView: 单来源供流统计。
 type NodeStatView struct {
-	Label string `json:"label"`
-	Bytes int64  `json:"bytes"`
-	Segs  int64  `json:"segs"`
+	Label   string `json:"label"`
+	Host    string `json:"host,omitempty"`   // 节点 host:port (v0.19.0 禁用按钮的数据源)
+	Bytes   int64  `json:"bytes"`
+	Segs    int64  `json:"segs"`
+	Blocked bool   `json:"blocked,omitempty"` // 已被任务禁用 (详情页徽标)
 }
 
 // SourceHealthView: 单源健康度 —— 让 UI 看得见"这个源在拖后腿"。
@@ -182,8 +184,9 @@ type manifestEntry struct {
 	Stream    bool              `json:"stream,omitempty"`
 	ChunkSize int64             `json:"chunk_size,omitempty"`
 	Sources   []Source          `json:"sources,omitempty"`
-	PerNode   []NodeStatView    `json:"per_node,omitempty"` // 各源贡献持久化 (重启不归零)
-	NameMap   map[string]string `json:"name_map,omitempty"` // 调度目标 host → 节点显示名 (重启后标签不换名)
+	PerNode      []NodeStatView    `json:"per_node,omitempty"`    // 各源贡献持久化 (重启不归零)
+	NameMap      map[string]string `json:"name_map,omitempty"`    // 调度目标 host → 节点显示名 (重启后标签不换名)
+	BlockedHosts []string          `json:"blocked_hosts,omitempty"` // 任务级禁用节点 (v0.19.0)
 }
 
 // NewManager: 创建任务管理器 (加载配置 + 恢复任务清单)。
@@ -801,6 +804,11 @@ func (m *Manager) saveManifest() {
 			e.Sources = append(e.Sources, s.src.stripCredentials())
 		}
 		e.NameMap = t.nameMap
+		t.mu.Lock()
+		for h := range t.blocked {
+			e.BlockedHosts = append(e.BlockedHosts, h)
+		}
+		t.mu.Unlock()
 		// 各源贡献快照 (map 无序, 按 label 字母序稳定输出)
 		t.statMu.Lock()
 		for label, st := range t.perNode {
@@ -856,6 +864,12 @@ func (m *Manager) loadManifest() {
 		t.stream = e.Stream
 		t.chunkSize = e.ChunkSize
 		t.nameMap = e.NameMap
+		for _, h := range e.BlockedHosts {
+			if t.blocked == nil {
+				t.blocked = map[string]bool{}
+			}
+			t.blocked[h] = true
+		}
 		if m.PinEntry() && len(t.sources) > 0 {
 			t.pinHost = sourceHost(t.sources[0].src)
 		}
@@ -865,7 +879,7 @@ func (m *Manager) loadManifest() {
 			if pn.Label == "" {
 				continue
 			}
-			stt := t.statFor(pn.Label)
+			stt := t.statFor(pn.Label, pn.Host)
 			stt.bytes.Store(pn.Bytes)
 			stt.segs.Store(pn.Segs)
 		}
@@ -1635,6 +1649,21 @@ func (m *Manager) task(id string) *task {
 	return m.tasks[id]
 }
 
+// SetTaskNodeBlocked v0.19.0: 任务级禁用/启用一个供流节点 (host:port)。
+// 即时生效 —— 在途段不受影响, 之后的选源/302 跟随立刻按新集合走。
+func (m *Manager) SetTaskNodeBlocked(id, host string, blocked bool) error {
+	t := m.task(id)
+	if t == nil {
+		return errors.New("任务不存在")
+	}
+	if host == "" {
+		return errors.New("host 为空")
+	}
+	t.SetNodeBlocked(host, blocked)
+	m.saveManifest() // 禁用集合持久化 (重启恢复)
+	return nil
+}
+
 // Pause: 暂停任务 (worker 退出, 并发槽位归还)。
 func (m *Manager) Pause(id string) {
 	t := m.task(id)
@@ -1809,10 +1838,12 @@ func (m *Manager) States() []TaskView {
 		t.mu.Unlock()
 
 		t.statMu.Lock()
+		t.mu.Lock()
 		var per []NodeStatView
 		for label, s := range t.perNode {
-			per = append(per, NodeStatView{Label: label, Bytes: s.bytes.Load(), Segs: s.segs.Load()})
+			per = append(per, NodeStatView{Label: label, Host: s.host, Bytes: s.bytes.Load(), Segs: s.segs.Load(), Blocked: s.host != "" && t.blocked[s.host]})
 		}
+		t.mu.Unlock()
 		t.statMu.Unlock()
 		sort.Slice(per, func(i, j int) bool { return per[i].Label < per[j].Label })
 

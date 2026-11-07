@@ -653,13 +653,18 @@ func sourceHostOf(raw string) string {
 // 拒跟 = ErrUseLastResponse, 停在 302 响应本身 —— 只耗一次请求头, 不拉 body。
 // 被拒目标的测速由 maybeSideProbe 旁路完成 (v0.8.8): 主管道永不下载慢节
 // 点的字节, 慢节点恢复由 128KB 小请求发现。
-func (c *Client) redirectClient(pinHost string) *http.Client {
+func (c *Client) redirectClient(pinHost string, blocked map[string]bool) *http.Client {
 	cl := *c.dl
 	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if req.URL == nil {
 			return nil
 		}
 		if pinHost != "" && req.URL.Host != pinHost {
+			return http.ErrUseLastResponse
+		}
+		// v0.19.0 任务级禁用: 302 指向被禁节点立刻拒跟 (重连入口另挑;
+		// runChunk 对该错误不罚源, 与锁定入口同款路径)。
+		if blocked[req.URL.Host] {
 			return http.ErrUseLastResponse
 		}
 		// 自适应: via[0] = 原始请求 (入口 host), req = 重定向目标 host
@@ -691,7 +696,10 @@ func (c *Client) redirectClient(pinHost string) *http.Client {
 // 放行一个真分段, 慢节点上一个段挂 13 秒还连累拆段级联 —— 全砍掉。
 // 探测成功刷新 hostSpeed (慢节点恢复后 redirects 自动放行, 混合回归);
 // 失败/超时衰减。
-func (c *Client) maybeSideProbe(loc string) {
+func (c *Client) maybeSideProbe(loc string, blocked map[string]bool) {
+	if blocked[sourceHostOf(loc)] {
+		return // 被任务禁用的节点: 不探测不惦记
+	}
 	if loc == "" || !c.sideProbing.CompareAndSwap(false, true) {
 		return
 	}
@@ -728,7 +736,7 @@ func (c *Client) maybeSideProbe(loc string) {
 // 只认 206: 服务器回 200 说明它忽略了 Range, 把整份 body 按偏移写盘会
 // 写坏文件 —— 这种情况返回 errRangeUnsupported, 由上层改走单流。
 // pinHost 非空 = 锁定入口节点 (见 redirectClient)。
-func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pinHost string) ([]byte, string, error) {
+func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pinHost string, blocked map[string]bool) ([]byte, string, error) {
 	// v0.16.0 卡死看门狗: 请求挂在可取消的 wctx 上, socket 零字节推进超过
 	// stallTimeout 即 cancel —— 旧版这种"活死"连接要挂满 chunkTimeout 15 分钟。
 	wctx, wcancel := context.WithCancel(ctx)
@@ -740,7 +748,7 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 	applySourceAuth(req, s)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	fetchStart := time.Now()
-	resp, err := c.redirectClient(pinHost).Do(req)
+	resp, err := c.redirectClient(pinHost, blocked).Do(req)
 	if err != nil {
 		return nil, "", err
 	}
@@ -750,7 +758,7 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 		if pinHost == "" {
 			// 旁路测速: 主管道不碰这个节点, 但要盯它的恢复。
 			// 硬锁定时不发 —— 锁定语义 = 与其它节点零流量接触。
-			c.maybeSideProbe(loc)
+			c.maybeSideProbe(loc, blocked)
 		}
 		return nil, sourceHostOf(loc), errDispatchPinned
 	}
@@ -829,7 +837,7 @@ func isTransferError(err error) bool {
 //
 // 逐块写盘 + 回调进度; 服务器不支持 Range 就没有断点续传 —— 中途断了
 // 只能从头再来。
-func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProgress func(int64), pinHost string) (int64, string, error) {
+func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProgress func(int64), pinHost string, blocked map[string]bool) (int64, string, error) {
 	// v0.16.0 卡死看门狗 (同 fetchRange)。
 	wctx, wcancel := context.WithCancel(ctx)
 	defer wcancel()
@@ -839,7 +847,7 @@ func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProg
 	}
 	applySourceAuth(req, s)
 	streamStart := time.Now()
-	resp, err := c.redirectClient(pinHost).Do(req)
+	resp, err := c.redirectClient(pinHost, blocked).Do(req)
 	if err != nil {
 		return 0, "", err
 	}
@@ -847,7 +855,7 @@ func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProg
 	if resp.StatusCode == http.StatusFound {
 		loc := resp.Header.Get("Location")
 		if pinHost == "" {
-			c.maybeSideProbe(loc)
+			c.maybeSideProbe(loc, blocked)
 		}
 		return 0, sourceHostOf(loc), errDispatchPinned
 	}

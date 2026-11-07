@@ -83,6 +83,7 @@ type sourceState struct {
 type nodeStat struct {
 	bytes atomic.Int64
 	segs  atomic.Int64
+	host  string // 节点 host:port (v0.19.0: 详情页禁用按钮的数据源; 空 = 旧账)
 }
 
 // chunk: 一个分段。
@@ -134,6 +135,12 @@ type task struct {
 	// 重新计数 (恢复任务本来就是暂停态, 首次失败再进退避)。
 	retryN  int
 	retryAt time.Time
+
+	// blocked v0.19.0 (t.mu 保护): 任务级禁用的节点 host 集合 ("host:port")。
+	// 语义: 不从这些节点拿一个字节 —— 302 指过去立刻拒跟重连入口, 入口源
+	// 自身被禁则选源跳过。用户在详情页看到某节点正忙时手动排除 (区别于
+	// 吞吐自适应避让的自动降级)。持久化在 manifest (BlockedHosts)。
+	blocked map[string]bool
 
 	// f: 复用的落盘句柄 (v0.17.0, t.mu 保护) —— 旧版每段 Open/WriteAt/Close,
 	// Windows 上 Defender 会 hook 句柄关闭, 段密集时有感。worker 池收尾
@@ -289,6 +296,9 @@ func (t *task) pickSource(start int64) *sourceState {
 		if s.down.Load() {
 			continue
 		}
+		if t.isBlocked(sourceHost(s.src)) {
+			continue // v0.19.0: 任务级禁用的入口源跳过
+		}
 		if s.size > 0 && start >= s.size {
 			continue // 该源的文件比任务小, 供不了这一段
 		}
@@ -302,11 +312,12 @@ func (t *task) pickSource(start int64) *sourceState {
 			best = s
 		}
 	}
-	// 全被慢源规则剔除 → 放宽 (总得有人干活)
+	// 全被慢源规则剔除 → 放宽 (总得有人干活); 任务级禁用不参与放宽 ——
+	// 用户显式排除的节点, 宁可报错也不硬吃。
 	if best == nil {
 		for i := 0; i < len(t.sources); i++ {
 			s := t.sources[(int(base)+i)%len(t.sources)]
-			if s.down.Load() || (s.size > 0 && start >= s.size) {
+			if s.down.Load() || t.isBlocked(sourceHost(s.src)) || (s.size > 0 && start >= s.size) {
 				continue
 			}
 			if best == nil || s.bytes.Load() < best.bytes.Load() {
@@ -375,9 +386,9 @@ func noteThroughput(ss *sourceState, n int64, elapsed time.Duration) {
 }
 
 // recordSuccess: 一个分段成功落盘后的记账。
-func (t *task) recordSuccess(ss *sourceState, label string, n int64, elapsed time.Duration) {
+func (t *task) recordSuccess(ss *sourceState, label, host string, n int64, elapsed time.Duration) {
 	noteThroughput(ss, n, elapsed)
-	st := t.statFor(label)
+	st := t.statFor(label, host)
 	st.bytes.Add(n)
 	st.segs.Add(1)
 	ss.bytes.Add(n)
@@ -387,14 +398,18 @@ func (t *task) recordSuccess(ss *sourceState, label string, n int64, elapsed tim
 	t.doneBytes.Add(n)
 }
 
-// statFor: 取 (或建) 某来源的统计桶。
-func (t *task) statFor(label string) *nodeStat {
+// statFor: 取 (或建) 某来源的统计桶。host = 节点 host:port (建桶时钉住,
+// 供详情页禁用按钮用; 空 = 旧调用兼容)。
+func (t *task) statFor(label, host string) *nodeStat {
 	t.statMu.Lock()
 	defer t.statMu.Unlock()
 	st, ok := t.perNode[label]
 	if !ok {
-		st = &nodeStat{}
+		st = &nodeStat{host: host}
 		t.perNode[label] = st
+	}
+	if host != "" && st.host == "" {
+		st.host = host // 旧桶补上 host (v0.19.0 升级兼容)
 	}
 	return st
 }
@@ -432,6 +447,49 @@ func (t *task) retryInSec() int64 {
 		return 0
 	}
 	return int64(d.Seconds()) + 1
+}
+
+// ---- 任务级节点禁用 (v0.19.0) ------------------------------------------
+
+// SetNodeBlocked: 禁用/启用一个节点 (host:port)。返回操作前的状态。
+func (t *task) SetNodeBlocked(host string, blocked bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.blocked == nil {
+		t.blocked = map[string]bool{}
+	}
+	prev := t.blocked[host]
+	if blocked {
+		t.blocked[host] = true
+	} else {
+		delete(t.blocked, host)
+	}
+	return prev
+}
+
+// blockedSnapshot: 禁用集合快照 (每次抓取前拷贝, 避免共享 map 并发变更;
+// 空集合返回 nil 省一次传递)。
+func (t *task) blockedSnapshot() map[string]bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.blocked) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(t.blocked))
+	for h := range t.blocked {
+		out[h] = true
+	}
+	return out
+}
+
+// isBlocked: host 是否被任务禁用。
+func (t *task) isBlocked(host string) bool {
+	if host == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.blocked[host]
 }
 
 // retryLoop: Manager 巡回 —— 到点的自动重试任务清错重启。5s tick 对
@@ -627,7 +685,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		amScout := t.awaitRecon()
 		fetchStart := time.Now()
 		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout)
-		data, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end, t.pinHost)
+		data, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end, t.pinHost, t.blockedSnapshot())
 		cancel()
 		fetchElapsed := time.Since(fetchStart)
 		// 侦察结算: 数据来自入口自身 = 有效基线, 开门; 被调度指去别的
@@ -639,7 +697,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 				lastErr = oerr
 			} else {
 				label := t.servingLabel(ss.src, host)
-				t.recordSuccess(ss, label, int64(len(data)), fetchElapsed)
+				t.recordSuccess(ss, label, host, int64(len(data)), fetchElapsed)
 				t.mu.Lock()
 				t.chunks[idx].done = true
 				t.chunks[idx].by = label
@@ -753,7 +811,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 	}
 	var ss *sourceState
 	for _, s := range t.sources {
-		if !s.down.Load() {
+		if !s.down.Load() && !t.isBlocked(sourceHost(s.src)) {
 			ss = s
 			break
 		}
@@ -785,7 +843,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 		amScout := t.awaitRecon()
 		streamStart := time.Now()
 		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout*4)
-		_, host, err := cl.streamSource(ctx, ss.src, f, func(delta int64) { t.doneBytes.Add(delta) }, t.pinHost)
+		_, host, err := cl.streamSource(ctx, ss.src, f, func(delta int64) { t.doneBytes.Add(delta) }, t.pinHost, t.blockedSnapshot())
 		cancel()
 		f.Close()
 		t.endRecon(amScout, err == nil && (host == "" || host == sourceHost(ss.src)))
@@ -805,7 +863,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 			label := t.servingLabel(ss.src, host)
 			noteThroughput(ss, t.doneBytes.Load(), time.Since(streamStart))
 			// 进度回调已经累加过 doneBytes —— 这里只记来源账, 不重复计字节。
-			st := t.statFor(label)
+			st := t.statFor(label, host)
 			st.bytes.Add(t.doneBytes.Load())
 			st.segs.Add(1)
 			ss.bytes.Add(t.doneBytes.Load())

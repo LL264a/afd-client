@@ -415,15 +415,15 @@ function srcStatsOf(d) {
   const per = d.per_node || [];
   const health = d.health || [];
   if (!per.length) {
-    return health.map(h => ({ label: h.label, bytes: h.bytes, segs: h.segs, speed: h.speed, fails: h.fails || 0, down: !!h.down }));
+    return health.map(h => ({ label: h.label, host: "", blocked: false, bytes: h.bytes, segs: h.segs, speed: h.speed, fails: h.fails || 0, down: !!h.down }));
   }
   const rows = per.map(p => {
     const h = health.find(x => x.label === p.label);
-    return { label: p.label, bytes: p.bytes, segs: p.segs, speed: h ? h.speed : undefined, fails: h ? (h.fails || 0) : 0, down: h ? !!h.down : false, discovered: !h };
+    return { label: p.label, host: p.host || "", blocked: !!p.blocked, bytes: p.bytes, segs: p.segs, speed: h ? h.speed : undefined, fails: h ? (h.fails || 0) : 0, down: h ? !!h.down : false, discovered: !h };
   });
   for (const h of health) {
     if (!rows.some(x => x.label === h.label)) {
-      rows.push({ label: h.label, bytes: 0, segs: 0, speed: h.speed, fails: h.fails || 0, down: !!h.down, discovered: false });
+      rows.push({ label: h.label, host: "", blocked: false, bytes: 0, segs: 0, speed: h.speed, fails: h.fails || 0, down: !!h.down, discovered: false });
     }
   }
   return rows;
@@ -634,9 +634,14 @@ function renderDetail() {
       ? stats.map((p, i) => {
           const w = d.done > 0 ? (p.bytes / d.done) * pct : 0;
           const health = p.down ? '<span style="color:var(--danger)">已停用</span>'
+            : p.blocked ? '<span style="color:var(--warn)">已禁用</span>'
             : p.fails > 0 ? '<span style="color:var(--warn)">降级中</span>' : "";
+          // v0.19.0: 有 host 的节点行给禁用/启用开关 (任务级, 即时生效)
+          const nodeBtn = p.host
+            ? `<button class="ibtn" data-act="nodeblock" data-id="${d.id}" data-host="${esc(p.host)}" data-blocked="${p.blocked ? 1 : 0}" title="${p.blocked ? "恢复该节点供流" : "禁止该节点为此任务供流 (即时生效)"}">${p.blocked ? ico("play") : ico("pause")}</button>`
+            : "";
           return `<div class="srcrow"><span class="sw ${srcColor(i)}"></span><b>${esc(p.label)}</b>
-            <span>${fmtSize(p.bytes)} · ${p.segs} 段</span>${health}
+            <span>${fmtSize(p.bytes)} · ${p.segs} 段</span>${health}${nodeBtn}
             <span style="margin-left:auto;width:160px"><div class="bar" style="height:5px"><div class="seg ${srcColor(i)}" style="width:${(p.bytes / Math.max(1, d.done) * 100).toFixed(1)}%"></div></div></span></div>`;
         }).join("")
       : `<div class="srcrow"><span class="sw one"></span><span>${srcLabels.length || 1} 源</span></div>`;
@@ -1370,6 +1375,14 @@ document.body.addEventListener("click", (e) => {
     if (b.dataset.act === "remove") { App.RemoveTask(id); toast("已移除任务"); }
     if (b.dataset.act === "up") { App.MoveTask(id, -1); setTimeout(pollTasks, 60); }
     if (b.dataset.act === "down") { App.MoveTask(id, +1); setTimeout(pollTasks, 60); }
+    if (b.dataset.act === "nodeblock") {
+      // v0.19.0: 任务级禁用/启用供流节点 (data-blocked = 当前状态, 取反)
+      const host = b.dataset.host || "";
+      const blocked = b.dataset.blocked === "1";
+      App.SetTaskNodeBlocked(id, host, !blocked)
+        .then(() => { toast(blocked ? "节点已恢复供流" : "节点已禁用 (即时生效)"); pollTasks(); })
+        .catch(err => toast("操作失败: " + err));
+    }
     if (b.dataset.act === "opendir") {
       // 打开所在目录 (取文件所在目录, 不是文件本身)
       const p = b.dataset.path || "";

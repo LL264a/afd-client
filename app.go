@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.18.0"
+const appVersion = "v0.19.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -248,6 +248,9 @@ func (a *App) SetSpeedLimitMBps(n int) error { return a.manager.SetSpeedLimitMBp
 
 // SetSpeedSchedule v0.18.0: 计划限速规则文本 (每行 "HH:MM-HH:MM MB/s")。
 func (a *App) SetSpeedSchedule(text string) error { return a.manager.SetSpeedSchedule(text) }
+
+// SetTaskNodeBlocked v0.19.0: 任务级禁用/启用供流节点。
+func (a *App) SetTaskNodeBlocked(id, host string, blocked bool) error { return a.manager.SetTaskNodeBlocked(id, host, blocked) }
 
 // SetCloseAction: 点窗口 × 的行为 ("ask" 询问 | "tray" 缩托盘 | "exit" 退出)。
 func (a *App) SetCloseAction(s string) error { return a.manager.SetCloseAction(s) }

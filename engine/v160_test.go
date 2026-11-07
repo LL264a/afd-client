@@ -45,7 +45,7 @@ func TestV160_StallWatchdog(t *testing.T) {
 	src := Source{URL: hs.URL + "/f.bin", Kind: "url"}
 
 	start := time.Now()
-	_, _, err := cl.fetchRange(context.Background(), src, 0, 9, "")
+	_, _, err := cl.fetchRange(context.Background(), src, 0, 9, "", nil)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("僵死连接应报错")
@@ -75,7 +75,7 @@ func TestV160_StreamWatchdog(t *testing.T) {
 	src := Source{URL: hs.URL + "/f.bin", Kind: "url"}
 
 	start := time.Now()
-	_, _, err := cl.streamSource(context.Background(), src, io.Discard, nil, "")
+	_, _, err := cl.streamSource(context.Background(), src, io.Discard, nil, "", nil)
 	if err == nil {
 		t.Fatal("僵死连接应报错")
 	}

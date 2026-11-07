@@ -117,7 +117,7 @@ func (m *Manager) speedTestOne(mem speedTestMember, relPath string, fileSize int
 	target := strings.TrimRight(mem.Base, "/")
 
 	// 部分成员缺 tracker_url 时 base 是 https://<addr> 裸地址, 只能尽力。
-	probe := m.cl.redirectClient("\x00disabled") // pinHost 永不匹配 → 停在每个 302
+	probe := m.cl.redirectClient("\x00disabled", nil) // pinHost 永不匹配 → 停在每个 302
 
 	var measureURL string
 	lastCode := 0
@@ -164,7 +164,7 @@ func (m *Manager) speedTestOne(mem speedTestMember, relPath string, fileSize int
 	// 定时测量: 拉样本, 字节/秒
 	mc := m.cl.dl
 	if mem.Self {
-		mc = m.cl.redirectClient(target) // 入口测量必须钉在入口上, 别被 302 指去别的节点
+		mc = m.cl.redirectClient(target, nil) // 入口测量必须钉在入口上, 别被 302 指去别的节点
 	}
 	want := int64(speedTestRange)
 	if fileSize > 0 && fileSize < want {
