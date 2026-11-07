@@ -1268,6 +1268,23 @@ bindSetting("#set-chunk", (v) => App.SetChunkMB(parseInt(v, 10) || 8));
 bindSetting("#set-speed", (v) => App.SetSpeedLimitMBps(parseInt(v, 10) || 0));
 bindSetting("#set-close", (v) => App.SetCloseAction(v));
 bindSetting("#set-afterdone", (v) => App.SetAfterDone(v));
+// 计划限速 (v0.18.0): textarea 手动「应用」保存 (避免半截输入即存)
+const schedEl = $("#set-speed-sched"), schedBtn = $("#btn-speed-sched");
+if (schedBtn) schedBtn.addEventListener("click", async () => {
+  try {
+    await App.SetSpeedSchedule(schedEl.value);
+    toast("计划限速已应用");
+    refreshSchedNow();
+  } catch (err) { toast("保存失败: " + err); }
+});
+function refreshSchedNow() {
+  App.Settings().then(st => {
+    const el = $("#speed-sched-now");
+    if (el) el.textContent = st.speed_schedule
+      ? `当前生效: ${st.speed_now > 0 ? st.speed_now + " MB/s" : "不限"} (计划限速接管中)`
+      : "";
+  });
+}
 // 锁定入口节点 / 监视剪贴板: checkbox 走 change + checked (非 value), 单独绑。
 const pinEl = $("#set-pin");
 if (pinEl) pinEl.addEventListener("change", async () => {
@@ -1422,6 +1439,8 @@ document.addEventListener("contextmenu", (e) => {
       if (ch) ch.value = String(st.chunk_mb || 8);
       if (pin) pin.checked = !!st.pin_entry;
       if (sp) sp.value = String(st.speed_limit_mbps || 0);
+      if (schedEl) schedEl.value = st.speed_schedule || "";
+      refreshSchedNow();
       if (cl) cl.value = st.close_action || "ask";
       if (clip) clip.checked = !!st.clipboard_monitor;
       if (ad) ad.value = st.after_done || "";

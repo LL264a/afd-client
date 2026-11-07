@@ -46,6 +46,9 @@ type Config struct {
 	PinEntry bool `json:"pin_entry,omitempty"`
 	// SpeedLimitMBps: 全局下载速度上限 (MB/s, 0 = 不限)。
 	SpeedLimitMBps int `json:"speed_limit_mbps,omitempty"`
+	// SpeedSchedule v0.18.0: 计划限速规则文本 (每行 "HH:MM-HH:MM MB/s",
+	// 支持跨午夜; 配置后完全接管全局限速, 无命中 = 不限)。空 = 无计划。
+	SpeedSchedule string `json:"speed_schedule,omitempty"`
 	// CloseAction: 点窗口右上角 × 的行为: ""(=ask 首次询问) | tray 缩到托盘 | exit 直接退出。
 	CloseAction string `json:"close_action,omitempty"`
 	// ClipboardMonitor: 监视剪贴板中的下载链接。

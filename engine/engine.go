@@ -117,6 +117,8 @@ type SettingsView struct {
 	ChunkMB          int    `json:"chunk_mb"`
 	PinEntry         bool   `json:"pin_entry"`         // 锁定入口节点 (拒跟 302 到其它节点)
 	SpeedLimitMBps   int    `json:"speed_limit_mbps"`  // 全局速度上限 (0 = 不限)
+	SpeedSchedule    string `json:"speed_schedule"`    // 计划限速规则文本 (v0.18.0)
+	SpeedNow         int    `json:"speed_now"`         // 当前生效限速 (计划接管时 = 规则值)
 	CloseAction      string `json:"close_action"`      // 点窗口 X: ""(=ask 询问) | tray | exit
 	ClipboardMonitor bool   `json:"clipboard_monitor"` // 监视剪贴板链接
 	ClipboardAuto    bool   `json:"clipboard_auto"`    // 检测到链接免确认直接建任务
@@ -152,6 +154,9 @@ type Manager struct {
 	// 「下载完成后动作」(全部任务结束且无暂停任务时触发一次; 新任务启动时复位)
 	onAllDoneFn    func(action string)
 	afterDoneFired atomic.Bool
+	// appliedLimit v0.18.0: 当前已生效的限速值 (MB/s) —— 计划限速巡回
+	// 只在变化时换令牌桶 (重建桶重置余量 → 突发)。
+	appliedLimit atomic.Int64
 
 	// 节点显示名缓存 (见 nodeNamesFor): key = 服务器 URL, TTL 5 分钟。
 	nodeNameMu    sync.Mutex
@@ -194,7 +199,8 @@ func NewManager() (*Manager, error) {
 	m.cl.setSession(m.currentServer())
 	m.applyRateLimit()
 	m.loadManifest()
-	go m.retryLoop() // v0.17.0: 自动重试巡回 (进程生命周期)
+	go m.retryLoop()
+	go m.speedLoop() // v0.18.0: 计划限速巡回 // v0.17.0: 自动重试巡回 (进程生命周期)
 	return m, nil
 }
 
@@ -277,6 +283,7 @@ func (m *Manager) Settings() SettingsView {
 		ChunkMB:          m.conf.ChunkMB,
 		PinEntry:         m.conf.PinEntry,
 		SpeedLimitMBps:   m.conf.SpeedLimitMBps,
+		SpeedSchedule:    m.conf.SpeedSchedule,
 		CloseAction:      m.conf.CloseAction,
 		ClipboardMonitor: m.conf.ClipboardMonitor,
 		ClipboardAuto:    m.conf.ClipboardAuto,
@@ -289,6 +296,7 @@ func (m *Manager) Settings() SettingsView {
 		ConflictPolicy:   m.conflictPolicyLocked(),
 	}
 	m.mu.Unlock()
+	v.SpeedNow = m.SpeedScheduleNow() // 锁外算 (内部要拿 m.mu, 锁内调 = 自死锁)
 	if v.Theme == "" {
 		v.Theme = "default"
 	}
@@ -317,15 +325,56 @@ func (m *Manager) SetSpeedLimitMBps(n int) error {
 }
 
 // applyRateLimit: 把配置里的限速换算成令牌桶挂到下载客户端 (0 = 不限)。
+// 计划限速 (v0.18.0) 非空时完全接管: 生效值 = 当前钟点命中的规则速率,
+// 无命中 = 不限; 只有生效值变化才换令牌桶 (重建桶会重置余量 → 突发)。
 func (m *Manager) applyRateLimit() {
 	m.mu.Lock()
 	n := m.conf.SpeedLimitMBps
+	text := m.conf.SpeedSchedule
 	m.mu.Unlock()
-	if n > 0 {
-		m.cl.setRateLimiter(NewRateLimiter(int64(n) << 20))
+	effective := n
+	if rules := parseSpeedSchedule(text); len(rules) > 0 {
+		effective = effectiveSpeedMBps(rules, time.Now())
+	}
+	if m.appliedLimit.Swap(int64(effective)) == int64(effective) {
+		return // 生效值没变, 别动在飞的令牌桶
+	}
+	if effective > 0 {
+		m.cl.setRateLimiter(NewRateLimiter(int64(effective) << 20))
 	} else {
 		m.cl.setRateLimiter(nil)
 	}
+}
+
+// speedLoop: 计划限速巡回 —— 每 30s 重算生效限速, 跨过规则边界时换桶。
+func (m *Manager) speedLoop() {
+	tk := time.NewTicker(30 * time.Second)
+	defer tk.Stop()
+	for range tk.C {
+		m.applyRateLimit()
+	}
+}
+
+// SetSpeedSchedule: 设置计划限速规则文本 (每行 "HH:MM-HH:MM MB/s")。
+// 空文本 = 清除计划, 回落全局限速。立即生效。
+func (m *Manager) SetSpeedSchedule(text string) error {
+	m.mu.Lock()
+	m.conf.SpeedSchedule = text
+	m.mu.Unlock()
+	m.applyRateLimit()
+	return m.conf.save()
+}
+
+// SpeedScheduleNow: 当前生效限速 (MB/s, 0 = 不限) —— 设置页展示用。
+func (m *Manager) SpeedScheduleNow() int {
+	m.mu.Lock()
+	text := m.conf.SpeedSchedule
+	n := m.conf.SpeedLimitMBps
+	m.mu.Unlock()
+	if rules := parseSpeedSchedule(text); len(rules) > 0 {
+		return effectiveSpeedMBps(rules, time.Now())
+	}
+	return n
 }
 
 // CloseAction: 点窗口 X 的行为 ("" = ask)。
