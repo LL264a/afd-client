@@ -323,14 +323,26 @@
     <div class="dialog">
       <div class="dhead"><svg class="ic"><use href="#i-batch"/></svg><span id="batch-title">批量导入下载</span></div>
       <div class="dbody">
-        <div class="flabel"><span>每行一条链接, 每条单独建任务</span><span class="pill" id="batch-count">0 条</span></div>
-        <textarea class="tarea" id="batch-urls" placeholder="https://example.com/file1.zip&#10;https://example.com/file2.zip"></textarea>
+        <div id="batch-input-zone">
+          <div class="flabel"><span>粘贴含链接的文本 (自动提取全部 http/https 链接, 不必每行一条)</span><span class="pill" id="batch-count">0 条</span></div>
+          <textarea class="tarea" id="batch-urls" placeholder="https://example.com/file1.zip&#10;https://example.com/file2.mp4&#10;也可以直接粘贴整段聊天记录/文档, 链接会自动提取"></textarea>
+        </div>
+        <div id="batch-list-zone" hidden>
+          <div class="flabel"><span>勾选要下载的文件 (大小探测中会陆续填上)</span><span class="pill" id="batch-picked">已选 0/0</span></div>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+            <button class="btn" id="batch-all" type="button" style="padding:2px 10px;font-size:11px">全选</button>
+            <button class="btn" id="batch-none" type="button" style="padding:2px 10px;font-size:11px">全不选</button>
+            <span id="batch-filters" style="display:flex;gap:5px;flex-wrap:wrap"></span>
+          </div>
+          <div id="batch-list" style="max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--r-md);padding:4px"></div>
+        </div>
         <label style="display:flex;gap:7px;align-items:center;margin-top:10px;font-size:12px;color:var(--fg,#cfd6e4);cursor:pointer">
           <input type="checkbox" id="batch-auto" style="accent-color:var(--brand)">以后检测到剪贴板链接直接添加, 不再询问
         </label>
       </div>
       <div class="dfoot">
         <button class="btn" id="batch-cancel" type="button">取消</button>
+        <button class="btn" id="batch-reparse" type="button" hidden>重新粘贴</button>
         <button class="btn primary" id="batch-ok" type="button">批量下载</button>
       </div>
     </div>

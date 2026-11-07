@@ -339,6 +339,12 @@ setTimeout(() => {
     check(appjs.includes("后自动重试"), "任务卡错误行显示自动重试倒计时");
     check(appjs.includes("d.retry_in"), "任务卡消费 TaskView.retry_in 字段");
 
+    // --- 批量导入勾选列表 (v0.21.0, IDM 剪贴板批量下载) ---
+    check(html.includes("batch-list") && html.includes("batch-picked"), "批量对话框有勾选列表与已选计数");
+    check(appjs.includes("extractURLs") && appjs.includes("batchParse"), "批量对话框从文本提取链接并解析");
+    check(appjs.includes("ProbeURL") && appjs.includes("startBatchProbe"), "批量列表异步探测大小 (ProbeURL 并发)");
+    check(appjs.includes("batch-filters") && appjs.includes("batch-all"), "批量对话框有类型过滤与全选/全不选");
+
     console.log(fail === 0 ? "\n全部通过 ✓" : `\n${fail} 项失败`);
     process.exit(fail === 0 ? 0 : 1);
   });
