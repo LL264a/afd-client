@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.21.2"
+const appVersion = "v0.22.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -251,6 +251,9 @@ func (a *App) SetSpeedSchedule(text string) error { return a.manager.SetSpeedSch
 
 // SetTaskNodeBlocked v0.19.0: 任务级禁用/启用供流节点。
 func (a *App) SetTaskNodeBlocked(id, host string, blocked bool) error { return a.manager.SetTaskNodeBlocked(id, host, blocked) }
+
+// CancelTaskSchedule v0.22.0: 取消任务定时 (调度面板用)。
+func (a *App) CancelTaskSchedule(id string) error { return a.manager.CancelTaskSchedule(id) }
 
 // History v0.20.0: 下载历史 (新的在前)。
 func (a *App) History() []engine.HistoryEntry { return a.manager.History() }

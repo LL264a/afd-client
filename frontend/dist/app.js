@@ -579,6 +579,7 @@ function renderList() {
   } else { el.innerHTML = shown.map(taskRow).join(""); }
   $$("#dl-list .drow").forEach(el => el.classList.toggle("sel", selectedIds.has(el.dataset.open)));
   $("#nav-dl-cnt").textContent = tasks.filter(t => t.status !== "done").length;
+  updateSchedBadge();
   const sp = tasks.filter(t => t.status === "down").reduce((a, t) => a + t.speed, 0);
   $("#gs-text").textContent = sp.toFixed(1) + " MB/s";
   $("#global-speed").classList.toggle("live", sp > 0);
@@ -1722,3 +1723,49 @@ document.body.addEventListener("click", (e) => {
     toast("历史已清空");
   }
 });
+
+// ---- 调度面板 (v0.22.0, IDM Scheduler 同级入口): 定时任务 + 计划限速 ----
+async function renderSched() {
+  const sched = tasks.filter(t => t.status === "scheduled");
+  $("#sched-tasks-cnt").textContent = sched.length + " 个";
+  $("#sched-tasks").innerHTML = sched.map(t => `
+    <div style="display:flex;gap:8px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--border)">
+      <b style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.name)}</b>
+      <span style="color:var(--warn);font-size:11.5px;flex:none">⏰ ${esc(t.start_at || "")}</span>
+      <span style="color:var(--muted);font-size:11px;flex:none">${fmtSize(t.size)}</span>
+      <button class="btn" data-sched-now="${t.id}" style="padding:2px 8px;font-size:11px">立即开始</button>
+      <button class="btn" data-sched-cancel="${t.id}" style="padding:2px 8px;font-size:11px">取消定时</button>
+    </div>`).join("") || '<div style="padding:14px;text-align:center;color:var(--muted);font-size:12px">没有定时任务 — 新建任务的高级区里可设定时开始</div>';
+  // 计划限速: 从设置拉当前规则与生效值
+  try {
+    const st = await App.Settings();
+    if (document.activeElement !== $("#sched-speed")) $("#sched-speed").value = st.speed_schedule || "";
+    $("#sched-speed-now").textContent = st.speed_schedule
+      ? `生效: ${st.speed_now > 0 ? st.speed_now + " MB/s" : "不限"}` : "未配置 (走全局限速)";
+  } catch (e) {}
+}
+function openSched() {
+  $("#sched-dlg").hidden = false;
+  renderSched();
+}
+$("#btn-sched").addEventListener("click", openSched);
+$("#sched-close").addEventListener("click", () => { $("#sched-dlg").hidden = true; });
+$("#sched-tasks").addEventListener("click", async (e) => {
+  const now = e.target.closest("[data-sched-now]");
+  if (now) { try { await App.ResumeTask(now.dataset.schedNow); toast("已立即开始"); await pollTasks(); renderSched(); } catch (err) { toast("失败: " + err); } return; }
+  const cancel = e.target.closest("[data-sched-cancel]");
+  if (cancel) { try { await App.CancelTaskSchedule(cancel.dataset.schedCancel); toast("已取消定时 (任务回到暂停)"); await pollTasks(); renderSched(); } catch (err) { toast("失败: " + err); } }
+});
+$("#sched-speed-apply").addEventListener("click", async () => {
+  try {
+    await App.SetSpeedSchedule($("#sched-speed").value);
+    toast("计划限速已应用");
+    renderSched();
+  } catch (err) { toast("保存失败: " + err); }
+});
+// 徽章: scheduled 任务数常显在工具栏按钮上 (一眼可见有几件定时活)
+function updateSchedBadge() {
+  const n = tasks.filter(t => t.status === "scheduled").length;
+  const b = $("#sched-cnt");
+  if (b) { b.textContent = String(n); b.hidden = n === 0; }
+}

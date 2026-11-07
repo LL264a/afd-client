@@ -1680,6 +1680,22 @@ func (m *Manager) task(id string) *task {
 	return m.tasks[id]
 }
 
+// CancelTaskSchedule v0.22.0: 取消任务的定时 (startAt 清零)。scheduled 态
+// 任务回到 paused 等手动继续; 已在跑/已完成的任务不动。
+func (m *Manager) CancelTaskSchedule(id string) error {
+	t := m.task(id)
+	if t == nil {
+		return errors.New("任务不存在")
+	}
+	t.mu.Lock()
+	if t.startedAt.IsZero() {
+		t.startAt = time.Time{}
+	}
+	t.mu.Unlock()
+	m.saveManifest()
+	return nil
+}
+
 // SetTaskNodeBlocked v0.19.0: 任务级禁用/启用一个供流节点 (host:port)。
 // 即时生效 —— 在途段不受影响, 之后的选源/302 跟随立刻按新集合走。
 func (m *Manager) SetTaskNodeBlocked(id, host string, blocked bool) error {

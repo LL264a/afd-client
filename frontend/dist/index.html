@@ -64,6 +64,7 @@
           <span class="spacer"></span>
           <button class="btn" id="btn-pauseall" title="暂停全部下载中的任务"><svg class="ic"><use href="#i-pause"/></svg>全部暂停</button>
           <button class="btn" id="btn-resumeall" title="继续全部暂停/失败的任务 (IDM 同款一键恢复)"><svg class="ic"><use href="#i-refresh"/></svg>全部继续</button>
+          <button class="btn" id="btn-sched" title="调度面板 — 定时任务 + 计划限速 (IDM Scheduler 同级入口)"><svg class="ic"><use href="#i-clock"/></svg>调度<span class="cnt" id="sched-cnt" hidden>0</span></button>
           <button class="btn" id="btn-batch" title="每行一条链接, 每条单独建任务"><svg class="ic"><use href="#i-batch"/></svg>批量导入</button>
           <button class="btn primary" id="btn-new"><svg class="ic"><use href="#i-plus"/></svg>新建任务</button>
         </div>
@@ -345,6 +346,25 @@
         <button class="btn" id="batch-cancel" type="button">取消</button>
         <button class="btn" id="batch-reparse" type="button" hidden>重新粘贴</button>
         <button class="btn primary" id="batch-ok" type="button">批量下载</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="overlay" id="sched-dlg" hidden>
+    <div class="dialog" style="width:620px">
+      <div class="dhead"><svg class="ic"><use href="#i-clock"/></svg>调度面板</div>
+      <div class="dbody">
+        <div class="flabel"><span>定时任务</span><span class="pill" id="sched-tasks-cnt">0 个</span></div>
+        <div id="sched-tasks" style="max-height:180px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--r-md);padding:4px;margin-bottom:12px"></div>
+        <div class="flabel"><span>计划限速 (每行一条: 开始-结束 速率MB/s, 支持跨午夜)</span><span class="pill" id="sched-speed-now"></span></div>
+        <textarea class="tarea" id="sched-speed" rows="3" style="min-height:52px;font-family:Consolas,monospace" placeholder="09:00-18:00 2&#10;22:00-08:00 0"></textarea>
+        <div style="display:flex;gap:8px;margin-top:8px;align-items:center">
+          <button class="btn" id="sched-speed-apply" type="button">应用限速计划</button>
+          <span style="font-size:11px;color:var(--muted)">配置后完全接管全局速度上限, 无命中时段 = 不限</span>
+        </div>
+      </div>
+      <div class="dfoot">
+        <button class="btn" id="sched-close" type="button">关闭</button>
       </div>
     </div>
   </div>

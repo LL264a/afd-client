@@ -345,6 +345,12 @@ setTimeout(() => {
     check(appjs.includes("ProbeURL") && appjs.includes("startBatchProbe"), "批量列表异步探测大小 (ProbeURL 并发)");
     check(appjs.includes("batch-filters") && appjs.includes("batch-all"), "批量对话框有类型过滤与全选/全不选");
 
+    // --- 调度面板一级入口 (v0.22.0, IDM Scheduler 同级) ---
+    check(html.includes("btn-sched") && html.includes("sched-cnt"), "工具栏有调度按钮与徽章 (一级入口)");
+    check(html.includes("sched-dlg") && html.includes("sched-tasks"), "调度面板含定时任务列表");
+    check(appjs.includes("CancelTaskSchedule") && appjs.includes("updateSchedBadge"), "取消定时 + 徽章接线");
+    check(html.includes("sched-speed") && appjs.includes("SetSpeedSchedule"), "调度面板内可编辑计划限速");
+
     console.log(fail === 0 ? "\n全部通过 ✓" : `\n${fail} 项失败`);
     process.exit(fail === 0 ? 0 : 1);
   });
