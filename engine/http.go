@@ -775,7 +775,14 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 	case http.StatusOK:
-		return nil, host, errRangeUnsupported
+		// v0.21.1 B2 怪癖: Backblaze B2 对"从 0 覆盖全文件"的 Range 请求
+		// 直接回 200 整份 (中间段才 206) —— 小于 chunkSize 的文件恰好全中。
+		// start==0 时 200 的 body 从 0 开始、长度即段长, 内容与段完全等价,
+		// 直接当段数据收 (下方 Content-Length/ReadFull 校验兜底);
+		// start>0 的 200 = 服务器真的忽略 Range, 按偏移写会写坏文件 → 拒绝。
+		if start != 0 {
+			return nil, host, errRangeUnsupported
+		}
 	default:
 		return nil, host, &HTTPError{Code: resp.StatusCode}
 	}
