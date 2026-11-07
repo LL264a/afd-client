@@ -1089,6 +1089,11 @@ window.runtime?.EventsOn?.("all-done:shutdown", () => {
 $("#btn-pauseall").addEventListener("click", async () => {
   App.PauseAllTasks();
   await pollTasks();
+});
+$("#btn-resumeall").addEventListener("click", async () => {
+  App.ResumeAllTasks();
+  toast("已恢复全部暂停/失败的任务");
+  await pollTasks();
   toast("已暂停全部任务");
 });
 
