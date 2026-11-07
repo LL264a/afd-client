@@ -255,6 +255,11 @@ func applySourceAuth(req *http.Request, s Source) {
 	if s.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.Token)
 	}
+	// v0.20.0 站点认证: 用户自定义头最后应用 (显式 UA/Cookie/Authorization
+	// 覆盖上面所有默认 —— 用户显式配置优先于内置默认)。
+	for k, v := range s.Headers {
+		req.Header.Set(k, v)
+	}
 }
 
 func (c *Client) setSession(s Server) {

@@ -49,6 +49,7 @@
     <div class="side">
       <button class="navbtn active" data-view="dl"><svg class="ic"><use href="#i-download"/></svg><span class="nav-lab">下载</span><span class="cnt" id="nav-dl-cnt">0</span></button>
       <button class="navbtn" data-view="lib"><svg class="ic"><use href="#i-folder"/></svg><span class="nav-lab">文件库</span></button>
+      <button class="navbtn" data-view="hist"><svg class="ic"><use href="#i-clock"/></svg><span class="nav-lab">历史</span></button>
       <button class="navbtn" data-view="cluster" hidden><svg class="ic"><use href="#i-cluster"/></svg><span class="nav-lab">集群</span></button>
       <button class="navbtn" data-view="set"><svg class="ic"><use href="#i-settings"/></svg><span class="nav-lab">设置</span></button>
     </div>
@@ -152,6 +153,15 @@
         </div>
       </div>
 
+
+      <div id="view-hist" hidden>
+        <div class="viewhead"><h2>下载历史</h2>
+          <span style="flex:1"></span>
+          <button class="btn" id="btn-hist-clear" style="font-size:12px">清空历史</button>
+        </div>
+        <div class="card" id="hist-list" style="padding:0 var(--sp-2);overflow:hidden"></div>
+        <div class="contrib" id="hist-empty" style="justify-content:center;padding:28px 0;color:var(--muted)" hidden>还没有下载记录 — 完成的任务会自动归档在这里</div>
+      </div>
 
       <div id="view-set" hidden>
         <div class="viewhead"><h2>设置</h2></div>
@@ -275,6 +285,15 @@
         <textarea class="tarea" id="dlg-urls" placeholder="https://afd.ll264a.xin/api/files/download?name=..."></textarea>
         <div class="flabel"><span>保存位置</span><button class="btn" type="button" id="dlg-chgdir" style="padding:2px 8px;font-size:11px">更改</button></div>
         <div class="dirline" id="dlg-dir">—</div>
+        <details style="margin-top:10px">
+          <summary style="font-size:11.5px;color:var(--muted);cursor:pointer;user-select:none">高级: 站点认证请求头 / 定时开始 (v0.20.0)</summary>
+          <div style="margin-top:8px">
+            <div class="flabel"><span>请求头 (每行 Key: Value — Referer / User-Agent / Cookie / Authorization …)</span></div>
+            <textarea class="tarea" id="dlg-headers" rows="3" style="min-height:52px;font-family:Consolas,monospace" placeholder="Referer: https://example.com/&#10;User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)&#10;Cookie: token=abc123"></textarea>
+            <div class="flabel" style="margin-top:8px"><span>定时开始 (留空 = 立即)</span></div>
+            <input class="tinput" id="dlg-when" type="datetime-local" style="width:100%">
+          </div>
+        </details>
       </div>
       <div class="dfoot">
         <button class="btn" id="dlg-cancel" type="button">取消</button>

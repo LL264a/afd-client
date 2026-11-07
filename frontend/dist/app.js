@@ -26,7 +26,7 @@ const esc = (s) => { const d = document.createElement("div"); d.textContent = s 
 // ico: 动态行内嵌 SVG 图标 (sprite 见 index.html)
 const ico = (name) => `<svg class="ic"><use href="#i-${name}"/></svg>`;
 // STATUS_LABEL: 全站统一的状态文案 (IDM 词汇)
-const STATUS_LABEL = { down: "下载中", queued: "排队中", done: "下载完成", error: "下载失败", paused: "已暂停" };
+const STATUS_LABEL = { down: "下载中", queued: "排队中", scheduled: "定时中", done: "下载完成", error: "下载失败", paused: "已暂停" };
 const fmtSize = (b) => b >= GB ? (b / GB).toFixed(2) + " GB" : b >= MB ? (b / MB).toFixed(0) + " MB" : b + " B";
 const fmtEta = (sec) => { if (!isFinite(sec) || sec < 0) return "--"; const m = Math.floor(sec / 60), s = Math.round(sec % 60); return m + " 分 " + s + " 秒"; };
 
@@ -64,7 +64,8 @@ function applyMode() {
 function showView(v) {
   curView = v;
   $$(".navbtn").forEach(b => b.classList.toggle("active", b.dataset.view === v));
-  ["dl", "cluster", "lib", "set"].forEach(x => { $("#view-" + x).hidden = (x !== v); });
+  ["dl", "cluster", "lib", "hist", "set"].forEach(x => { $("#view-" + x).hidden = (x !== v); });
+  if (v === "hist") renderHist();
   $("#view-detail").hidden = true;
   hideCtxMenu();
 }
@@ -458,6 +459,7 @@ function taskRow(d) {
     : d.status === "paused" ? `已暂停 · ${fmtSize(d.done)} / ${fmtSize(d.size)} · ${pct.toFixed(1)}%`
     : d.status === "error" ? `${STATUS_LABEL.error} · ${fmtSize(d.done)} / ${fmtSize(d.size)} · ${pct.toFixed(1)}%`
     : d.status === "queued" ? `排队中 · 第 ${d.queue_pos || "?"} 位`
+    : d.status === "scheduled" ? `定时 ${d.start_at || ""} 开始 · ${fmtSize(d.size)} (点 ▶ 立即开始)`
     : doneMark(d);
   const orderBtns = d.status === "queued"
     ? `<button class="ibtn" data-act="up" data-id="${d.id}" title="上移 (提前开始下载)">${ico("up")}</button>
@@ -727,6 +729,8 @@ function openDlg() {
   $("#new-dlg").hidden = false;
   $("#dlg-urls").value = "";
   $("#dlg-proto").textContent = "自动识别: 粘贴链接后检测";
+  if ($("#dlg-headers")) $("#dlg-headers").value = "";   // v0.20.0 高级区清空
+  if ($("#dlg-when")) $("#dlg-when").value = "";
   renderSaveDir();
 }
 $("#btn-new").addEventListener("click", openDlg);
@@ -745,22 +749,35 @@ $("#dlg-ok").addEventListener("click", async () => {
   if (!lines.length) { toast("请先粘贴下载链接"); return; }
   const bad = lines.filter(u => !u.startsWith("http"));
   if (bad.length) { toast("仅支持 http(s) 链接 (BT/FTP 规划中)"); return; }
+  // v0.20.0 高级选项: 站点认证请求头 + 定时开始 (仅单条链接生效)
+  const adv = dlgAdvOpts();
   try {
     // 下载前确认 (v0.12): 先探测文件名/大小, 确认后再开始 (设置可关)
     if (await App.ConfirmDownload()) {
       $("#new-dlg").hidden = true;
-      await openConfirm(lines);
+      await openConfirm(lines, adv);
       return;
     }
-    await startFromDlg(lines);
+    await startFromDlg(lines, adv);
   } catch (err) { toast("创建失败: " + err); }
 });
 
-async function startFromDlg(lines) {
+// dlgAdvOpts: 收集新建对话框的高级区 (headers 文本 + 定时时刻), 单链接用
+function dlgAdvOpts() {
+  const headers = $("#dlg-headers") ? $("#dlg-headers").value.trim() : "";
+  const startAt = $("#dlg-when") && $("#dlg-when").value
+    ? $("#dlg-when").value.replace("T", " ") : "";
+  const used = !!(headers || startAt);
+  return { headers, startAt, used };
+}
+
+async function startFromDlg(lines, adv) {
+  adv = adv || { headers: "", startAt: "", used: false };
   if (lines.length === 1) {
-    await App.StartURL(lines[0], saveDir, 8);
-    toast("任务已创建 · 分段下载已开始");
+    await App.StartURLAsAdvanced(lines[0], "", saveDir, 8, "", adv.headers, adv.startAt);
+    toast(adv.startAt ? "定时任务已创建 · 到点自动开始" : "任务已创建 · 分段下载已开始");
   } else {
+    if (adv.used) toast("高级选项 (请求头/定时) 仅支持单条链接, 已忽略");
     const sources = lines.map(u => {
       let host = u;
       try { host = new URL(u).host; } catch (e) {}
@@ -783,8 +800,8 @@ async function startFromDlg(lines) {
 // ---- 下载前确认对话框 (v0.12): 探测 → 文件名/目录/连接数/冲突策略 可改 ----
 let confirmCtx = null; // { url, lines }
 
-async function openConfirm(lines) {
-  confirmCtx = { url: lines[0], lines };
+async function openConfirm(lines, adv) {
+  confirmCtx = { url: lines[0], lines, adv: adv || { headers: "", startAt: "", used: false } };
   $("#cf-warn").textContent = "";
   $("#cf-ok").disabled = true;
   $("#cf-size").textContent = "探测中…";
@@ -830,7 +847,7 @@ $("#cf-ok").addEventListener("click", async () => {
       await App.StartMultiTask(name || "多源任务", sources, saveDir, conns);
       toast("任务已创建 · " + sources.length + " 源并发下载");
     } else {
-      await App.StartURLAs(url, name, saveDir, conns, policy);
+      await App.StartURLAsAdvanced(url, name, saveDir, conns, policy, confirmCtx.adv.headers, confirmCtx.adv.startAt);
       toast("任务已创建 · 分段下载已开始");
     }
     $("#confirm-dlg").hidden = true;
@@ -1498,3 +1515,45 @@ document.addEventListener("contextmenu", (e) => {
     } catch (e) {}
   }, 600);
 })();
+
+// ---- 下载历史页 (v0.20.0): done 任务归档, 新的在前 ----
+async function renderHist() {
+  let items = [];
+  try { items = await App.History() || []; } catch (e) {}
+  const list = $("#hist-list"), empty = $("#hist-empty");
+  if (!list) return;
+  empty.hidden = items.length > 0;
+  list.innerHTML = items.map(h => {
+    const time = (h.finished_at || "").replace("T", " ").slice(0, 16);
+    const sha = h.sha256 ? `<div class="contrib" style="font-family:Consolas,monospace;font-size:11px">${esc(h.sha256.slice(0, 32))}…
+      <button class="btn" data-hcopy="${esc(h.sha256)}" style="padding:1px 7px;font-size:10px">复制</button>
+      ${h.verify === "ok" ? '<span style="color:var(--ok)">✓ 已校验</span>' : h.verify === "mismatch" ? '<span style="color:var(--danger)">✗ 校验不符</span>' : ""}</div>` : "";
+    return `<div class="histrow" style="padding:10px var(--sp-3);border-bottom:1px solid var(--border)">
+      <div style="display:flex;gap:8px;align-items:center">
+        <b style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(h.name)}</b>
+        <span style="color:var(--muted);font-size:11.5px">${fmtSize(h.size)}${h.avg_speed > 0 ? " · 均 " + h.avg_speed.toFixed(1) + " MB/s" : ""}${h.elapsed_sec > 0 ? " · " + fmtEta(h.elapsed_sec) : ""}</span>
+        <span style="color:var(--muted);font-size:11.5px">${time}</span>
+        <button class="btn" data-hopen="${esc(h.path)}" style="padding:2px 8px;font-size:11px">打开文件</button>
+        <button class="ibtn" data-hdel="${esc(h.id)}" title="删除此记录">${ico("trash")}</button>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:3px">
+        <span style="color:var(--muted);font-size:11px">${esc(h.proto || "")}</span>
+        <span class="contrib" style="flex:1;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc((h.source_urls || []).join("\n"))}">${esc((h.source_urls || [])[0] || "")}</span>
+      </div>
+      ${sha}</div>`;
+  }).join("");
+}
+
+document.body.addEventListener("click", (e) => {
+  const cp = e.target.closest("[data-hcopy]");
+  if (cp) { navigator.clipboard?.writeText(cp.dataset.hcopy); toast("已复制 SHA-256"); return; }
+  const op = e.target.closest("[data-hopen]");
+  if (op) { App.OpenPath(op.dataset.hopen).catch(err => toast("打开失败: " + err)); return; }
+  const del = e.target.closest("[data-hdel]");
+  if (del) { App.RemoveHistoryItem(del.dataset.hdel).then(() => renderHist()); return; }
+  if (e.target.closest("#btn-hist-clear")) {
+    App.ClearHistory();
+    renderHist();
+    toast("历史已清空");
+  }
+});

@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.19.0"
+const appVersion = "v0.20.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -252,6 +252,15 @@ func (a *App) SetSpeedSchedule(text string) error { return a.manager.SetSpeedSch
 // SetTaskNodeBlocked v0.19.0: 任务级禁用/启用供流节点。
 func (a *App) SetTaskNodeBlocked(id, host string, blocked bool) error { return a.manager.SetTaskNodeBlocked(id, host, blocked) }
 
+// History v0.20.0: 下载历史 (新的在前)。
+func (a *App) History() []engine.HistoryEntry { return a.manager.History() }
+
+// ClearHistory v0.20.0: 清空下载历史。
+func (a *App) ClearHistory() { a.manager.ClearHistory() }
+
+// RemoveHistoryItem v0.20.0: 删除单条历史。
+func (a *App) RemoveHistoryItem(id string) { a.manager.RemoveHistory(id) }
+
 // SetCloseAction: 点窗口 × 的行为 ("ask" 询问 | "tray" 缩托盘 | "exit" 退出)。
 func (a *App) SetCloseAction(s string) error { return a.manager.SetCloseAction(s) }
 
@@ -378,3 +387,8 @@ func (a *App) SpeedTestAll() []engine.NodeSpeedView {
 
 // RememberedURL: 上次用过的服务器地址 (登录页预填; 不是凭据)。
 func (a *App) RememberedURL() string { return a.manager.RememberedURL() }
+
+// StartURLAsAdvanced v0.20.0: 直链任务完整形态 (站点认证请求头 + 定时开始)。
+func (a *App) StartURLAsAdvanced(rawURL, name, outDir string, conns int, policy, headersText, startAtLocal string) (string, error) {
+	return a.manager.StartURLAsAdvanced(rawURL, name, outDir, conns, policy, headersText, startAtLocal)
+}

@@ -94,7 +94,9 @@ type TaskView struct {
 	AvgSpeed   float64 `json:"avg_speed,omitempty"`
 	QueuePos   int     `json:"queue_pos,omitempty"`
 	// RetryIn v0.17.0: 距下次自动重试的秒数 (error 态且已排程时 > 0; 0 = 无)
-	RetryIn int64 `json:"retry_in,omitempty"`
+	RetryIn int64  `json:"retry_in,omitempty"`
+	// StartAt v0.20.0: 定时开始时刻 (scheduled 态; 空 = 无)
+	StartAt string `json:"start_at,omitempty"`
 }
 
 // SessionView: 会话状态 (UI 门控数据源)。
@@ -142,6 +144,10 @@ type Manager struct {
 	order            []string
 	counter          atomic.Int64
 	manifestPath     string
+	// 下载历史 (v0.20.0): done 任务归档, 与 manifest 语义分离
+	histMu        sync.Mutex
+	hist          []HistoryEntry
+	historyPath   string
 	unauthorized     atomic.Bool
 	onUnauthorizedFn func()
 
@@ -187,6 +193,7 @@ type manifestEntry struct {
 	PerNode      []NodeStatView    `json:"per_node,omitempty"`    // 各源贡献持久化 (重启不归零)
 	NameMap      map[string]string `json:"name_map,omitempty"`    // 调度目标 host → 节点显示名 (重启后标签不换名)
 	BlockedHosts []string          `json:"blocked_hosts,omitempty"` // 任务级禁用节点 (v0.19.0)
+	StartAt      time.Time         `json:"start_at,omitempty"`      // 定时开始 (v0.20.0)
 }
 
 // NewManager: 创建任务管理器 (加载配置 + 恢复任务清单)。
@@ -198,10 +205,12 @@ func NewManager() (*Manager, error) {
 	m := &Manager{
 		conf: conf, cl: NewClient(), tasks: map[string]*task{},
 		manifestPath: filepath.Join(filepath.Dir(ConfigPath()), "afd-client-tasks.json"),
+		historyPath:  historyFilePath(),
 	}
 	m.cl.setSession(m.currentServer())
 	m.applyRateLimit()
 	m.loadManifest()
+	m.loadHistory()
 	go m.retryLoop()
 	go m.speedLoop() // v0.18.0: 计划限速巡回 // v0.17.0: 自动重试巡回 (进程生命周期)
 	return m, nil
@@ -795,11 +804,13 @@ func (m *Manager) saveManifest() {
 		if t.status() == "done" {
 			continue // 已完成的不再登记 (断点状态文件也已清掉)
 		}
+			t.mu.Lock()
 		e := manifestEntry{
 			ID: t.id, Name: t.name, RelPath: t.relPath,
 			OutDir: filepath.Dir(t.outPath), Conns: t.conns, Stream: t.stream,
-			ChunkSize: t.chunkSize,
+			ChunkSize: t.chunkSize, StartAt: t.startAt,
 		}
+		t.mu.Unlock()
 		for _, s := range t.sources {
 			e.Sources = append(e.Sources, s.src.stripCredentials())
 		}
@@ -864,6 +875,7 @@ func (m *Manager) loadManifest() {
 		t.stream = e.Stream
 		t.chunkSize = e.ChunkSize
 		t.nameMap = e.NameMap
+		t.startAt = e.StartAt // v0.20.0: 定时恢复
 		for _, h := range e.BlockedHosts {
 			if t.blocked == nil {
 				t.blocked = map[string]bool{}
@@ -938,6 +950,11 @@ func (t *task) status() string {
 	defer t.mu.Unlock()
 	if t.errStr != "" {
 		return "error"
+	}
+	// v0.20.0: 定时未到且从未开始 → scheduled (排队检查之前; 启动过一次
+	// 就不算 —— 失败/暂停回炉的任务不再是定时态)
+	if !t.startAt.IsZero() && t.startAt.After(time.Now()) && t.startedAt.IsZero() {
+		return "scheduled"
 	}
 	if t.queued {
 		return "queued"
@@ -1186,6 +1203,11 @@ func (m *Manager) requestStart(t *task) {
 		t.mu.Unlock()
 		return
 	}
+	// v0.20.0: 定时未到的任务不启动 (巡回负责到点再叫)
+	if !t.startAt.IsZero() && t.startAt.After(time.Now()) && t.startedAt.IsZero() {
+		t.mu.Unlock()
+		return
+	}
 	if t.running {
 		// 上一轮 worker 还没收工 → 记一笔, 由它退出时接上
 		t.resumeReq = true
@@ -1228,7 +1250,8 @@ func (m *Manager) requestStart(t *task) {
 
 // createTask: 登记任务并启动。policy: 冲突策略 ("" = 设置默认)。
 // expectSHA: 预期指纹 (空 = 无比对; 多源 AFD 任务从 /api/files/sha256 拉取)。
-func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy, expectSHA string) (string, error) {
+// startAt: 定时开始 (v0.20.0; 零值 = 立即, 未来时刻 = scheduled 状态等巡回)。
+func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy, expectSHA string, startAt time.Time) (string, error) {
 	if conns < 1 {
 		conns = 1
 	}
@@ -1271,6 +1294,7 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 	t.stream = stream
 	t.chunkSize = chunkSize
 	t.expectSHA256 = expectSHA // v0.16.0: 预期指纹 (完成时自动比对 ✓/✗)
+	t.startAt = startAt           // v0.20.0: 定时开始
 	// 302 调度目标 → 集群节点显示名 (per_node 里显示 "HK200" 而非裸域名)。
 	// 失败 (旧面板/网络抖动) 就是 nil, 按原始 host 显示, 不挡下载。
 	for _, s := range sources {
@@ -1345,14 +1369,21 @@ func (m *Manager) resolveConflict(outPath, name, policy string) (string, string)
 // 探测阶段决定形态: 所有源都支持 Range → 分段模式; 都不支持 → 单流模式
 // (服务器忽略 Range 时硬按分段写会写坏文件)。
 func (m *Manager) StartMultiTask(name string, sources []Source, outDir string, conns int) (string, error) {
-	return m.startMulti("", name, sources, outDir, conns, "")
+	return m.startMulti("", name, sources, outDir, conns, "", nil, time.Time{})
 }
 
 // startMulti: 真正的多源任务入口 (relPath 非空 = 来自服务器文件库)。
 // policy: 冲突策略 ("": 用设置默认; 确认框流程会带显式选择)。
-func (m *Manager) startMulti(relPath, name string, sources []Source, outDir string, conns int, policy string) (string, error) {
+func (m *Manager) startMulti(relPath, name string, sources []Source, outDir string, conns int, policy string, headers map[string]string, startAt time.Time) (string, error) {
 	if len(sources) == 0 {
 		return "", errors.New("至少需要一个下载源")
+	}
+	// v0.20.0 站点认证: 用户自定义头应用到所有直链源 (afd 源自带会话,
+	// 不覆盖 —— 显式 headers 只为直链防盗链场景设计)
+	for i := range sources {
+		if sources[i].Kind == "url" {
+			sources[i].Headers = headers
+		}
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -1414,7 +1445,7 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 	// 跳过 (旧面板无此端点 / 大文件未缓存 404), 行为同旧版, 绝不挡下载。
 	// 同名文件多源 = 集群同步出的同一份内容, 任一 AFD 源问一次即可。
 	expectSHA := m.fetchExpectSHA(relPath, finalSources)
-	return m.createTask(name, relPath, finalSources, outDir, conns, size, stream, policy, expectSHA)
+	return m.createTask(name, relPath, finalSources, outDir, conns, size, stream, policy, expectSHA, startAt)
 }
 
 // fetchExpectSHA: 按 relPath 向首个 AFD 源所属面板查文件指纹。
@@ -1489,7 +1520,7 @@ func (m *Manager) StartURLAs(rawURL, name, outDir string, conns int, policy stri
 	if name == "" || name == "." || name == ".." {
 		name = "download.bin"
 	}
-	return m.startMulti("", name, []Source{{URL: rawURL, Label: u.Host, Kind: "url"}}, outDir, conns, policy)
+	return m.startMulti("", name, []Source{{URL: rawURL, Label: u.Host, Kind: "url"}}, outDir, conns, policy, nil, time.Time{})
 }
 
 // BatchResult: 批量导入的单条结果。
@@ -1533,7 +1564,7 @@ func (m *Manager) Start(name, outDir string, conns int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return m.startMulti(rel, filepath.Base(rel), sources, outDir, conns, "")
+	return m.startMulti(rel, filepath.Base(rel), sources, outDir, conns, "", nil, time.Time{})
 }
 
 // BuildMultiSourceTask: 文件库条目 → 多源下载任务 (所有持有该文件的服务器
@@ -1547,7 +1578,7 @@ func (m *Manager) BuildMultiSourceTask(relPath, outDir string, conns int) (strin
 	if err != nil {
 		return "", err
 	}
-	return m.startMulti(rel, filepath.Base(rel), sources, outDir, conns, "")
+	return m.startMulti(rel, filepath.Base(rel), sources, outDir, conns, "", nil, time.Time{})
 }
 
 // ListFiles: 列出已登录服务器下载根文件 (未登录报错)。
@@ -1701,6 +1732,7 @@ func (m *Manager) Resume(id string) {
 	t.errStr = ""
 	t.retryN = 0
 	t.retryAt = time.Time{}
+	t.startAt = time.Time{} // v0.20.0: 手动继续 = 立即开始 (用户显式 > 定时)
 	t.mu.Unlock()
 	m.requestStart(t)
 }
@@ -1810,26 +1842,11 @@ func (m *Manager) States() []TaskView {
 			srcList = append(srcList, lbl)
 			srcURLs = append(srcURLs, s.src.stripCredentials().URL)
 		}
-		// 任务标签去协议化 (v0.14.4): 按用户的下载动作命名, 不显示 HTTP/BT 协议字样。
-		//   文件库任务 (有 afd 源): 多源 = 多源下载, 单源 = AFD下载
-		//   直链任务 (全 url 源):   直链下载
-		hasAfd := false
-		for _, s := range t.sources {
-			if s.src.Kind == "afd" {
-				hasAfd = true
-				break
-			}
-		}
-		if hasAfd {
-			proto = "AFD下载"
-			if len(t.sources) > 1 {
-				proto = "多源下载"
-			}
-		} else {
-			proto = "直链下载"
-		}
-		if t.stream {
-			proto = "单流下载"
+		// 任务标签去协议化 (v0.14.4): 按用户的下载动作命名。
+		proto = t.protoLabelLocked()
+		var startAtStr string
+		if !t.startAt.IsZero() {
+			startAtStr = t.startAt.Format("01-02 15:04")
 		}
 		chunks := make([]ChunkView, len(t.chunks))
 		for i, ch := range t.chunks {
@@ -1873,7 +1890,39 @@ func (m *Manager) States() []TaskView {
 			SHA256: shaHex, Hashing: hashing, Verify: verify, SourceURLs: srcURLs,
 			ElapsedSec: elapsedSec, AvgSpeed: avgSpeed, QueuePos: qpos,
 			RetryIn: t.retryInSec(),
+			StartAt: startAtStr,
 		})
 	}
 	return out
+}
+
+// StartURLAsAdvanced v0.20.0: 直链任务的完整形态 —— 站点认证请求头
+// (每行 "Key: Value") + 定时开始 ("2006-01-02 15:04" 本地时区, 空 = 立即)。
+func (m *Manager) StartURLAsAdvanced(rawURL, name, outDir string, conns int, policy, headersText, startAtLocal string) (string, error) {
+	headers := parseHeaderLines(headersText)
+	var startAt time.Time
+	if s := strings.TrimSpace(startAtLocal); s != "" {
+		parsed, err := time.ParseInLocation("2006-01-02 15:04", s, time.Local)
+		if err != nil {
+			return "", errors.New("定时格式应为 YYYY-MM-DD HH:MM")
+		}
+		// 分钟粒度输入: 同一分钟内视为"立即" (避免 now=xx:30:10 → "xx:30" 被判过去)
+		if parsed.Before(time.Now().Add(-time.Minute)) {
+			return "", errors.New("定时时刻已过去")
+		}
+		startAt = parsed
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", errors.New("仅支持 http(s):// 链接")
+	}
+	raw := strings.TrimSpace(name)
+	if raw == "" || raw == "." || raw == "/" {
+		raw = filepath.Base(u.Path)
+	}
+	name = sanitizeFileName(raw)
+	if name == "" || name == "." || name == ".." {
+		name = "download.bin"
+	}
+	return m.startMulti("", name, []Source{{URL: rawURL, Label: u.Host, Kind: "url"}}, outDir, conns, policy, headers, startAt)
 }

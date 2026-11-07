@@ -27,7 +27,7 @@ func TestV141_MergeLocalOnly(t *testing.T) {
 	// 直链下载 → relPath 为空, 文件落在下载目录
 	id, err := m.startMulti("", "only-local.bin", []Source{
 		{URL: srv.URL + "/y.bin", Label: "srv", Kind: "url"},
-	}, outDir, 2, "")
+	}, outDir, 2, "", nil, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}

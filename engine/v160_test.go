@@ -170,7 +170,7 @@ func TestV160_ExpectSHA_VerifyOK(t *testing.T) {
 	if len(srcs) == 0 || srcs[0].Kind != "afd" {
 		t.Fatalf("应得到 afd 源, got %+v", srcs)
 	}
-	id, err := m.startMulti("f.bin", "f.bin", srcs, "", 2, "")
+	id, err := m.startMulti("f.bin", "f.bin", srcs, "", 2, "", nil, time.Time{})
 	if err != nil {
 		t.Fatalf("startMulti: %v", err)
 	}
@@ -208,7 +208,7 @@ func TestV160_ExpectSHA_Mismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := m.startMulti("f.bin", "f.bin", srcs, "", 2, "")
+	id, err := m.startMulti("f.bin", "f.bin", srcs, "", 2, "", nil, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,7 @@ func TestV160_ExpectSHA_NoEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := m.startMulti("f.bin", "f.bin", srcs, "", 2, "")
+	id, err := m.startMulti("f.bin", "f.bin", srcs, "", 2, "", nil, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}

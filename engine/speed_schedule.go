@@ -89,3 +89,26 @@ func effectiveSpeedMBps(rules []speedRule, now time.Time) int {
 	}
 	return 0
 }
+
+// parseHeaderLines: 解析 "Key: Value" 每行一条的请求头文本 (v0.20.0
+// 站点认证)。坏行跳过; Key 大小写规范化交给 http.Header.Set。
+func parseHeaderLines(text string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		i := strings.Index(line, ":")
+		if i <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(line[:i])
+		v := strings.TrimSpace(line[i+1:])
+		if k == "" || v == "" {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}

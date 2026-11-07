@@ -52,11 +52,13 @@ var (
 //   - Kind="url": 普通 HTTP 直链 (游客可用)
 //   - Kind="afd": 某台已登录 AFD 服务器的文件直链 (带该服务器会话凭证)
 type Source struct {
-	URL    string `json:"url"`
-	Label  string `json:"label"`  // 展示名: "SZ" / "HK" / 域名 / "外部"
-	Cookie string `json:"cookie"` // afd 源: afd_session cookie
-	Token  string `json:"token"`  // afd 源: Bearer 兜底
-	Kind   string `json:"kind"`   // url | afd
+	URL     string            `json:"url"`
+	Label   string            `json:"label"`  // 展示名: "SZ" / "HK" / 域名 / "外部"
+	Cookie  string            `json:"cookie"` // afd 源: afd_session cookie
+	Token   string            `json:"token"`  // afd 源: Bearer 兜底
+	Kind    string            `json:"kind"`   // url | afd
+	Headers map[string]string `json:"headers,omitempty"` // v0.20.0 站点认证: 用户自定义请求头
+	// (Referer/User-Agent/Cookie/Authorization 等; 显式 UA 覆盖默认 UA)
 }
 
 // stripCredentials: 去掉凭证 —— 落盘用 (清单里不存 cookie/token,
@@ -135,6 +137,10 @@ type task struct {
 	// 重新计数 (恢复任务本来就是暂停态, 首次失败再进退避)。
 	retryN  int
 	retryAt time.Time
+
+	// startAt v0.20.0 (t.mu 保护): 定时开始时刻。未来 = scheduled 状态,
+	// 巡回到点自动启动; 手动「继续」= 立即开始 (清零)。
+	startAt time.Time
 
 	// blocked v0.19.0 (t.mu 保护): 任务级禁用的节点 host 集合 ("host:port")。
 	// 语义: 不从这些节点拿一个字节 —— 302 指过去立刻拒跟重连入口, 入口源
@@ -513,8 +519,14 @@ func (m *Manager) retryLoop() {
 				t.retryAt = time.Time{}
 				t.errStr = "" // 清错 → status 回 paused, requestStart 接续
 			}
+			// v0.20.0: 定时任务到点自动启动 (startedAt 零值 = 从未跑过)
+			schedDue := !t.startAt.IsZero() && !t.startAt.After(time.Now()) &&
+				t.startedAt.IsZero() && t.errStr == "" && !t.removed
 			t.mu.Unlock()
 			if due {
+				m.requestStart(t)
+			}
+			if schedDue {
 				m.requestStart(t)
 			}
 		}
@@ -567,8 +579,9 @@ func (t *task) worker(m *Manager, cl *Client, gen int) {
 		idx, allDone := t.claimChunk()
 		if allDone {
 			t.cleanupStateIfDone()
-			t.startHashing()
+			t.startHashing(m)
 			m.saveManifest() // 任务完成 → 从清单里摘掉
+			m.recordHistory(t) // v0.20.0: 下载历史归档
 			m.maybeAfterDone()
 			return
 		}
@@ -878,8 +891,9 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 			t.mu.Unlock()
 			t.saveState()
 			t.cleanupStateIfDone()
-			t.startHashing()
+			t.startHashing(m)
 			m.saveManifest()
+			m.recordHistory(t) // v0.20.0: 下载历史归档
 			m.maybeAfterDone()
 			return
 		}
@@ -935,7 +949,7 @@ func (t *task) cleanupStateIfDone() {
 
 // startHashing: 下载完成后后台流式计算 SHA-256 (不阻塞 UI/并发槽位)。
 // 只跑一次; 大文件逐块读盘, 与 io.Copy 默认 32KB 缓冲一致。
-func (t *task) startHashing() {
+func (t *task) startHashing(m *Manager) {
 	t.mu.Lock()
 	if t.hashState != "" {
 		t.mu.Unlock()
@@ -962,6 +976,8 @@ func (t *task) startHashing() {
 		t.sha256Hex = hex.EncodeToString(h.Sum(nil))
 		t.hashState = "done"
 		t.mu.Unlock()
+		// v0.20.0: 指纹算完回填历史 (recordHistory 入账时指纹还在后台算)
+		m.historyBackfill(t.id, t.sha256Hex, t.expectSHA256)
 	}()
 }
 
