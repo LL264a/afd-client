@@ -93,6 +93,7 @@ const App = {
   Logout: async () => {},
   ListFiles: async () => [],
   FileLibrary: async (p) => Object.assign({}, LIBRARY, { path: p || "" }),
+  History: async () => [],
   ClusterNodes: async () => [],
   StartTask: async () => "t1",
   StartURL: async () => "u1",
@@ -117,7 +118,7 @@ setTimeout(() => {
   // 注入一个游客直链任务 + 一个集群任务, 然后直接调用内部渲染
   const appjs2 = appjs.replace(
     /\(async function init\(\) \{[\s\S]*?\)\(\);/,
-    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibLocalFiles = (f) => { libLocalFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; global.__srcStatsOf = srcStatsOf; })();"
+    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibLocalFiles = (f) => { libLocalFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; global.__cycleLibSort = cycleLibSort; global.__getLibSort = () => libSort; global.__setLibHist = (m) => { libHist = m; }; global.__libHistKey = libHistKey; global.__srcStatsOf = srcStatsOf; })();"
   );
   new Function(appjs2)();
 
@@ -262,6 +263,51 @@ setTimeout(() => {
     check(html.includes("lib-tbl"), "文件库两张表都有对齐样式类 (lib-tbl)");
     check(css.includes(".lib-tbl") && css.includes("table-layout: fixed"), "文件库表格定宽列 (表头宽度即列宽)");
     check(css.includes(".lib-tbl") && css.includes("text-overflow: ellipsis"), "文件库名称列超长省略号");
+
+    // --- 文件库表头排序 (v0.26.0 T3, R3): 三态循环 + 默认=完成顺序 ---
+    const namesIn = (h, list) => list.slice().sort((x, y) => h.indexOf(x + "</td>") - h.indexOf(y + "</td>"));
+    const SRV = [
+      { name: "b.bin", path: "b.bin", size: 300, is_dir: false, mod_time: "2024-03-01 10:00", sources: [] },
+      { name: "a.bin", path: "a.bin", size: 100, is_dir: false, mod_time: "2024-01-01 10:00", sources: [] },
+      { name: "c.bin", path: "c.bin", size: 200, is_dir: false, mod_time: "2024-02-01 10:00", sources: [] },
+      { name: "d-dir", path: "d-dir", size: 0, is_dir: true, mod_time: "", sources: [] },
+    ];
+    const SRVN = ["a.bin", "b.bin", "c.bin", "d-dir"];
+    global.__setLibFiles(SRV);
+    global.__renderLibrary();
+    check(namesIn(el("lib-body")._html, SRVN).join(",") === "b.bin,a.bin,c.bin,d-dir", "默认顺序 = 服务器返回顺序 (不动)");
+    global.__cycleLibSort("name");
+    check(global.__getLibSort().key === "name" && global.__getLibSort().dir === 1, "第一次点表头 → 升序");
+    check(namesIn(el("lib-body")._html, SRVN).join(",") === "a.bin,b.bin,c.bin,d-dir", "按名字 A→Z");
+    global.__cycleLibSort("name");
+    check(global.__getLibSort().dir === -1, "第二次点同一表头 → 降序");
+    check(namesIn(el("lib-body")._html, SRVN).join(",") === "d-dir,c.bin,b.bin,a.bin", "按名字 Z→A");
+    global.__cycleLibSort("name");
+    check(global.__getLibSort().key === null, "第三下回到默认顺序");
+    check(namesIn(el("lib-body")._html, SRVN).join(",") === "b.bin,a.bin,c.bin,d-dir", "第三下回到服务器原序");
+    global.__cycleLibSort("size");
+    check(namesIn(el("lib-body")._html, SRVN).join(",") === "a.bin,c.bin,b.bin,d-dir", "按大小排序, 未知大小/目录排尾");
+    global.__cycleLibSort("size");
+    check(namesIn(el("lib-body")._html, SRVN).join(",") === "b.bin,c.bin,a.bin,d-dir", "按大小降序, 未知大小/目录仍固定排尾");
+    global.__cycleLibSort("time");
+    check(namesIn(el("lib-body")._html, SRVN).join(",") === "a.bin,c.bin,b.bin,d-dir", "按时间排序, 空时间排尾");
+    global.__cycleLibSort("time");
+    global.__cycleLibSort("time");
+    check(global.__getLibSort().key === null, "时间表头同样三态循环回默认");
+
+    // 本地层默认顺序 = 下载完成顺序 (历史里有完成时间的按先后; 外部放入的排后)
+    global.__setLibLocalFiles([
+      { name: "z.bin", path: "z.bin", local_path: "E:\\Download\\z.bin", size: 1, mod_time: "2024-01-01 10:00" },
+      { name: "y.bin", path: "y.bin", local_path: "E:\\Download\\y.bin", size: 1, mod_time: "2024-02-01 10:00" },
+      { name: "x.bin", path: "x.bin", local_path: "E:\\Download\\x.bin", size: 1, mod_time: "2024-03-01 10:00" },
+    ]);
+    const hm = new Map();
+    hm.set(global.__libHistKey("E:\\Download\\y.bin"), 1000);
+    hm.set(global.__libHistKey("E:\\Download\\z.bin"), 2000);
+    global.__setLibHist(hm);
+    global.__renderLibrary();
+    check(namesIn(el("lib-local-body")._html, ["x.bin", "y.bin", "z.bin"]).join(",") === "y.bin,z.bin,x.bin",
+      "本地层默认顺序 = 下载完成顺序 (外部放入的排后)");
 
     // --- 进度条同序同色 (v0.8.2 修的错位) + 按实际供数节点记账 (v0.8.4) ---
     // v0.8.4 起 per_node (实际供数节点, 引擎按 Label 字母序稳定输出) 是

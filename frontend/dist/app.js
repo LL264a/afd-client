@@ -120,6 +120,115 @@ let libQuery = "";        // 搜索关键字
 const locSel = new Set(); // 本地组勾选 (key = 本地绝对路径)
 const srvSel = new Set(); // 服务器组勾选 (key = 相对路径)
 
+// ---- 文件库排序 (v0.26.0 T3) ----
+// libSort: key = null(默认顺序) | "name" | "size" | "time"; dir = 1 升 | -1 降。
+//
+// 默认顺序**不是**字典序 —— 用户要的是"下载完成顺序":
+//   本地层: 按下载完成时间 (新完成的追加到末尾);
+//   服务器层: 保持服务器返回顺序, 不动。
+// 排序只在点表头后生效, 三态循环: 无 → 升 → 降 → 无 (回到默认)。
+let libSort = { key: null, dir: 1 };
+let libHist = new Map(); // 本地文件 → 下载完成时间 (ms); 键 = 规范化路径
+
+const libHistKey = (p) => String(p || "").replace(/\\/g, "/").toLowerCase();
+// tsOf: 完成时间 → 毫秒 (RFC3339 串或 epoch); 解析不了返回 0。
+const tsOf = (v) => {
+  if (v == null || v === "") return 0;
+  if (typeof v === "number") return v;
+  const t = Date.parse(v);
+  return isNaN(t) ? 0 : t;
+};
+
+// loadLibHistory: 拉下载历史建"路径 → 完成时间"缓存 (本地层默认顺序的数据源)。
+async function loadLibHistory() {
+  libHist = new Map();
+  try {
+    const list = (await App.History()) || [];
+    for (const h of list) {
+      if (!h || !h.path) continue;
+      const ts = tsOf(h.finished_at);
+      if (ts) libHist.set(libHistKey(h.path), ts);
+    }
+  } catch (e) { /* 历史拿不到 → 全部当"外部放入"处理 */ }
+}
+
+// libFinishedAt: 本地文件的完成时间 (0 = 历史里没有 = 外部放入的)。
+const libFinishedAt = (f) => libHist.get(libHistKey(f.local_path || f.path)) || 0;
+
+// libCmpName: 名字比较 (不区分大小写)。
+function libCmpName(a, b) {
+  const an = (a.name || "").toLowerCase(), bn = (b.name || "").toLowerCase();
+  if (an === bn) return 0;
+  return an < bn ? -1 : 1;
+}
+
+// libCompare: 按排序键比较。size=0 (目录/未知大小) 与空时间恒排尾, 不随升降序变。
+function libCompare(a, b, key, dir) {
+  if (key === "size") {
+    const av = a.size || 0, bv = b.size || 0;
+    if (av === 0 || bv === 0) {
+      if (av === bv) return libCmpName(a, b);
+      return av === 0 ? 1 : -1;
+    }
+    if (av === bv) return libCmpName(a, b);
+    return (av - bv) * dir;
+  }
+  if (key === "time") {
+    const av = a.mod_time || "", bv = b.mod_time || "";
+    if (!av || !bv) {
+      if (av === bv) return libCmpName(a, b);
+      return av ? -1 : 1;
+    }
+    if (av === bv) return libCmpName(a, b);
+    return (av < bv ? -1 : 1) * dir;
+  }
+  return libCmpName(a, b) * dir;
+}
+
+// sortLibRows: 按当前排序态整理一层 (纯内存, 不改引擎)。
+function sortLibRows(rows, isLocal) {
+  if (!libSort.key) {
+    // 默认顺序: 服务器层保持服务器返回顺序; 本地层按下载完成时间
+    if (!isLocal) return rows;
+    return rows.slice().sort((a, b) => {
+      const ta = libFinishedAt(a), tb = libFinishedAt(b);
+      if (ta && tb) {
+        if (ta !== tb) return ta - tb;
+        return libCmpName(a, b);
+      }
+      if (ta) return -1; // 历史里有的在前
+      if (tb) return 1;
+      return libCmpName(a, b); // 外部放入的按名字升序
+    });
+  }
+  return rows.slice().sort((a, b) => libCompare(a, b, libSort.key, libSort.dir));
+}
+
+// cycleLibSort: 表头点击三态循环 (无 → 升 → 降 → 无)。
+function cycleLibSort(key) {
+  if (libSort.key !== key) libSort = { key: key, dir: 1 };
+  else if (libSort.dir === 1) libSort = { key: key, dir: -1 };
+  else libSort = { key: null, dir: 1 };
+  renderLibrary();
+}
+
+// renderLibSortIndicators: 当前排序列打 ▲/▼, 两层表头同步。
+function renderLibSortIndicators() {
+  $$("[data-lib-sort]").forEach(th => {
+    const on = libSort.key === th.dataset.libSort;
+    const ind = th.querySelector(".sortind");
+    if (ind) ind.textContent = on ? (libSort.dir > 0 ? "▲" : "▼") : "";
+    th.classList.toggle("sorted", on);
+  });
+}
+
+// 表头点击 → 排序 (委托, 两层表头都生效)
+document.body.addEventListener("click", (e) => {
+  const th = e.target.closest("[data-lib-sort]");
+  if (!th) return;
+  cycleLibSort(th.dataset.libSort);
+});
+
 async function refreshLibrary(relPath) {
   if (session.mode !== "cluster") { files = []; libFiles = []; libLocalFiles = []; return; }
   libPath = relPath || "";
@@ -134,6 +243,7 @@ async function refreshLibrary(relPath) {
   }
   libFiles = view.entries || [];
   libLocalFiles = view.local_entries || [];
+  await loadLibHistory();
   renderCrumbs(libPath);
   const parts = [(session.servers || []).length + " 台服务器"];
   parts.push("服务器 " + libFiles.length);
@@ -148,12 +258,12 @@ function renderLibrary() {
   const tb = $("#lib-body");
   if (!tb) return;
   const q = libQuery.trim().toLowerCase();
-  files = q
+  files = sortLibRows(q
     ? libFiles.filter(f => (f.name || "").toLowerCase().includes(q))
-    : libFiles.slice();
-  const localShown = q
+    : libFiles.slice(), false);
+  const localShown = sortLibRows(q
     ? libLocalFiles.filter(f => (f.name || "").toLowerCase().includes(q))
-    : libLocalFiles.slice();
+    : libLocalFiles.slice(), true);
 
   // 勾选集剪枝: 只保留当前可见行的勾
   const srvVisible = new Set(files.map(f => f.path));
@@ -235,6 +345,7 @@ function renderLibrary() {
   }).join("");
 
   updateLibBatchUI();
+  renderLibSortIndicators();
 }
 
 // updateLibBatchUI: 批量删除按钮/全选框状态 (两组独立, v0.14.6)。

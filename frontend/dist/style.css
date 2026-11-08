@@ -507,6 +507,12 @@ body.has-bg .side { backdrop-filter: blur(24px) saturate(1.35); -webkit-backdrop
 .lib-tbl td.fname .ic { vertical-align: -2px; }
 .lib-tbl .rowbtns { flex-wrap: nowrap; }
 
+/* ---- 文件库表头排序 (v0.26.0 T3): 三态循环 无→升→降→无 ---- */
+.lib-tbl th.sortable { cursor: pointer; user-select: none; }
+.lib-tbl th.sortable:hover { color: var(--text); }
+.lib-tbl th.sorted { color: var(--brand); }
+.lib-tbl .sortind { display: inline-block; width: 12px; margin-left: 4px; font-size: 9px; vertical-align: 1px; }
+
 /* ---- 壁纸活跃时: 页头/面包屑玻璃底; 分组卡片自身已是玻璃面 ---- */
 body.has-bg .viewhead,
 body.has-bg .crumbs {
