@@ -19,6 +19,7 @@ let defaultDir = "";
 let saveDir = "";                 // 实际使用的下载目录
 let libPath = "";                 // 文件库当前目录 (相对下载根)
 let pollTimer = null;
+let pollBusy = false;             // 任务轮询互斥 (v0.23.0 误删 → 任务列表永远不刷新)
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));

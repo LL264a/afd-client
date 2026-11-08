@@ -364,6 +364,9 @@ setTimeout(() => {
     check(appjs.includes("Ctrl+A") || (appjs.includes('"a"') && appjs.includes("libFocusLayer")), "Ctrl+A 全选当前层");
     check(appjs.includes("libSelWriter"), "框选结果写回选择集并同步勾选框");
 
+    // --- 任务轮询互斥标志 (v0.23.0 误删声明 → 任务列表永不刷新) ---
+    check(/let\s+pollBusy\s*=/.test(appjs), "app.js 声明 pollBusy (漏声明则 pollTasks 抛错, 任务列表不刷新)");
+
     // --- 进度条同序同色 (v0.8.2 修的错位) + 按实际供数节点记账 (v0.8.4) ---
     // v0.8.4 起 per_node (实际供数节点, 引擎按 Label 字母序稳定输出) 是
     // 字节账的权威口径; health (配置源) 只按 label 匹配补健康徽标。
