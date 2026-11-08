@@ -887,8 +887,15 @@ func (m *Manager) loadManifest() {
 				done += ch.End - ch.Start + 1
 			}
 		}
+		// v0.25.3: manifest 登记的任务一律恢复, 不再因无断点蒸发 ——
+		// ① stream 任务 size 未知合法 (下载到 EOF);
+		// ② 从未出字节的分段任务 (断点文件缺失/空) → 降级单流恢复
+		//    (size 未知, 用户点继续即下载; 多源能力本就来自单 URL 场景不损失)。
 		if size == 0 {
-			continue
+			size = st.Size
+		}
+		if size == 0 && !e.Stream {
+			e.Stream = true
 		}
 		id := e.ID
 		if id == "" {
@@ -899,7 +906,6 @@ func (m *Manager) loadManifest() {
 		t.chunkSize = e.ChunkSize
 		t.nameMap = e.NameMap
 		t.startAt = e.StartAt // v0.20.0: 定时恢复
-		t.queue = e.Queue     // v0.23.0: 队列恢复
 		t.queue = e.Queue     // v0.23.0: 队列恢复
 		for _, h := range e.BlockedHosts {
 			if t.blocked == nil {
