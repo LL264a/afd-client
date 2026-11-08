@@ -18,6 +18,14 @@ import (
 	"strings"
 )
 
+// isInternalStateFile: 是否引擎自己的内部状态文件 (.afdstate.json)。
+//
+// 断点续传状态与用户文件同目录存放, 磁盘扫描/服务器列表都可能把它扫进来 ——
+// 用户可见的文件库里绝不出现这种内部文件 (v0.26.0 T1 / R7)。
+func isInternalStateFile(name string) bool {
+	return strings.HasSuffix(name, stateSuffix)
+}
+
 // FileEntry: 服务器文件条目 (/api/files 的单条)。
 type FileEntry struct {
 	Name    string `json:"name"`
@@ -172,6 +180,10 @@ func (m *Manager) FileLibrary(relPath string) (LibraryView, error) {
 		}
 		label := labels[srv.URL]
 		for _, f := range files {
+			// 内部断点状态文件不入库 (v0.26.0 T1): 服务器上同名文件也不展示
+			if isInternalStateFile(f.Name) {
+				continue
+			}
 			p := f.Name
 			if relPath != "" {
 				p = relPath + "/" + f.Name
@@ -246,6 +258,10 @@ func (m *Manager) mergeLocalOnly(entries []LibraryEntry, relPath string) []Libra
 			if de.IsDir() {
 				continue
 			}
+			// 内部断点状态文件不进本地文件库 (v0.26.0 T1 / R7)
+			if isInternalStateFile(de.Name()) {
+				continue
+			}
 			info, err := de.Info()
 			if err != nil {
 				continue
@@ -307,6 +323,10 @@ func (m *Manager) annotateLocalState(entries []LibraryEntry) {
 	for i := range entries {
 		e := &entries[i]
 		if e.IsDir {
+			continue
+		}
+		// 内部断点状态文件不做本地状态标注 (v0.26.0 T1)
+		if isInternalStateFile(e.Name) {
 			continue
 		}
 		// ① 同 relPath 的任务 (非 done): 下载中/排队/失败/暂停都算
