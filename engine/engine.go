@@ -18,6 +18,7 @@
 package engine
 
 import (
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -97,6 +98,8 @@ type TaskView struct {
 	RetryIn int64  `json:"retry_in,omitempty"`
 	// StartAt v0.20.0: 定时开始时刻 (scheduled 态; 空 = 无)
 	StartAt string `json:"start_at,omitempty"`
+	// Queue v0.23.0: 所在队列 (main 省略)
+	Queue string `json:"queue,omitempty"`
 }
 
 // SessionView: 会话状态 (UI 门控数据源)。
@@ -133,6 +136,11 @@ type SettingsView struct {
 	BGDim            int    `json:"bg_dim"`            // 壁纸暗化 0-90
 	ConfirmDownload  bool   `json:"confirm_download"`  // 下载前先探测确认 (默认开)
 	ConflictPolicy   string `json:"conflict_policy"`   // auto-rename | overwrite | ask
+	AutoRetryMax     int         `json:"auto_retry_max"` // 自动重试次数 (0=关, 默认3)
+	AutoCategory     bool        `json:"auto_category"`  // 分类归档开关
+	ProxyURL         string      `json:"proxy_url"`      // 代理 (空=环境变量/direct/URL)
+	Queues           []QueueConf `json:"queues"`         // 队列列表
+	SiteAuths        []SiteAuth  `json:"site_auths"`     // 站点认证库
 }
 
 // Manager: 管理会话与全部下载任务。
@@ -162,6 +170,8 @@ type Manager struct {
 	// 「下载完成后动作」(全部任务结束且无暂停任务时触发一次; 新任务启动时复位)
 	onAllDoneFn    func(action string)
 	afterDoneFired atomic.Bool
+	// qActive v0.23.0: 各队列在跑任务数 (多队列并发; m.mu 保护)。
+	qActive map[string]int
 	// appliedLimit v0.18.0: 当前已生效的限速值 (MB/s) —— 计划限速巡回
 	// 只在变化时换令牌桶 (重建桶重置余量 → 突发)。
 	appliedLimit atomic.Int64
@@ -194,6 +204,7 @@ type manifestEntry struct {
 	NameMap      map[string]string `json:"name_map,omitempty"`    // 调度目标 host → 节点显示名 (重启后标签不换名)
 	BlockedHosts []string          `json:"blocked_hosts,omitempty"` // 任务级禁用节点 (v0.19.0)
 	StartAt      time.Time         `json:"start_at,omitempty"`      // 定时开始 (v0.20.0)
+	Queue        string            `json:"queue,omitempty"`         // 所在队列 (v0.23.0, main 省略)
 }
 
 // NewManager: 创建任务管理器 (加载配置 + 恢复任务清单)。
@@ -212,7 +223,8 @@ func NewManager() (*Manager, error) {
 	m.loadManifest()
 	m.loadHistory()
 	go m.retryLoop()
-	go m.speedLoop() // v0.18.0: 计划限速巡回 // v0.17.0: 自动重试巡回 (进程生命周期)
+	go m.speedLoop() // v0.18.0: 计划限速巡回
+	m.applyProxy() // v0.23.0: 代理设置生效 // v0.17.0: 自动重试巡回 (进程生命周期)
 	return m, nil
 }
 
@@ -306,9 +318,16 @@ func (m *Manager) Settings() SettingsView {
 		BGDim:            m.conf.BGDim,
 		ConfirmDownload:  !m.conf.SkipConfirm,
 		ConflictPolicy:   m.conflictPolicyLocked(),
+		AutoCategory:     m.conf.AutoCategory,
+		ProxyURL:         m.conf.ProxyURL,
 	}
 	m.mu.Unlock()
-	v.SpeedNow = m.SpeedScheduleNow() // 锁外算 (内部要拿 m.mu, 锁内调 = 自死锁)
+	// 以下全部要拿 m.mu, 必须锁外调 (锁内调 = 自死锁, 四次教训 —— 新增视图
+	// 字段时凡是带方法调用的, 一律挂在这里)
+	v.AutoRetryMax = m.AutoRetryMax()
+	v.SpeedNow = m.SpeedScheduleNow()
+	v.Queues = m.Queues()
+	v.SiteAuths = m.SiteAuths()
 	if v.Theme == "" {
 		v.Theme = "default"
 	}
@@ -809,6 +828,7 @@ func (m *Manager) saveManifest() {
 			ID: t.id, Name: t.name, RelPath: t.relPath,
 			OutDir: filepath.Dir(t.outPath), Conns: t.conns, Stream: t.stream,
 			ChunkSize: t.chunkSize, StartAt: t.startAt,
+			Queue: t.queue,
 		}
 		t.mu.Unlock()
 		for _, s := range t.sources {
@@ -876,6 +896,8 @@ func (m *Manager) loadManifest() {
 		t.chunkSize = e.ChunkSize
 		t.nameMap = e.NameMap
 		t.startAt = e.StartAt // v0.20.0: 定时恢复
+		t.queue = e.Queue // v0.23.0: 队列恢复
+		t.queue = e.Queue // v0.23.0: 队列恢复
 		for _, h := range e.BlockedHosts {
 			if t.blocked == nil {
 				t.blocked = map[string]bool{}
@@ -1046,26 +1068,73 @@ func (m *Manager) concurrencyLimitLocked() int {
 }
 
 // acquireSlot: 拿一个并发槽位 (拿不到就排队)。
+// queueLimit: 队列并发上限 (0 = 不限)。main 队列沿用全局 MaxConcurrent 语义。
+func (m *Manager) queueLimit(name string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.queueLimitLocked(name)
+}
+
+func (m *Manager) queueLimitLocked(name string) int {
+	for _, q := range m.conf.Queues {
+		if q.Name == name {
+			return q.MaxConcurrent
+		}
+	}
+	if name == "main" {
+		return m.concurrencyLimitLocked() // 全局并发 = main 队列 (向后兼容)
+	}
+	return 0
+}
+
+// qActiveOf: 队列在跑任务数 (m.mu 必须已持有)。
+func (m *Manager) qActiveOf(name string) int {
+	if m.qActive == nil {
+		return 0
+	}
+	return m.qActive[name]
+}
+
 func (m *Manager) acquireSlot(t *task) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if t.slotHeld {
+		return true
+	}
 	if m.active >= m.concurrencyLimitLocked() {
-		return false
+		return false // 全局总闸 (所有队列合计)
+	}
+	if n := m.queueLimitLocked(t.queueName()); n > 0 && m.qActiveOf(t.queueName()) >= n {
+		return false // 该队列已满 (0 = 不限)
 	}
 	m.active++
 	t.slotHeld = true
+	if m.qActive == nil {
+		m.qActive = map[string]int{}
+	}
+	m.qActive[t.queueName()]++
 	return true
 }
 
 // releaseSlot: 归还槽位并给排队任务让位。
 func (m *Manager) releaseSlot(t *task) {
+	needPump := false
 	m.mu.Lock()
 	if t.slotHeld {
 		t.slotHeld = false
 		m.active--
+		if m.qActive == nil {
+			m.qActive = map[string]int{}
+		}
+		if m.qActive[t.queueName()] > 0 {
+			m.qActive[t.queueName()]--
+		}
+		needPump = true // 归还槽位 → 唤醒排队任务 (原实现语义)
 	}
 	m.mu.Unlock()
-	m.pump()
+	if needPump {
+		m.pump() // 锁外调用 (pump 自取 m.mu)
+	}
 }
 
 // pump: 队列里等着的任务, 有槽位就起。
@@ -1077,20 +1146,30 @@ func (m *Manager) pump() {
 			m.mu.Unlock()
 			return
 		}
-		// 取 m.order 里最靠前的排队任务
 		pendingSet := make(map[string]bool, len(m.pending))
 		for _, id := range m.pending {
 			pendingSet[id] = true
 		}
+		// 按 order 顺序找第一个"全局与所在队列都有空位"的排队任务
+		// (队满的跳过继续找 —— 不让一个满队列堵住其它队列的活)
 		id := ""
 		for _, oid := range m.order {
-			if pendingSet[oid] {
+			if !pendingSet[oid] {
+				continue
+			}
+			t := m.tasks[oid]
+			if t == nil {
+				id = oid
+				break
+			}
+			lim := m.queueLimitLocked(t.queueName())
+			if lim <= 0 || m.qActiveOf(t.queueName()) < lim {
 				id = oid
 				break
 			}
 		}
 		if id == "" {
-			id = m.pending[0] // 兜底 (order 与 pending 理论上不会失配)
+			id = m.pending[0] // 兜底 (全满则等 releaseSlot 再 pump)
 		}
 		m.pending = removeID(m.pending, id)
 		t := m.tasks[id]
@@ -1100,6 +1179,10 @@ func (m *Manager) pump() {
 		}
 		m.active++
 		t.slotHeld = true
+		if m.qActive == nil {
+			m.qActive = map[string]int{}
+		}
+		m.qActive[t.queueName()]++
 		m.mu.Unlock()
 
 		t.mu.Lock()
@@ -1259,6 +1342,12 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 		conns = 1 // 单流模式只能一个连接
 	}
 	outDir = m.resolveOutDir(outDir)
+	// v0.23.0 分类归档: 未显式指定目录 (空/默认下载根) 时按扩展名归类
+	if outDir == "" || outDir == m.DownloadDir() {
+		if sub := m.categoryFor(name); sub != "" {
+			outDir = filepath.Join(outDir, sub)
+		}
+	}
 	rel := relPath
 	if rel == "" {
 		rel = name
@@ -1381,8 +1470,19 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 	// v0.20.0 站点认证: 用户自定义头应用到所有直链源 (afd 源自带会话,
 	// 不覆盖 —— 显式 headers 只为直链防盗链场景设计)
 	for i := range sources {
-		if sources[i].Kind == "url" {
-			sources[i].Headers = headers
+		if sources[i].Kind != "url" {
+			continue
+		}
+		// v0.23.0 站点认证库: 按 host 匹配自动带 (任务显式 headers 优先覆盖)
+		merged := map[string]string{}
+		for k, v := range m.siteAuthFor(sources[i].URL) {
+			merged[k] = v
+		}
+		for k, v := range headers {
+			merged[k] = v
+		}
+		if len(merged) > 0 {
+			sources[i].Headers = merged
 		}
 	}
 	name = strings.TrimSpace(name)
@@ -1907,6 +2007,7 @@ func (m *Manager) States() []TaskView {
 			ElapsedSec: elapsedSec, AvgSpeed: avgSpeed, QueuePos: qpos,
 			RetryIn: t.retryInSec(),
 			StartAt: startAtStr,
+			Queue:   t.queueName(),
 		})
 	}
 	return out
@@ -1941,4 +2042,348 @@ func (m *Manager) StartURLAsAdvanced(rawURL, name, outDir string, conns int, pol
 		name = "download.bin"
 	}
 	return m.startMulti("", name, []Source{{URL: rawURL, Label: u.Host, Kind: "url"}}, outDir, conns, policy, headers, startAt)
+}
+
+// ---- v0.23.0 多队列 / 站点库 / 分类 / 重试可配 ------------------------
+
+// AutoRetryMax: 自动重试次数上限 (0 = 关; 零值兼容旧配置 = 3)。
+func (m *Manager) AutoRetryMax() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.conf.AutoRetryMax == 0 {
+		return 3 // 未配置 = 默认 3
+	}
+	if m.conf.AutoRetryMax < 0 {
+		return 0 // -1 = 用户关闭
+	}
+	return m.conf.AutoRetryMax
+}
+
+// queueName: 任务所在队列 (main = 默认主队列)。
+func (t *task) queueName() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.queue == "" {
+		return "main"
+	}
+	return t.queue
+}
+
+// siteAuthFor: 按 URL host 匹配站点认证库的请求头 (未命中 = nil)。
+func (m *Manager) siteAuthFor(rawURL string) map[string]string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, sa := range m.conf.SiteAuths {
+		if strings.EqualFold(sa.Host, u.Host) {
+			return sa.Headers
+		}
+	}
+	return nil
+}
+
+// categoryExtRules: 内置分类规则 (扩展名 → 子目录)。v1 固定规则。
+var categoryExtRules = []struct {
+	dir  string
+	exts map[string]bool
+}{
+	{"压缩", setOf("zip", "7z", "rar", "gz", "tar", "bz2", "xz")},
+	{"视频", setOf("mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "ts")},
+	{"音乐", setOf("mp3", "flac", "wav", "aac", "ogg", "m4a")},
+	{"图片", setOf("jpg", "jpeg", "png", "gif", "webp", "bmp")},
+	{"文档", setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "epub")},
+	{"程序", setOf("exe", "msi", "apk", "dmg", "iso", "deb", "rpm")},
+}
+
+func setOf(keys ...string) map[string]bool {
+	m := map[string]bool{}
+	for _, k := range keys {
+		m[k] = true
+	}
+	return m
+}
+
+// categoryFor: 按任务名扩展名返回归档子目录 (开关关/无匹配 = "")。
+func (m *Manager) categoryFor(name string) string {
+	m.mu.Lock()
+	on := m.conf.AutoCategory
+	m.mu.Unlock()
+	if !on {
+		return ""
+	}
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(name), "."))
+	if ext == "" {
+		return ""
+	}
+	for _, r := range categoryExtRules {
+		if r.exts[ext] {
+			return r.dir
+		}
+	}
+	return ""
+}
+
+// Queues: 队列配置视图 (调度面板)。
+func (m *Manager) Queues() []QueueConf {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]QueueConf, len(m.conf.Queues))
+	copy(out, m.conf.Queues)
+	return out
+}
+
+// SetQueueLimit: 设队列并发 (0 = 不限)。main = 全局并发语义。
+func (m *Manager) SetQueueLimit(name string, n int) error {
+	if name == "" {
+		return errors.New("队列名为空")
+	}
+	m.mu.Lock()
+	found := false
+	for i := range m.conf.Queues {
+		if m.conf.Queues[i].Name == name {
+			m.conf.Queues[i].MaxConcurrent = n
+			found = true
+			break
+		}
+	}
+	if !found {
+		m.conf.Queues = append(m.conf.Queues, QueueConf{Name: name, MaxConcurrent: n})
+	}
+	m.mu.Unlock()
+	m.pump() // 队列放宽后排队任务可能能跑
+	return m.conf.save()
+}
+
+// AddQueue: 新建自定义队列 (重名 = 改并发)。
+func (m *Manager) AddQueue(name string, n int) error {
+	return m.SetQueueLimit(strings.TrimSpace(name), n)
+}
+
+// RemoveQueue: 删除自定义队列 (任务回 main; main 不可删)。
+func (m *Manager) RemoveQueue(name string) error {
+	if name == "main" || name == "" {
+		return errors.New("主队列不可删除")
+	}
+	m.mu.Lock()
+	for i := range m.conf.Queues {
+		if m.conf.Queues[i].Name == name {
+			m.conf.Queues = append(m.conf.Queues[:i], m.conf.Queues[i+1:]...)
+			break
+		}
+	}
+	for _, t := range m.tasks {
+		t.mu.Lock()
+		if t.queue == name {
+			t.queue = "main"
+		}
+		t.mu.Unlock()
+	}
+	m.mu.Unlock()
+	m.pump()
+	return m.conf.save()
+}
+
+// SetTaskQueue: 把任务移到指定队列 (下次取槽起算; 排队中任务即时重排)。
+func (m *Manager) SetTaskQueue(id, queue string) error {
+	queue = strings.TrimSpace(queue)
+	if queue == "" {
+		queue = "main"
+	}
+	m.mu.Lock()
+	ok := queue == "main"
+	for _, q := range m.conf.Queues {
+		if q.Name == queue {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("队列 %q 不存在", queue)
+	}
+	t := m.tasks[id]
+	if t == nil {
+		m.mu.Unlock()
+		return errors.New("任务不存在")
+	}
+	t.mu.Lock()
+	t.queue = queue
+	t.mu.Unlock()
+	m.mu.Unlock()
+	m.saveManifest()
+	m.pump() // 排队中的任务立即按新队列重排
+	return nil
+}
+
+// ---- 站点认证库 ----
+
+// SiteAuths: 站点认证库视图。
+func (m *Manager) SiteAuths() []SiteAuth {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]SiteAuth, len(m.conf.SiteAuths))
+	copy(out, m.conf.SiteAuths)
+	return out
+}
+
+// SetSiteAuth: 添加/更新一个站点的认证头 (headersText 每行 Key: Value)。
+func (m *Manager) SetSiteAuth(host, headersText string) error {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return errors.New("host 为空")
+	}
+	h := parseHeaderLines(headersText)
+	if len(h) == 0 {
+		return errors.New("请求头为空 (每行 Key: Value)")
+	}
+	m.mu.Lock()
+	replaced := false
+	for i := range m.conf.SiteAuths {
+		if strings.EqualFold(m.conf.SiteAuths[i].Host, host) {
+			m.conf.SiteAuths[i].Headers = h
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		m.conf.SiteAuths = append(m.conf.SiteAuths, SiteAuth{Host: host, Headers: h})
+	}
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// RemoveSiteAuth: 删除一个站点的认证。
+func (m *Manager) RemoveSiteAuth(host string) error {
+	m.mu.Lock()
+	for i := range m.conf.SiteAuths {
+		if strings.EqualFold(m.conf.SiteAuths[i].Host, host) {
+			m.conf.SiteAuths = append(m.conf.SiteAuths[:i], m.conf.SiteAuths[i+1:]...)
+			m.mu.Unlock()
+			return m.conf.save()
+		}
+	}
+	m.mu.Unlock()
+	return errors.New("站点不存在")
+}
+
+// SetAutoCategory: 分类归档开关。
+func (m *Manager) SetAutoCategory(on bool) error {
+	m.mu.Lock()
+	m.conf.AutoCategory = on
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// ProxyURL: 当前代理设置 (设置页回显)。
+func (m *Manager) ProxyURL() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conf.ProxyURL
+}
+
+// SetProxyURL: 代理设置 (空=环境变量 / direct=直连 / http(s)|socks5://...)。
+// 保存后**重启生效** (transport 在进程启动时构建, 运行中热换有并发写风险)。
+func (m *Manager) SetProxyURL(u string) error {
+	u = strings.TrimSpace(u)
+	if u != "" && u != "direct" {
+		parsed, err := url.Parse(u)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https" && parsed.Scheme != "socks5") {
+			return errors.New("格式: http(s)://host:port 或 socks5://host:port, 或 direct")
+		}
+	}
+	m.mu.Lock()
+	m.conf.ProxyURL = u
+	m.mu.Unlock()
+	m.applyProxy()
+	return m.conf.save()
+}
+
+// applyProxy: 按 conf.ProxyURL 更新全局代理函数 (新建 transport 时读取;
+// 已在飞的连接不动 —— 进程重启后 transport 全量重建, 彻底生效)。
+func (m *Manager) applyProxy() {
+	m.mu.Lock()
+	u := m.conf.ProxyURL
+	m.mu.Unlock()
+	switch {
+	case u == "":
+		proxyFuncVar = func() func(*http.Request) (*url.URL, error) { return http.ProxyFromEnvironment }
+	case u == "direct":
+		proxyFuncVar = func() func(*http.Request) (*url.URL, error) { return nil }
+	default:
+		if pu, err := url.Parse(u); err == nil {
+			proxyFuncVar = func() func(*http.Request) (*url.URL, error) { return http.ProxyURL(pu) }
+		}
+	}
+}
+
+// ---- v0.23.0 任务导入/导出 ---------------------------------------------
+
+// ExportTasks: 导出未完成任务清单 (manifestEntry JSON) 到用户选择的文件。
+// ExportTasksTo: 导出未完成任务清单到指定文件 (manifestEntry JSON)。
+func (m *Manager) ExportTasksTo(path string) error {
+	m.manifestMu.Lock()
+	raw, err := os.ReadFile(m.manifestPath)
+	m.manifestMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("读取任务清单: %w", err)
+	}
+	return os.WriteFile(path, raw, 0o644)
+}
+
+// ImportTasksFrom: 从文件导入任务清单 (合并; 同 ID 跳过)。返回导入条数。
+// 导入的任务经 loadManifest 恢复为暂停态, 用户手动继续。
+func (m *Manager) ImportTasksFrom(path string) (int, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	var entries []manifestEntry
+	if json.Unmarshal(raw, &entries) != nil {
+		return 0, errors.New("文件不是有效的任务清单 (期望 manifestEntry 数组)")
+	}
+	n := 0
+	for _, e := range entries {
+		if e.ID == "" || len(e.Sources) == 0 {
+			continue
+		}
+		m.manifestMu.Lock()
+		existing, _ := os.ReadFile(m.manifestPath)
+		var cur []manifestEntry
+		_ = json.Unmarshal(existing, &cur)
+		dup := false
+		for _, c := range cur {
+			if c.ID == e.ID {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			cur = append(cur, e)
+			b, _ := json.MarshalIndent(cur, "", "  ")
+			_ = writeFileAtomic(m.manifestPath, b)
+			n++
+		}
+		m.manifestMu.Unlock()
+	}
+	if n > 0 {
+		m.loadManifest()
+	}
+	return n, nil
+}
+
+// SetAutoRetryMax: 自动重试次数上限 (0 = 关 → 存 -1; 1-20 生效)。
+func (m *Manager) SetAutoRetryMax(n int) error {
+	if n <= 0 {
+		n = -1
+	}
+	if n > 20 {
+		n = 20
+	}
+	m.mu.Lock()
+	m.conf.AutoRetryMax = n
+	m.mu.Unlock()
+	return m.conf.save()
 }

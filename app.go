@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.22.0"
+const appVersion = "v0.23.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -394,4 +394,52 @@ func (a *App) RememberedURL() string { return a.manager.RememberedURL() }
 // StartURLAsAdvanced v0.20.0: 直链任务完整形态 (站点认证请求头 + 定时开始)。
 func (a *App) StartURLAsAdvanced(rawURL, name, outDir string, conns int, policy, headersText, startAtLocal string) (string, error) {
 	return a.manager.StartURLAsAdvanced(rawURL, name, outDir, conns, policy, headersText, startAtLocal)
+}
+
+// ---- v0.23.0 暴露 ----
+
+// SetAutoRetryMax: 自动重试次数上限 (0 = 关)。
+func (a *App) SetAutoRetryMax(n int) error { return a.manager.SetAutoRetryMax(n) }
+
+// Queues: 队列列表 (调度面板)。
+func (a *App) Queues() []engine.QueueConf { return a.manager.Queues() }
+
+// AddQueue / RemoveQueue / SetQueueLimit: 队列管理 (调度面板)。
+func (a *App) AddQueue(name string, n int) error      { return a.manager.AddQueue(name, n) }
+func (a *App) RemoveQueue(name string) error          { return a.manager.RemoveQueue(name) }
+func (a *App) SetTaskQueue(id, queue string) error    { return a.manager.SetTaskQueue(id, queue) }
+
+// SiteAuths / SetSiteAuth / RemoveSiteAuth: 站点认证库 (设置页)。
+func (a *App) SiteAuths() []engine.SiteAuth             { return a.manager.SiteAuths() }
+func (a *App) SetSiteAuth(host, headers string) error   { return a.manager.SetSiteAuth(host, headers) }
+func (a *App) RemoveSiteAuth(host string) error         { return a.manager.RemoveSiteAuth(host) }
+
+// SetAutoCategory / SetProxyURL / ProxyURL: 分类与代理 (设置页)。
+func (a *App) SetAutoCategory(on bool) error  { return a.manager.SetAutoCategory(on) }
+func (a *App) SetProxyURL(u string) error     { return a.manager.SetProxyURL(u) }
+func (a *App) ProxyURL() string               { return a.manager.ProxyURL() }
+
+// ExportTasksDialog / ImportTasksDialog: 任务清单导入导出 (文件对话框)。
+func (a *App) ExportTasksDialog() (string, error) {
+	path, err := wailsruntime.SaveFileDialog(a.ctx, wailsruntime.SaveDialogOptions{
+		DefaultFilename: "afd-tasks-export.json",
+		Filters:         []wailsruntime.FileFilter{{DisplayName: "AFD 任务清单 (*.json)", Pattern: "*.json"}},
+	})
+	if err != nil || path == "" {
+		return "", err
+	}
+	if err := a.manager.ExportTasksTo(path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func (a *App) ImportTasksDialog() (int, error) {
+	path, err := wailsruntime.OpenFileDialog(a.ctx, wailsruntime.OpenDialogOptions{
+		Filters: []wailsruntime.FileFilter{{DisplayName: "AFD 任务清单 (*.json)", Pattern: "*.json"}},
+	})
+	if err != nil || path == "" {
+		return 0, err
+	}
+	return a.manager.ImportTasksFrom(path)
 }

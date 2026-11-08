@@ -67,7 +67,7 @@ const sideProbeAdmitRatio = 64
 //     握手, 分段下载的吞吐会被握手吃掉。放大到 64。
 func newTransport(disableCompression bool) *http.Transport {
 	return &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxyFunc(), // v0.23.0: 可配置 (空=环境变量/direct/URL)
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   64,
@@ -79,6 +79,11 @@ func newTransport(disableCompression bool) *http.Transport {
 		ForceAttemptHTTP2:     true,
 	}
 }
+
+// proxyFunc v0.23.0: 全局代理函数 (engine 启动时按 conf 设定; newTransport 引用)。
+var proxyFuncVar = func() func(*http.Request) (*url.URL, error) { return http.ProxyFromEnvironment }
+
+func proxyFunc() func(*http.Request) (*url.URL, error) { return proxyFuncVar() }
 
 var (
 	panelTransport = newTransport(false)

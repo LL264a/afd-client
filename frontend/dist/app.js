@@ -580,6 +580,14 @@ function renderList() {
   $$("#dl-list .drow").forEach(el => el.classList.toggle("sel", selectedIds.has(el.dataset.open)));
   $("#nav-dl-cnt").textContent = tasks.filter(t => t.status !== "done").length;
   updateSchedBadge();
+  if (App.Queues) App.Queues().then(qs => { schedQueuesCache = qs || []; }).catch(() => {}); // (stub 测试无此绑定)
+  const dq = $("#dt-queue");
+  if (dq && !dq.dataset.bound) {
+    dq.dataset.bound = "1";
+    dq.addEventListener("change", async () => {
+      try { await App.SetTaskQueue(dq.dataset.dtid, dq.value); toast("已移到队列 " + dq.value); } catch (e) { toast("失败: " + e); }
+    });
+  }
   const sp = tasks.filter(t => t.status === "down").reduce((a, t) => a + t.speed, 0);
   $("#gs-text").textContent = sp.toFixed(1) + " MB/s";
   $("#global-speed").classList.toggle("live", sp > 0);
@@ -661,6 +669,7 @@ function renderDetail() {
         <div class="kv"><span class="k">类型</span><span>${esc(d.proto)}</span></div>
         <div class="kv"><span class="k">状态</span><span>${d.status === "down" ? "下载中 · " + d.conns + " 连接" : d.status === "queued" ? "排队中 · 第 " + (d.queue_pos || "?") + " 位" : (STATUS_LABEL[d.status] || esc(d.status))}</span></div>
         <div class="kv"><span class="k">来源数</span><span>${srcLabels.length || 1}</span></div>
+        <div class="kv"><span class="k">队列</span><span><select class="tselect" id="dt-queue" style="height:26px;font-size:11.5px" data-dtid="${d.id}">${(schedQueuesCache.length ? schedQueuesCache : [{ name: "main" }]).map(q => `<option value="${esc(q.name)}" ${(d.queue || "main") === q.name ? "selected" : ""}>${esc(q.name)}</option>`).join("")}</select></span></div>
         <div class="kv"><span class="k">保存位置</span><span style="user-select:text;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(d.path)}">${esc(d.path)} <button class="btn" data-act="opendir" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">打开目录</button>${d.status === "done" ? ` <button class="btn" data-act="openfile" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">打开文件</button>` : ""}</span></div>
         <div class="kv"><span class="k">创建时间</span><span>${esc(d.created)}</span></div>
         <div class="kv"><span class="k">SHA-256</span><span>${shaCell(d)}</span></div>
@@ -880,6 +889,7 @@ async function resolveClose(action) {
 
 // batchItems: 解析出的待选列表 [{url, name, ext, size, checked, probing}]
 // batchFilter: 当前类型过滤 (null = 全部); 探测完成后聚合出扩展名 chips
+let schedQueuesCache = [];
 let batchItems = [], batchFilter = null, batchProbeSeq = 0;
 
 // extractURLs: 从任意文本提取 http(s) 链接 —— 段落/聊天记录/文档整段
@@ -1465,6 +1475,49 @@ if (schedBtn) schedBtn.addEventListener("click", async () => {
     refreshSchedNow();
   } catch (err) { toast("保存失败: " + err); }
 });
+// v0.23.0 设置绑定: 重试/分类/代理/站点库/导入导出
+function bindV23Settings() {
+  const rm = $("#set-retrymax"), ac = $("#set-autocat"), px = $("#set-proxy");
+  if (rm) rm.addEventListener("change", async () => { try { await App.SetAutoRetryMax(parseInt(rm.value, 10) || 0); toast("已保存"); } catch (e) { toast("失败: " + e); } });
+  if (ac) ac.addEventListener("change", async () => { try { await App.SetAutoCategory(ac.checked); toast(ac.checked ? "分类归档已开启 (对新任务生效)" : "分类归档已关闭"); } catch (e) { toast("失败: " + e); } });
+  if (px && !px.dataset.bound) {
+    px.dataset.bound = "1";
+    $("#btn-proxy-save").addEventListener("click", async () => {
+      try { await App.SetProxyURL(px.value.trim()); toast("代理已保存 (重启客户端后生效)"); } catch (e) { toast("失败: " + e); }
+    });
+  }
+  const sb = $("#btn-siteauth-save");
+  if (sb && !sb.dataset.bound) {
+    sb.dataset.bound = "1";
+    sb.addEventListener("click", async () => {
+      const host = $("#siteauth-host").value.trim(), hd = $("#siteauth-headers").value.trim();
+      if (!host || !hd) { toast("host 与请求头都要填"); return; }
+      try { await App.SetSiteAuth(host, hd); toast("站点认证已保存 (新任务自动带)"); $("#siteauth-host").value = ""; $("#siteauth-headers").value = ""; renderSiteAuths(); } catch (e) { toast("失败: " + e); }
+    });
+    $("#siteauth-list").addEventListener("click", async (e) => {
+      const b = e.target.closest("[data-sadel]");
+      if (b) { try { await App.RemoveSiteAuth(b.dataset.sadel); renderSiteAuths(); } catch (err) { toast("失败: " + err); } }
+    });
+    $("#btn-tasks-export").addEventListener("click", async () => {
+      try { const p = await App.ExportTasksDialog(); if (p) toast("已导出: " + p); } catch (e) { toast("导出失败: " + e); }
+    });
+    $("#btn-tasks-import").addEventListener("click", async () => {
+      try { const n = await App.ImportTasksDialog(); if (n > 0) { toast("已导入 " + n + " 个任务 (暂停态, 点继续开始)"); pollTasks(); } } catch (e) { toast("导入失败: " + e); }
+    });
+  }
+}
+async function renderSiteAuths() {
+  const el = $("#siteauth-list");
+  if (!el) return;
+  let items = [];
+  try { items = await App.SiteAuths() || []; } catch (e) {}
+  el.innerHTML = items.map(sa => `
+    <div style="display:flex;gap:8px;align-items:center;padding:4px 0;font-size:11.5px">
+      <b>${esc(sa.host)}</b>
+      <span style="color:var(--muted);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(Object.keys(sa.headers || {}).map(k => k + ": " + sa.headers[k]).join(" · "))}</span>
+      <button class="btn" data-sadel="${esc(sa.host)}" style="padding:1px 8px;font-size:10px">删除</button>
+    </div>`).join("") || '<div style="color:var(--muted);font-size:11.5px">还没有站点 — 防盗链直链的 Referer/UA/Cookie 存这里, 新任务自动带</div>';
+}
 function refreshSchedNow() {
   App.Settings().then(st => {
     const el = $("#speed-sched-now");
@@ -1526,8 +1579,37 @@ $("#lib-search").addEventListener("input", function () {
 $("#lib-refresh").addEventListener("click", () => refreshLibrary(libPath));
 
 // ---- 轮询 ----
-let pollBusy = false;
 let lastStatus = {}; // 任务状态快照 → 用于"下载完成"提示
+// v0.23.0: 失败通知去重 + 全局速度曲线
+const errorNotified = new Set();
+const speedHist = [];
+function drawSpeedChart() {
+  const cv = $("#speed-chart");
+  if (!cv || !cv.getContext || $("#view-dl").hidden) return; // getContext 缺失 = 非浏览器环境 (stub 测试)
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.clientWidth || 600, H = 54;
+  if (cv.width !== W * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+  const g = cv.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const peak = Math.max(1, ...speedHist);
+  g.strokeStyle = "rgba(128,140,160,.25)"; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(0, H - 8); g.lineTo(W, H - 8); g.stroke();
+  const n = speedHist.length;
+  if (n >= 2) {
+    g.strokeStyle = "#5b8cff"; g.lineWidth = 1.6; g.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = W - (n - 1 - i) * (W / 239);
+      const y = (H - 10) - (speedHist[i] / peak) * (H - 16);
+      i === 0 ? g.moveTo(x, y) : g.lineTo(x, y);
+    }
+    g.stroke();
+    g.lineTo(W, H - 8); g.lineTo(W - (n - 1) * (W / 239), H - 8); g.closePath();
+    g.fillStyle = "rgba(91,140,255,.12)"; g.fill();
+  }
+  g.fillStyle = "rgba(140,150,168,.9)"; g.font = "10px Segoe UI";
+  g.fillText("峰值 " + peak.toFixed(1) + " MB/s", 4, 11);
+}
 async function pollTasks() {
   if (pollBusy) return;
   pollBusy = true;
@@ -1545,6 +1627,18 @@ async function pollTasks() {
       lastStatus[t.id] = t.status;
     });
   } catch (e) {}
+  for (const t of tasks) {
+    if (t.status === "error" && !errorNotified.has(t.id)) {
+      errorNotified.add(t.id);
+      notify("下载失败: " + (t.name || ""), (t.error || "").slice(0, 120));
+    }
+    if (t.status !== "error") errorNotified.delete(t.id);
+  }
+  // v0.23.0 全局速度曲线采样
+  const spd = tasks.filter(t => t.status === "down").reduce((a, t) => a + (t.speed || 0), 0);
+  speedHist.push(spd);
+  if (speedHist.length > 240) speedHist.shift();
+  drawSpeedChart();
   pollBusy = false;
 }
 
@@ -1636,6 +1730,12 @@ document.addEventListener("contextmenu", (e) => {
       if (pin) pin.checked = !!st.pin_entry;
       if (sp) sp.value = String(st.speed_limit_mbps || 0);
       if (schedEl) schedEl.value = st.speed_schedule || "";
+      const rm = $("#set-retrymax"), ac = $("#set-autocat"), px = $("#set-proxy");
+      if (rm) rm.value = String(st.auto_retry_max ?? 3);
+      if (ac) ac.checked = !!st.auto_category;
+      if (px) px.value = st.proxy_url || "";
+      bindV23Settings();
+      renderSiteAuths();
       refreshSchedNow();
       if (cl) cl.value = st.close_action || "ask";
       if (clip) clip.checked = !!st.clipboard_monitor;
@@ -1726,6 +1826,18 @@ document.body.addEventListener("click", (e) => {
 
 // ---- 调度面板 (v0.22.0, IDM Scheduler 同级入口): 定时任务 + 计划限速 ----
 async function renderSched() {
+  // 队列管理区
+  try {
+    const qs = await App.Queues() || [];
+    $("#sched-q-cnt").textContent = qs.length + " 个";
+    $("#sched-queues").innerHTML = qs.map(q => `
+      <div style="display:flex;gap:8px;align-items:center;padding:4px 6px;border-bottom:1px solid var(--border);font-size:12px">
+        <b style="width:120px">${esc(q.name)}</b>
+        <span style="color:var(--muted);flex:1">${tasks.filter(t => (t.queue || "main") === q.name && t.status !== "done").length} 个任务</span>
+        <label style="color:var(--muted);font-size:11px">并发 <input class="tinput" data-qlimit="${esc(q.name)}" value="${q.max_concurrent || 0}" style="width:64px;height:26px;padding:0 6px"></label>
+        ${q.name === "main" ? '<span class="pill">默认</span>' : '<button class="btn" data-qdel="${esc(q.name)}" style="padding:1px 8px;font-size:10px">删除</button>'}
+      </div>`).join("");
+  } catch (e) {}
   const sched = tasks.filter(t => t.status === "scheduled");
   $("#sched-tasks-cnt").textContent = sched.length + " 个";
   $("#sched-tasks").innerHTML = sched.map(t => `
@@ -1755,6 +1867,21 @@ $("#sched-tasks").addEventListener("click", async (e) => {
   if (now) { try { await App.ResumeTask(now.dataset.schedNow); toast("已立即开始"); await pollTasks(); renderSched(); } catch (err) { toast("失败: " + err); } return; }
   const cancel = e.target.closest("[data-sched-cancel]");
   if (cancel) { try { await App.CancelTaskSchedule(cancel.dataset.schedCancel); toast("已取消定时 (任务回到暂停)"); await pollTasks(); renderSched(); } catch (err) { toast("失败: " + err); } }
+});
+$("#sched-queues").addEventListener("change", async (e) => {
+  const inp = e.target.closest("[data-qlimit]");
+  if (!inp) return;
+  try { await App.SetQueueLimit(inp.dataset.qlimit, parseInt(inp.value, 10) || 0); toast("队列并发已更新"); renderSched(); } catch (err) { toast("失败: " + err); }
+});
+$("#sched-queues").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-qdel]");
+  if (!b) return;
+  try { await App.RemoveQueue(b.dataset.qdel); toast("队列已删除 (任务回主队列)"); renderSched(); } catch (err) { toast("失败: " + err); }
+});
+$("#sched-q-add").addEventListener("click", async () => {
+  const name = $("#sched-q-name").value.trim();
+  if (!name) { toast("填队列名"); return; }
+  try { await App.AddQueue(name, parseInt($("#sched-q-limit").value, 10) || 0); toast("队列已添加"); $("#sched-q-name").value = ""; renderSched(); } catch (err) { toast("失败: " + err); }
 });
 $("#sched-speed-apply").addEventListener("click", async () => {
   try {

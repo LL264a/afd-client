@@ -138,6 +138,9 @@ type task struct {
 	retryN  int
 	retryAt time.Time
 
+	// queue v0.23.0 (t.mu 保护): 任务所在队列 (main = 默认主队列)。
+	queue string
+
 	// startAt v0.20.0 (t.mu 保护): 定时开始时刻。未来 = scheduled 状态,
 	// 巡回到点自动启动; 手动「继续」= 立即开始 (清零)。
 	startAt time.Time
@@ -429,9 +432,9 @@ func (t *task) statFor(label, host string) *nodeStat {
 var autoRetryBackoff = [3]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
 
 // scheduleAutoRetry: 任务失败落地后排程下一次自动重试 (超过次数上限不排)。
-func (t *task) scheduleAutoRetry() {
+func (t *task) scheduleAutoRetry(maxN int) {
 	t.mu.Lock()
-	if t.removed || t.retryN >= len(autoRetryBackoff) {
+	if t.removed || maxN <= 0 || t.retryN >= maxN {
 		t.retryAt = time.Time{}
 		t.mu.Unlock()
 		return
@@ -798,7 +801,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 	t.mu.Unlock()
 	if !pausedByUser {
 		t.saveState()         // 强制落盘 (防抖尾部可能还挂着)
-		t.scheduleAutoRetry() // v0.17.0: 排程自动重试 (退避见 autoRetryBackoff)
+		t.scheduleAutoRetry(m.AutoRetryMax()) // v0.17.0: 排程自动重试 (退避见 autoRetryBackoff)
 	}
 	return false
 }
@@ -834,7 +837,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 		t.errStr = "所有源均不可用"
 		t.paused = true
 		t.mu.Unlock()
-		t.scheduleAutoRetry() // 同样进退避, 服务恢复后能自动回来
+		t.scheduleAutoRetry(m.AutoRetryMax()) // 同样进退避, 服务恢复后能自动回来
 		return
 	}
 	var lastErr error
@@ -916,7 +919,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 	t.errStr = fmt.Sprintf("单流下载失败: %v (该服务器不支持断点续传, 需从头重下)", lastErr)
 	t.paused = true
 	t.mu.Unlock()
-	t.scheduleAutoRetry()
+	t.scheduleAutoRetry(m.AutoRetryMax())
 }
 
 // cleanupStateIfDone: 全部完成后删掉断点状态文件。

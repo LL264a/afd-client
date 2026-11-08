@@ -46,6 +46,17 @@ type Config struct {
 	PinEntry bool `json:"pin_entry,omitempty"`
 	// SpeedLimitMBps: 全局下载速度上限 (MB/s, 0 = 不限)。
 	SpeedLimitMBps int `json:"speed_limit_mbps,omitempty"`
+	// AutoRetryMax v0.23.0: 任务级失败自动重试次数上限 (0 = 关; 默认 3)。
+	AutoRetryMax int `json:"auto_retry_max,omitempty"`
+	// Queues v0.23.0: 下载队列 (main 内置, MaxConcurrent=0 不限)。
+	Queues []QueueConf `json:"queues,omitempty"`
+	// SiteAuths v0.23.0: 站点认证库 (按 host 记请求头, 新任务自动带)。
+	SiteAuths []SiteAuth `json:"site_auths,omitempty"`
+	// AutoCategory v0.23.0: 按扩展名自动归档到下载根子目录 (默认目录时生效)。
+	AutoCategory bool `json:"auto_category,omitempty"`
+	// ProxyURL v0.23.0: 下载/面板代理 (空=系统环境变量; direct=直连;
+	// http(s)://host:port 或 socks5://host:port)。保存后重启生效。
+	ProxyURL string `json:"proxy_url,omitempty"`
 	// SpeedSchedule v0.18.0: 计划限速规则文本 (每行 "HH:MM-HH:MM MB/s",
 	// 支持跨午夜; 配置后完全接管全局限速, 无命中 = 不限)。空 = 无计划。
 	SpeedSchedule string `json:"speed_schedule,omitempty"`
@@ -206,4 +217,16 @@ func DefaultDownloadDir() string {
 		return "."
 	}
 	return filepath.Join(home, "Downloads")
+}
+
+// QueueConf v0.23.0: 一个下载队列 (调度面板管理; main 内置不可删)。
+type QueueConf struct {
+	Name          string `json:"name"`
+	MaxConcurrent int    `json:"max_concurrent,omitempty"` // 0 = 不限
+}
+
+// SiteAuth v0.23.0: 一个站点的认证请求头 (host 匹配, 新任务自动带)。
+type SiteAuth struct {
+	Host    string            `json:"host"`
+	Headers map[string]string `json:"headers"`
 }
