@@ -285,6 +285,17 @@
               <option value="exit">退出客户端</option>
               <option value="shutdown">关闭电脑</option>
             </select></div>
+          <div class="setrow"><div><div class="lab">文件库行内按钮</div><div class="desc">文件库表格行内的操作按钮 — 隐藏后表格更简洁, 操作改走右键菜单或双击</div></div>
+            <select class="tselect" id="set-libbtn" style="width:190px;height:32px">
+              <option value="all">显示</option>
+              <option value="none">隐藏 (只留勾选框)</option>
+            </select></div>
+          <div class="setrow"><div><div class="lab">文件库双击</div><div class="desc">双击文件库里的行时做什么 (目录双击 = 进入目录)</div></div>
+            <select class="tselect" id="set-dblclick" style="width:190px;height:32px">
+              <option value="open">打开文件</option>
+              <option value="folder">打开所在文件夹</option>
+              <option value="none">无动作</option>
+            </select></div>
           <div class="setrow"><div><div class="lab">节点测速</div><div class="desc">并发实测各集群节点从当前网络的下载吞吐 (16MB 样本)</div></div>
             <button class="btn" type="button" id="btn-speedtest">开始测速</button></div>
           <div id="speed-results" hidden></div>

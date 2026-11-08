@@ -286,6 +286,12 @@ func (a *App) ConflictPolicy() string { return a.manager.ConflictPolicy() }
 
 func (a *App) SetConflictPolicy(s string) error { return a.manager.SetConflictPolicy(s) }
 
+// SetLibInlineButtons v0.26.0: 文件库行内按钮显示策略 ("all" 显示 | "none" 只留勾选框)。
+func (a *App) SetLibInlineButtons(s string) error { return a.manager.SetLibInlineButtons(s) }
+
+// SetDblClickAction v0.26.0: 文件库行双击动作 ("open" | "folder" | "none")。
+func (a *App) SetDblClickAction(s string) error { return a.manager.SetDblClickAction(s) }
+
 // ProbeURL: 下载前确认框的探测 (文件名/大小/分段能力/磁盘剩余, 不下载)。
 func (a *App) ProbeURL(rawURL string) (engine.URLProbeView, error) { return a.manager.ProbeURL(rawURL) }
 

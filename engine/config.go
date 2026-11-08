@@ -80,6 +80,12 @@ type Config struct {
 	BGImage string `json:"bg_image,omitempty"`
 	// BGDim: 背景图暗化百分比 0-90 (0 = 不暗化)。
 	BGDim int `json:"bg_dim,omitempty"`
+	// LibInlineButtons v0.26.0: 文件库行内按钮显示策略:
+	// ""(=all 显示全部行内按钮) | "none" 只留勾选框 (操作走右键/双击)。
+	LibInlineButtons string `json:"lib_inline_buttons,omitempty"`
+	// DblClickAction v0.26.0: 文件库行双击动作:
+	// ""(=open 打开文件) | "folder" 打开所在文件夹 | "none" 无动作。
+	DblClickAction string `json:"dblclick_action,omitempty"`
 
 	mu sync.Mutex // 串行化落盘 (见 save)
 }

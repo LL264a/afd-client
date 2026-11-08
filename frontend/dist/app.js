@@ -113,6 +113,12 @@ async function connectServer() {
 
 // ---- 侧栏底部绿点已随集群页下线 (连接状态收口到集群页) ----
 
+// ---- 文件库行内按钮 / 双击行为 (v0.26.0 T6, R5) ----
+// libInlineBtns: "all" 行内显示全部按钮 | "none" 行内只留勾选框
+// dblClickAct:   "open" 双击打开文件 | "folder" 双击打开文件夹 | "none" 无动作
+let libInlineBtns = "all";
+let dblClickAct = "open";
+
 // ---- 文件库 (多服务器同名文件合并, 支持子目录) ----
 let libFiles = [];        // 服务器文件条目 (当前目录)
 let libLocalFiles = [];   // 仅本地存在的文件 (当前目录, v0.14.3)
@@ -280,6 +286,9 @@ function renderLibrary() {
   // 本地层 (有数据才显示区块)
   $("#lib-local-section").hidden = localShown.length === 0;
 
+  // 行内按钮可整体隐藏 (设置项) —— 操作走右键菜单 / 双击兜底
+  const inlineOff = libInlineBtns === "none";
+
   // 服务器层
   if (!files.length) {
     tb.innerHTML = `<tr><td colspan="6" class="empty">${q ? "没有匹配的文件" : "此目录为空"}</td></tr>`;
@@ -297,8 +306,9 @@ function renderLibrary() {
         '<td class="fname" title="' + esc(f.path) + '"><svg class="ic" style="color:var(--muted);margin-right:8px"><use href="#i-folder"/></svg>' + esc(f.name) + '</td>' +
         '<td class="num">—</td><td>' + stCell + '</td><td class="num">' + esc(f.mod_time || "") + '</td>' +
         '<td><div class="rowbtns" style="justify-content:flex-end">' + tag +
+        (inlineOff ? "" :
         '<button class="btn" data-lib-open="' + esc(f.path) + '" style="padding:4px 10px">' + ico("folder-open") + '打开</button>' +
-        '<button class="btn danger" data-lib-delsrv="' + esc(f.path) + '" style="padding:4px 10px">' + ico("trash") + '删除</button>' +
+        '<button class="btn danger" data-lib-delsrv="' + esc(f.path) + '" style="padding:4px 10px">' + ico("trash") + '删除</button>') +
         '</div></td></tr>';
     }
     if (f.downloaded) {
@@ -328,8 +338,8 @@ function renderLibrary() {
       '<td class="num">' + esc(f.mod_time || "") + '</td>' +
       '<td><div class="rowbtns" style="justify-content:flex-end">' +
       tag +
-      act +
-      '<button class="btn danger" data-lib-delsrv="' + esc(f.path) + '" style="padding:4px 10px">' + ico("trash") + '删除</button>' +
+      (inlineOff ? "" : act +
+      '<button class="btn danger" data-lib-delsrv="' + esc(f.path) + '" style="padding:4px 10px">' + ico("trash") + '删除</button>') +
       '</div></td></tr>';
     }).join("");
   }
@@ -344,9 +354,10 @@ function renderLibrary() {
     '<td class="num">' + fmtSize(f.size) + '</td>' +
     '<td class="num">' + esc(f.mod_time || "") + '</td>' +
     '<td><div class="rowbtns" style="justify-content:flex-end">' +
+    (inlineOff ? "" :
     '<button class="btn primary" data-lib-openfile="' + esc(f.path) + '" data-lib-local="' + esc(f.local_path) + '" style="padding:4px 10px">' + ico("folder-open") + '打开文件</button>' +
     '<button class="btn" data-lib-opendir="' + esc(dir) + '" title="打开所在文件夹" style="padding:4px 10px">' + ico("folder") + '打开文件夹</button>' +
-    '<button class="btn danger" data-lib-delfile="' + esc(key) + '" style="padding:4px 10px">' + ico("trash") + '删除</button>' +
+    '<button class="btn danger" data-lib-delfile="' + esc(key) + '" style="padding:4px 10px">' + ico("trash") + '删除</button>') +
     '</div></td></tr>';
   }).join("");
 
@@ -576,6 +587,37 @@ document.addEventListener("contextmenu", (e) => {
     syncSelChecks();
   }
   showCtxMenuItems(e.clientX, e.clientY, buildLibCtxMenu(kind, Array.from(selSet)), () => { updateLibBatchUI(); });
+});
+
+// 文件库行双击: 按设置打开文件 / 打开文件夹 / 无动作。
+//
+// 只绑 dblclick (不绑 click) —— 行上本来就没有单击动作, 所以单击勾选与
+// 双击天然不打架, 不用 250ms 定时器去区分。
+document.body.addEventListener("dblclick", (e) => {
+  // 按钮/勾选框上的双击交给按钮自己 (改名输入框里的双击也别触发)
+  if (e.target.closest("button, input, a")) return;
+  const tr = e.target.closest("tr[data-lib-row]");
+  if (!tr) return;
+  const kind = tr.dataset.libRow, key = tr.dataset.libKey;
+  if (kind === "loc") {
+    if (dblClickAct === "none") return;
+    const f = libLocalEntry(key);
+    if (!f) return;
+    const p = f.local_path || f.path;
+    if (dblClickAct === "folder") {
+      App.OpenDir(parentDir(p)).catch(err => toast("打开文件夹失败: " + err));
+    } else {
+      App.OpenPath(p).catch(err => toast("打开失败: " + err));
+    }
+    return;
+  }
+  // 服务器层: 目录 = 进入; 已下载的文件 = 打开本地副本
+  const s = libSrvEntry(key);
+  if (!s) return;
+  if (s.is_dir) { refreshLibrary(s.path); return; }
+  if (s.downloaded && s.local_path) {
+    App.OpenPath(s.local_path).catch(err => toast("打开失败: " + err));
+  }
 });
 
 // renderCrumbs: 目录面包屑 (下载根 / 子目录逐级)。
@@ -1868,6 +1910,18 @@ bindSetting("#set-chunk", (v) => App.SetChunkMB(parseInt(v, 10) || 8));
 bindSetting("#set-speed", (v) => App.SetSpeedLimitMBps(parseInt(v, 10) || 0));
 bindSetting("#set-close", (v) => App.SetCloseAction(v));
 bindSetting("#set-afterdone", (v) => App.SetAfterDone(v));
+// v0.26.0 文件库行内按钮显隐 + 双击动作 (改完立刻重绘文件库)
+const libBtnSel = $("#set-libbtn"), dblSel = $("#set-dblclick");
+if (libBtnSel) libBtnSel.addEventListener("change", async () => {
+  libInlineBtns = libBtnSel.value || "all";
+  try { await App.SetLibInlineButtons(libInlineBtns); toast("已保存"); renderLibrary(); }
+  catch (err) { toast("保存失败: " + err); }
+});
+if (dblSel) dblSel.addEventListener("change", async () => {
+  dblClickAct = dblSel.value || "open";
+  try { await App.SetDblClickAction(dblClickAct); toast("已保存"); }
+  catch (err) { toast("保存失败: " + err); }
+});
 // 计划限速 (v0.18.0): textarea 手动「应用」保存 (避免半截输入即存)
 const schedEl = $("#set-speed-sched"), schedBtn = $("#btn-speed-sched");
 if (schedBtn) schedBtn.addEventListener("click", async () => {
@@ -2176,6 +2230,11 @@ document.addEventListener("contextmenu", (e) => {
       if (ad) ad.value = st.after_done || "";
       if (cf) cf.checked = st.confirm_download !== false;
       if (cpol) cpol.value = st.conflict_policy || "auto-rename";
+      // v0.26.0 文件库行内按钮/双击动作: 回显 + 记住到内存 (渲染时要读)
+      libInlineBtns = st.lib_inline_buttons === "none" ? "none" : "all";
+      dblClickAct = st.dblclick_action || "open";
+      if (libBtnSel) libBtnSel.value = libInlineBtns;
+      if (dblSel) dblSel.value = dblClickAct;
       if (th) {
         th.value = st.theme || "default";
         $("#row-rgb").hidden = th.value !== "custom";

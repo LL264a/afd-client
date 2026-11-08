@@ -95,6 +95,69 @@ func TestV260_IsInternalStateFile(t *testing.T) {
 	}
 }
 
+// --- T6: 行内按钮显隐 + 双击动作设置 ---------------------------------------
+
+// TestV260_LibSettings: 设置的存取、非法值拒绝、归一化与设置视图回显。
+func TestV260_LibSettings(t *testing.T) {
+	useTempConfig(t)
+	m, _ := NewManager()
+
+	// 默认: 行内按钮显示, 双击打开文件 (都存空串 = 与旧配置同义)
+	if m.LibInlineButtons() != "" {
+		t.Fatalf("默认行内按钮策略应为空(=all), got %q", m.LibInlineButtons())
+	}
+	if m.DblClickAction() != "" {
+		t.Fatalf("默认双击动作应为空(=open), got %q", m.DblClickAction())
+	}
+
+	if err := m.SetLibInlineButtons("none"); err != nil {
+		t.Fatal(err)
+	}
+	if m.LibInlineButtons() != "none" {
+		t.Fatalf("行内按钮策略未生效: %q", m.LibInlineButtons())
+	}
+	if err := m.SetLibInlineButtons("bogus"); err == nil {
+		t.Fatal("非法行内按钮设置应报错")
+	}
+	if err := m.SetDblClickAction("folder"); err != nil {
+		t.Fatal(err)
+	}
+	if m.DblClickAction() != "folder" {
+		t.Fatalf("双击动作未生效: %q", m.DblClickAction())
+	}
+	if err := m.SetDblClickAction("bogus"); err == nil {
+		t.Fatal("非法双击动作应报错")
+	}
+	// "all"/"open" 归一成空串
+	if err := m.SetLibInlineButtons("all"); err != nil {
+		t.Fatal(err)
+	}
+	if m.LibInlineButtons() != "" {
+		t.Fatalf("all 应归一成空串, got %q", m.LibInlineButtons())
+	}
+	if err := m.SetDblClickAction("open"); err != nil {
+		t.Fatal(err)
+	}
+	if m.DblClickAction() != "" {
+		t.Fatalf("open 应归一成空串, got %q", m.DblClickAction())
+	}
+
+	// 设置视图回显
+	if err := m.SetLibInlineButtons("none"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetDblClickAction("folder"); err != nil {
+		t.Fatal(err)
+	}
+	v := m.Settings()
+	if v.LibInlineButtons != "none" {
+		t.Fatalf("设置视图行内按钮: %q", v.LibInlineButtons)
+	}
+	if v.DblClickAction != "folder" {
+		t.Fatalf("设置视图双击动作: %q", v.DblClickAction)
+	}
+}
+
 // --- T5: 重新下载的数据通路 -----------------------------------------------
 
 // TestV260_SourcesFromURLs: 历史源地址重建多源时, 已登录服务器的会话要补回来

@@ -106,6 +106,8 @@ const App = {
   SetDownloadDir: async () => {},
   SetMaxConcurrent: async () => {},
   SetChunkMB: async () => {},
+  SetLibInlineButtons: async () => {},
+  SetDblClickAction: async () => {},
 };
 global.App = App;
 global.go.main.App = App;
@@ -118,7 +120,7 @@ setTimeout(() => {
   // 注入一个游客直链任务 + 一个集群任务, 然后直接调用内部渲染
   const appjs2 = appjs.replace(
     /\(async function init\(\) \{[\s\S]*?\)\(\);/,
-    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibLocalFiles = (f) => { libLocalFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; global.__cycleLibSort = cycleLibSort; global.__getLibSort = () => libSort; global.__setLibHist = (m) => { libHist = m; }; global.__libHistKey = libHistKey; global.__srcStatsOf = srcStatsOf; })();"
+    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibLocalFiles = (f) => { libLocalFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; global.__cycleLibSort = cycleLibSort; global.__getLibSort = () => libSort; global.__setLibHist = (m) => { libHist = m; }; global.__setLibInlineBtns = (v) => { libInlineBtns = v; }; global.__setDblClickAct = (v) => { dblClickAct = v; }; global.__libHistKey = libHistKey; global.__srcStatsOf = srcStatsOf; })();"
   );
   new Function(appjs2)();
 
@@ -330,6 +332,25 @@ setTimeout(() => {
     check(appjs.includes("没有下载来源记录"), "没有源地址时菜单项置灰并说明原因");
     check(appjs.includes("重新下载"), "右键菜单有「重新下载」项");
     check(appjs.includes("BuildMultiSourceTask"), "服务器层的重新下载走多源任务 (BuildMultiSourceTask)");
+
+    // --- 行内按钮显隐 + 双击行为 (v0.26.0 T6, R5) ---
+    check(html.includes('id="set-libbtn"'), "设置页有行内按钮显隐下拉");
+    check(html.includes('id="set-dblclick"'), "设置页有双击动作下拉");
+    check(appjs.includes("SetLibInlineButtons"), "app.js 接线行内按钮设置 (SetLibInlineButtons)");
+    check(appjs.includes("SetDblClickAction"), "app.js 接线双击动作设置 (SetDblClickAction)");
+    check(appjs.includes("dblclick"), "app.js 接管行双击");
+    check(appjs.includes('libInlineBtns === "none"'), "行内按钮可整体隐藏");
+    // none 模式: 行内只剩勾选框, 操作走右键/双击
+    global.__setLibInlineBtns("none");
+    global.__renderLibrary();
+    const ltbNone = el("lib-local-body")._html;
+    check(!ltbNone.includes("data-lib-openfile") && !ltbNone.includes("data-lib-opendir") && !ltbNone.includes("data-lib-delfile"),
+      "none 模式: 本地行不再渲染行内按钮");
+    check(ltbNone.includes("loc-chk"), "none 模式: 勾选框仍在");
+    check(!el("lib-body")._html.includes("data-lib-delsrv"), "none 模式: 服务器行也不渲染行内按钮");
+    global.__setLibInlineBtns("all");
+    global.__renderLibrary();
+    check(el("lib-local-body")._html.includes("data-lib-openfile"), "all 模式: 行内按钮恢复");
 
     // --- 进度条同序同色 (v0.8.2 修的错位) + 按实际供数节点记账 (v0.8.4) ---
     // v0.8.4 起 per_node (实际供数节点, 引擎按 Label 字母序稳定输出) 是

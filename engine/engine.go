@@ -144,6 +144,8 @@ type SettingsView struct {
 	ProxyURL         string      `json:"proxy_url"`         // 代理 (空=环境变量/direct/URL)
 	Queues           []QueueConf `json:"queues"`            // 队列列表
 	SiteAuths        []SiteAuth  `json:"site_auths"`        // 站点认证库
+	LibInlineButtons string      `json:"lib_inline_buttons"` // ""(=all) | "none" 文件库行内按钮
+	DblClickAction   string      `json:"dblclick_action"`    // ""(=open) | "folder" | "none" 双击动作
 }
 
 // Manager: 管理会话与全部下载任务。
@@ -324,6 +326,8 @@ func (m *Manager) Settings() SettingsView {
 		ConflictPolicy:   m.conflictPolicyLocked(),
 		AutoCategory:     m.conf.AutoCategory,
 		ProxyURL:         m.conf.ProxyURL,
+		LibInlineButtons: m.conf.LibInlineButtons,
+		DblClickAction:   m.conf.DblClickAction,
 	}
 	m.mu.Unlock()
 	// 以下全部要拿 m.mu, 必须锁外调 (锁内调 = 自死锁, 四次教训 —— 新增视图
@@ -598,6 +602,54 @@ func (m *Manager) SetConflictPolicy(s string) error {
 		s = ""
 	}
 	m.conf.ConflictPolicy = s
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// LibInlineButtons / SetLibInlineButtons: 文件库行内按钮显示策略。
+//
+// ""(=all) 行内显示全部按钮; "none" 行内只留勾选框 (操作走右键菜单/双击)。
+func (m *Manager) LibInlineButtons() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conf.LibInlineButtons
+}
+
+func (m *Manager) SetLibInlineButtons(s string) error {
+	switch s {
+	case "", "all", "none":
+	default:
+		return errors.New("无效的行内按钮设置: " + s)
+	}
+	if s == "all" {
+		s = "" // 与旧配置同义, 存空串
+	}
+	m.mu.Lock()
+	m.conf.LibInlineButtons = s
+	m.mu.Unlock()
+	return m.conf.save()
+}
+
+// DblClickAction / SetDblClickAction: 文件库行双击动作。
+//
+// ""(=open) 打开文件; "folder" 打开所在文件夹; "none" 无动作。
+func (m *Manager) DblClickAction() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conf.DblClickAction
+}
+
+func (m *Manager) SetDblClickAction(s string) error {
+	switch s {
+	case "", "open", "folder", "none":
+	default:
+		return errors.New("无效的双击动作设置: " + s)
+	}
+	if s == "open" {
+		s = "" // 与旧配置同义, 存空串
+	}
+	m.mu.Lock()
+	m.conf.DblClickAction = s
 	m.mu.Unlock()
 	return m.conf.save()
 }
