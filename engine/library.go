@@ -368,6 +368,68 @@ func (m *Manager) DeleteLocalFile(full string) error {
 	return nil
 }
 
+// RenameLocalFile: 重命名本地文件 (文件库右键「重命名」)。
+//
+// 校验链: 目标必须在下载目录内 (仿 DeleteLocalFile 的 Rel 校验) → 名字走
+// sanitizeFileName 过滤非法字符 → 同名已存在报错。
+// 断点状态文件 (.afdstate.json) 跟着一起改名 —— 否则改完名, 续传就认不出
+// 断点, 只能从头再下。
+func (m *Manager) RenameLocalFile(oldPath, newName string) error {
+	oldPath = strings.TrimSpace(oldPath)
+	if oldPath == "" {
+		return errors.New("路径为空")
+	}
+	raw := strings.TrimSpace(newName)
+	if raw == "" {
+		return errors.New("新名字不能为空")
+	}
+	dlDir, err := filepath.Abs(m.DownloadDir())
+	if err != nil {
+		return err
+	}
+	abs, err := filepath.Abs(oldPath)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(dlDir, abs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errors.New("路径不在下载目录内")
+	}
+	// 名字非法字符过滤 (复用 sanitizeFileName) —— 路径分隔符也在这里被
+	// 换成下划线, 所以新名字一定还落在原目录里
+	if raw == "." || raw == ".." {
+		return errors.New("新名字无效")
+	}
+	clean := sanitizeFileName(raw)
+	if clean == "" || clean == "." || clean == ".." {
+		return errors.New("新名字无效")
+	}
+	dst := filepath.Join(filepath.Dir(abs), clean)
+	drel, err := filepath.Rel(dlDir, dst)
+	if err != nil || drel == "." || drel == ".." || strings.HasPrefix(drel, ".."+string(filepath.Separator)) {
+		return errors.New("目标路径不在下载目录内")
+	}
+	if dst == abs {
+		return errors.New("新名字与原名相同")
+	}
+	if _, err := os.Stat(dst); err == nil {
+		return errors.New("同名文件已存在")
+	}
+	if err := os.Rename(abs, dst); err != nil {
+		return err
+	}
+	// 断点状态跟着走; 挪不动就整体回滚 —— 留个孤儿状态文件比改名失败更糟
+	if _, err := os.Stat(abs + stateSuffix); err == nil {
+		if err := os.Rename(abs+stateSuffix, dst+stateSuffix); err != nil {
+			if rerr := os.Rename(dst, abs); rerr != nil {
+				return fmt.Errorf("改名成功但断点状态跟随失败: %v", err)
+			}
+			return fmt.Errorf("断点状态跟随失败, 已撤销改名: %v", err)
+		}
+	}
+	return nil
+}
+
 // DeleteServerFile: 删除服务器上的文件 (POST /api/files/delete, 逐台已登录
 // 服务器 best-effort)。任意一台删成功即视为成功; 全部失败返回聚合错误。
 func (m *Manager) DeleteServerFile(relPath string) error {

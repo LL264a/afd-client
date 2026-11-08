@@ -311,6 +311,22 @@ func (a *App) OpenPath(path string) error {
 // DeleteLocalFile: 删除本地文件 (路径必须在下载目录内)。
 func (a *App) DeleteLocalFile(path string) error { return a.manager.DeleteLocalFile(path) }
 
+// RenameLocalFile: 重命名本地文件 (文件库右键「重命名」; 断点状态跟着走)。
+func (a *App) RenameLocalFile(path, newName string) error {
+	return a.manager.RenameLocalFile(path, newName)
+}
+
+// OpenWith: 用系统「打开方式」对话框选程序打开文件 (Windows OpenWith)。
+//
+// 无公开 Win32 API 能直接开这个对话框 —— 走 shell32 的 OpenAs_RunDLL。
+// 非 Windows 平台不支持, 前端据此隐藏菜单项。
+func (a *App) OpenWith(path string) error {
+	if runtime.GOOS != "windows" {
+		return errors.New("当前系统不支持「打开方式」")
+	}
+	return exec.Command("rundll32.exe", "shell32.dll,OpenAs_RunDLL", path).Start()
+}
+
 // DeleteServerFile: 删除服务器上的文件 (逐台已登录服务器 best-effort)。
 func (a *App) DeleteServerFile(path string) error { return a.manager.DeleteServerFile(path) }
 

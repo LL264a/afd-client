@@ -302,12 +302,27 @@ setTimeout(() => {
       { name: "x.bin", path: "x.bin", local_path: "E:\\Download\\x.bin", size: 1, mod_time: "2024-03-01 10:00" },
     ]);
     const hm = new Map();
-    hm.set(global.__libHistKey("E:\\Download\\y.bin"), 1000);
-    hm.set(global.__libHistKey("E:\\Download\\z.bin"), 2000);
+    hm.set(global.__libHistKey("E:\\Download\\y.bin"), { ts: 1000, entry: { path: "E:\\Download\\y.bin" } });
+    hm.set(global.__libHistKey("E:\\Download\\z.bin"), { ts: 2000, entry: { path: "E:\\Download\\z.bin" } });
     global.__setLibHist(hm);
     global.__renderLibrary();
     check(namesIn(el("lib-local-body")._html, ["x.bin", "y.bin", "z.bin"]).join(",") === "y.bin,z.bin,x.bin",
       "本地层默认顺序 = 下载完成顺序 (外部放入的排后)");
+
+    // --- 文件库右键菜单 (v0.26.0 T4, R4) ---
+    check(ltb.includes('data-lib-row="loc"'), "本地行带右键归属标记 (data-lib-row)");
+    check(appjs.includes("buildLibCtxMenu"), "app.js 有文件库右键菜单构造器");
+    check(appjs.includes("contextmenu") && appjs.includes('tr[data-lib-row]'), "app.js 接管文件库行的右键");
+    check(appjs.includes("打开方式"), "右键菜单有「打开方式…」项");
+    check(appjs.includes("打开文件夹"), "右键菜单有「打开文件夹」项");
+    check(appjs.includes("重命名"), "右键菜单有「重命名」项");
+    check(appjs.includes("属性"), "右键菜单有「属性」项");
+    check(appjs.includes("App.RenameLocalFile"), "app.js 接线改名 (App.RenameLocalFile)");
+    check(appjs.includes("App.OpenWith"), "app.js 接线打开方式 (App.OpenWith)");
+    check(appjs.includes("App.OpenDir"), "app.js 接线打开文件夹 (App.OpenDir)");
+    check(appjs.includes("startInlineRename"), "改名走就地行内编辑");
+    check(html.includes('id="prop-dlg"') && html.includes('id="prop-body"'), "有属性弹窗容器");
+    check(appjs.includes("showFileProps"), "app.js 有属性弹窗渲染");
 
     // --- 进度条同序同色 (v0.8.2 修的错位) + 按实际供数节点记账 (v0.8.4) ---
     // v0.8.4 起 per_node (实际供数节点, 引擎按 Label 字母序稳定输出) 是

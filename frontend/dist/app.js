@@ -139,7 +139,10 @@ const tsOf = (v) => {
   return isNaN(t) ? 0 : t;
 };
 
-// loadLibHistory: 拉下载历史建"路径 → 完成时间"缓存 (本地层默认顺序的数据源)。
+// loadLibHistory: 拉下载历史建"路径 → 完成时间/源地址"缓存。
+//
+// 历史只存"去凭证"的源地址 (安全), 凭据由引擎在重建任务时补回 (见
+// App.RebuildDownload) —— 前端永远不碰 cookie。
 async function loadLibHistory() {
   libHist = new Map();
   try {
@@ -147,13 +150,16 @@ async function loadLibHistory() {
     for (const h of list) {
       if (!h || !h.path) continue;
       const ts = tsOf(h.finished_at);
-      if (ts) libHist.set(libHistKey(h.path), ts);
+      if (ts) libHist.set(libHistKey(h.path), { ts: ts, entry: h });
     }
   } catch (e) { /* 历史拿不到 → 全部当"外部放入"处理 */ }
 }
 
 // libFinishedAt: 本地文件的完成时间 (0 = 历史里没有 = 外部放入的)。
-const libFinishedAt = (f) => libHist.get(libHistKey(f.local_path || f.path)) || 0;
+const libFinishedAt = (f) => (libHist.get(libHistKey(f.local_path || f.path)) || {}).ts || 0;
+
+// libHistEntry: 本地文件对应的历史条目 (没有则 null)。
+const libHistEntry = (f) => (libHist.get(libHistKey(f.local_path || f.path)) || {}).entry || null;
 
 // libCmpName: 名字比较 (不区分大小写)。
 function libCmpName(a, b) {
@@ -287,7 +293,7 @@ function renderLibrary() {
     let stCell = '<span class="st st-none">—</span>';
     let act = "";
     if (f.is_dir) {
-      return '<tr><td><input type="checkbox" class="srv-chk" data-path="' + esc(f.path) + '"' + (srvSel.has(f.path) ? " checked" : "") + '></td>' +
+      return '<tr data-lib-row="srv" data-lib-key="' + esc(f.path) + '"><td><input type="checkbox" class="srv-chk" data-path="' + esc(f.path) + '"' + (srvSel.has(f.path) ? " checked" : "") + '></td>' +
         '<td class="fname" title="' + esc(f.path) + '"><svg class="ic" style="color:var(--muted);margin-right:8px"><use href="#i-folder"/></svg>' + esc(f.name) + '</td>' +
         '<td class="num">—</td><td>' + stCell + '</td><td class="num">' + esc(f.mod_time || "") + '</td>' +
         '<td><div class="rowbtns" style="justify-content:flex-end">' + tag +
@@ -315,7 +321,7 @@ function renderLibrary() {
       stCell = '<span class="st st-none">—</span>';
       act = '<button class="btn primary" data-lib-dl="' + esc(f.path) + '" style="padding:4px 10px">' + ico("download") + '多源下载</button>';
     }
-    return '<tr><td><input type="checkbox" class="srv-chk" data-path="' + esc(f.path) + '"' + (srvSel.has(f.path) ? " checked" : "") + '></td>' +
+    return '<tr data-lib-row="srv" data-lib-key="' + esc(f.path) + '"><td><input type="checkbox" class="srv-chk" data-path="' + esc(f.path) + '"' + (srvSel.has(f.path) ? " checked" : "") + '></td>' +
       '<td class="fname" title="' + esc(f.path) + '"><svg class="ic" style="color:var(--muted);margin-right:8px"><use href="#i-file"/></svg>' + esc(f.name) + '</td>' +
       '<td class="num">' + fmtSize(f.size) + '</td>' +
       '<td>' + stCell + '</td>' +
@@ -333,7 +339,7 @@ function renderLibrary() {
   ltb.innerHTML = localShown.map(f => {
     const key = f.local_path || f.path;
     const dir = parentDir(key);
-    return '<tr data-lib-loc-row="' + esc(key) + '"><td><input type="checkbox" class="loc-chk" data-path="' + esc(key) + '"' + (locSel.has(key) ? " checked" : "") + '></td>' +
+    return '<tr data-lib-row="loc" data-lib-key="' + esc(key) + '"><td><input type="checkbox" class="loc-chk" data-path="' + esc(key) + '"' + (locSel.has(key) ? " checked" : "") + '></td>' +
     '<td class="fname" title="' + esc(key) + '"><svg class="ic" style="color:var(--muted);margin-right:8px"><use href="#i-file"/></svg>' + esc(f.name) + '</td>' +
     '<td class="num">' + fmtSize(f.size) + '</td>' +
     '<td class="num">' + esc(f.mod_time || "") + '</td>' +
@@ -366,6 +372,192 @@ function updateLibBatchUI() {
     ss.indeterminate = srvSel.size > 0 && srvSel.size < n;
   }
 }
+
+// ---- 文件库右键菜单 (IDM 同款, v0.26.0 T4) ----
+const libLocalEntry = (key) => libLocalFiles.find(f => (f.local_path || f.path) === key);
+const libSrvEntry = (key) => libFiles.find(f => f.path === key);
+
+// syncSelChecks: 把选择集同步回行内勾选框 (右键选中行时用, 不整表重绘)。
+function syncSelChecks() {
+  document.querySelectorAll(".loc-chk").forEach(c => { c.checked = locSel.has(c.dataset.path); });
+  document.querySelectorAll(".srv-chk").forEach(c => { c.checked = srvSel.has(c.dataset.path); });
+  updateLibBatchUI();
+}
+
+// commonDir: 一组路径的共同上级目录 (多选时「打开文件夹」用)。
+function commonDir(paths) {
+  const dirs = paths.map(parentDir).filter(Boolean);
+  if (!dirs.length) return "";
+  let d = dirs[0];
+  for (const o of dirs) {
+    while (d && o.toLowerCase().indexOf(d.toLowerCase()) !== 0) {
+      const i = Math.max(d.lastIndexOf("\\"), d.lastIndexOf("/"));
+      d = i > 0 ? d.slice(0, i) : "";
+    }
+  }
+  return d;
+}
+
+// deleteLocalFiles: 删除本地文件 (本机文件, 即点即删; 多选逐个删)。
+function deleteLocalFiles(keys) {
+  Promise.allSettled(keys.map(k => App.DeleteLocalFile(k))).then(async (rs) => {
+    const fail = rs.filter(r => r.status === "rejected").length;
+    keys.forEach(k => locSel.delete(k));
+    await refreshLibrary(libPath);
+    toast(fail ? `已删除 ${keys.length - fail} 个 · ${fail} 个失败` : `已删除 ${keys.length} 个本地文件`);
+  });
+}
+
+// deleteServerFiles: 删除服务器文件 (弹窗确认 —— 会连同集群所有节点一并删)。
+function deleteServerFiles(keys) {
+  const name = keys[0].split("/").pop();
+  askDeleteConfirm(
+    keys.length > 1
+      ? `将从服务器删除所选的 ${keys.length} 个文件/目录。删除会连同集群所有节点上的副本一并移除，本地已下载的副本不受影响。`
+      : `将从服务器删除「${name}」。删除会连同集群所有节点上的副本一并移除，本地已下载的副本不受影响。`,
+    async () => {
+      const rs = await Promise.allSettled(keys.map(k => App.DeleteServerFile(k)));
+      const fail = rs.filter(r => r.status === "rejected").length;
+      keys.forEach(k => srvSel.delete(k));
+      await refreshLibrary(libPath);
+      toast(fail ? `已删除 ${keys.length - fail} 个 · ${fail} 个失败` : `已从服务器删除 ${keys.length} 个`);
+    });
+}
+
+// startInlineRename: 就地行内编辑改名 (Enter 提交 / Esc 取消 / 失焦取消)。
+function startInlineRename(tr, key, curName) {
+  const cell = tr.querySelector("td.fname");
+  if (!cell) return;
+  const old = cell.innerHTML;
+  cell.innerHTML = '<input class="librename" type="text" style="width:100%;height:26px;font-size:12.5px;font-family:inherit">';
+  const inp = cell.querySelector("input");
+  if (!inp) { cell.innerHTML = old; return; }
+  inp.value = curName;
+  inp.focus();
+  if (inp.select) inp.select();
+  let done = false;
+  const cancel = () => { if (done) return; done = true; cell.innerHTML = old; };
+  const commit = async () => {
+    if (done) return;
+    done = true;
+    const v = (inp.value || "").trim();
+    if (!v || v === curName) { cell.innerHTML = old; return; }
+    try {
+      await App.RenameLocalFile(key, v);
+      toast("已重命名为 " + v);
+      await refreshLibrary(libPath);
+    } catch (err) {
+      toast("改名失败: " + err);
+      cell.innerHTML = old;
+    }
+  };
+  inp.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") { e.preventDefault(); commit(); }
+    else if (e.key === "Escape") { e.preventDefault(); cancel(); }
+  });
+  inp.addEventListener("blur", () => { setTimeout(cancel, 120); });
+}
+
+// showFileProps: 属性弹窗 (名称/大小/修改时间/完整路径/SHA-256)。
+function showFileProps(kind, keys) {
+  const rows = [];
+  if (keys.length > 1) {
+    const ents = keys.map(k => (kind === "loc" ? libLocalEntry(k) : libSrvEntry(k))).filter(Boolean);
+    const total = ents.reduce((s, e) => s + (e.size || 0), 0);
+    rows.push(["已选", keys.length + " 个文件"]);
+    rows.push(["合计大小", fmtSize(total)]);
+    rows.push(["文件", ents.slice(0, 8).map(e => e.name).join("、") + (ents.length > 8 ? " …" : "")]);
+  } else {
+    const e = kind === "loc" ? libLocalEntry(keys[0]) : libSrvEntry(keys[0]);
+    if (!e) return;
+    rows.push(["名称", e.name]);
+    rows.push(["大小", fmtSize(e.size)]);
+    rows.push(["修改时间", e.mod_time || "—"]);
+    rows.push(["完整路径", e.local_path || e.path]);
+    const h = kind === "loc" ? libHistEntry(e) : null;
+    if (h && h.sha256) rows.push(["SHA-256", h.sha256]);
+    if (h && h.proto) rows.push(["来源", h.proto]);
+  }
+  const body = $("#prop-body");
+  if (!body) return;
+  body.innerHTML = rows.map(([k, v]) =>
+    '<div style="display:flex;gap:12px;padding:2px 0"><span style="color:var(--muted);width:78px;flex:none">' + esc(k) + '</span><span style="word-break:break-all">' + esc(v) + '</span></div>').join("");
+  $("#prop-dlg").hidden = false;
+}
+$("#prop-close").addEventListener("click", () => { $("#prop-dlg").hidden = true; });
+
+// buildLibCtxMenu: 文件库右键菜单项 (本地层 / 服务器层)。
+function buildLibCtxMenu(kind, keys) {
+  const items = [];
+  const one = keys.length === 1;
+  if (kind === "loc") {
+    const f0 = libLocalEntry(keys[0]) || { name: keys[0], local_path: keys[0], path: keys[0] };
+    const p0 = f0.local_path || f0.path;
+    if (one) {
+      items.push({ ico: "external", label: "打开", act: () => App.OpenPath(p0).catch(err => toast("打开失败: " + err)) });
+      items.push({ ico: "settings", label: "打开方式…", act: () => App.OpenWith(p0).catch(err => toast("打开方式失败: " + err)) });
+    }
+    items.push({
+      ico: "folder-open",
+      label: one ? "打开文件夹" : "打开文件夹 (共同上级)",
+      act: () => App.OpenDir(one ? parentDir(p0) : commonDir(keys)).catch(err => toast("打开文件夹失败: " + err)),
+    });
+    if (one) {
+      items.push({
+        ico: "file", label: "重命名",
+        act: () => {
+          const tr = document.querySelector('tr[data-lib-row="loc"][data-lib-key="' + CSS.escape(keys[0]) + '"]');
+          if (tr) startInlineRename(tr, keys[0], f0.name || "");
+        },
+      });
+    }
+    items.push({ sep: true });
+    items.push({ ico: "trash", label: one ? "删除" : "删除 (" + keys.length + ")", danger: true, act: () => deleteLocalFiles(keys) });
+    items.push({ ico: "alert", label: "属性", act: () => showFileProps(kind, keys) });
+    return items;
+  }
+  // 服务器层
+  const s0 = libSrvEntry(keys[0]) || {};
+  items.push({
+    ico: "download",
+    label: one ? "多源下载" : "多源下载 (" + keys.length + ")",
+    act: async () => {
+      try {
+        for (const k of keys) await App.BuildMultiSourceTask(k, saveDir, 8);
+        toast("任务已创建 · 多源并发下载");
+        showView("dl");
+        await pollTasks();
+      } catch (err) { toast("创建失败: " + err); }
+    },
+  });
+  if (s0.is_dir) {
+    items.push({ ico: "folder-open", label: "打开", act: () => refreshLibrary(s0.path) });
+  } else if (s0.downloaded && s0.local_path) {
+    items.push({ ico: "external", label: "打开", act: () => App.OpenPath(s0.local_path).catch(err => toast("打开失败: " + err)) });
+  } else {
+    items.push({ ico: "external", label: "打开", disabled: true, title: "尚未下载到本地" });
+  }
+  items.push({ sep: true });
+  items.push({ ico: "trash", label: one ? "删除" : "删除 (" + keys.length + ")", danger: true, act: () => deleteServerFiles(keys) });
+  return items;
+}
+
+// 文件库右键: 先按 Windows 语义选中该行, 再弹菜单。
+document.addEventListener("contextmenu", (e) => {
+  const tr = e.target.closest("tr[data-lib-row]");
+  if (!tr) return;
+  e.preventDefault();
+  const kind = tr.dataset.libRow;      // "loc" | "srv"
+  const key = tr.dataset.libKey;
+  const selSet = kind === "loc" ? locSel : srvSel;
+  if (!selSet.has(key)) {
+    selSet.clear();
+    selSet.add(key);
+    syncSelChecks();
+  }
+  showCtxMenuItems(e.clientX, e.clientY, buildLibCtxMenu(kind, Array.from(selSet)), () => { updateLibBatchUI(); });
+});
 
 // renderCrumbs: 目录面包屑 (下载根 / 子目录逐级)。
 function renderCrumbs(p) {
@@ -675,23 +867,28 @@ function buildCtxMenu(sel) {
   return items;
 }
 
-function showCtxMenu(x, y, sel) {
-  if (!sel.length) return;
+// showCtxMenuItems: 渲染并定位一个右键菜单 (items: {ico,label,act,danger,disabled,title,sep})。
+// after: 菜单项执行后的收尾回调 (默认刷新任务列表)。
+function showCtxMenuItems(x, y, items, after) {
   const m = $("#ctx-menu");
-  const acts = buildCtxMenu(sel);
-  m.innerHTML = acts.map((it, i) => it.sep
+  m.innerHTML = items.map((it, i) => it.sep
     ? '<div class="ctx-sep"></div>'
-    : `<button class="ctx-item${it.danger ? " danger" : ""}" data-i="${i}">${ico(it.ico)}${esc(it.label)}</button>`).join("");
+    : `<button class="ctx-item${it.danger ? " danger" : ""}" data-i="${i}"${it.disabled ? " disabled" : ""}${it.title ? ` title="${esc(it.title)}"` : ""}>${ico(it.ico)}${esc(it.label)}</button>`).join("");
   m.querySelectorAll(".ctx-item").forEach(btn => btn.addEventListener("click", () => {
-    const it = acts[+btn.dataset.i];
+    const it = items[+btn.dataset.i];
     hideCtxMenu();
-    if (it && it.act) { it.act(); pollTasks(); }
+    if (it && it.act && !it.disabled) { it.act(); (after || pollTasks)(); }
   }));
   m.hidden = false;
   // 贴边: 别溢出视口
   const r = m.getBoundingClientRect();
   m.style.left = Math.min(x, window.innerWidth - r.width - 8) + "px";
   m.style.top = Math.min(y, window.innerHeight - r.height - 8) + "px";
+}
+
+function showCtxMenu(x, y, sel) {
+  if (!sel.length) return;
+  showCtxMenuItems(x, y, buildCtxMenu(sel), pollTasks);
 }
 
 // 空态插图 (线稿: 下载箭头入托盘 + 氛围点)
@@ -1913,7 +2110,11 @@ document.body.addEventListener("click", async (e) => {
 // 任务卡片右键菜单 (v0.12)
 document.addEventListener("contextmenu", (e) => {
   const card = e.target.closest("#dl-list [data-open]");
-  if (!card) { hideCtxMenu(); return; }
+  if (!card) {
+    // 文件库行的右键菜单由自己的处理器接管 —— 别把刚弹出的菜单关掉
+    if (!e.target.closest("tr[data-lib-row]")) hideCtxMenu();
+    return;
+  }
   e.preventDefault();
   const id = card.dataset.open;
   if (!selectedIds.has(id)) { selectedIds.clear(); selectedIds.add(id); applyTaskSelection(); }

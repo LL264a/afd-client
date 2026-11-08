@@ -94,3 +94,93 @@ func TestV260_IsInternalStateFile(t *testing.T) {
 		}
 	}
 }
+
+// --- T4: RenameLocalFile --------------------------------------------------
+
+// TestV260_RenameLocalFile: 改名 + 断点状态跟随 + 各类校验拒绝。
+func TestV260_RenameLocalFile(t *testing.T) {
+	useTempConfig(t)
+	m, _ := NewManager()
+	dir := tmpDir(t)
+	if err := m.SetDownloadDir(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	old := filepath.Join(dir, "old.bin")
+	if err := os.WriteFile(old, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old+stateSuffix, []byte(`{"x":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// ① 改名成功, 断点状态跟着走
+	if err := m.RenameLocalFile(old, "new.bin"); err != nil {
+		t.Fatalf("改名失败: %v", err)
+	}
+	newPath := filepath.Join(dir, "new.bin")
+	if _, err := os.Stat(newPath); err != nil {
+		t.Fatalf("新文件不存在: %v", err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatal("旧文件仍在")
+	}
+	if _, err := os.Stat(newPath + stateSuffix); err != nil {
+		t.Fatalf("断点状态没跟着改名: %v", err)
+	}
+	if _, err := os.Stat(old + stateSuffix); !os.IsNotExist(err) {
+		t.Fatal("旧断点状态仍在")
+	}
+
+	// ② 越界路径 (下载目录之外) 拒绝
+	outside := filepath.Join(t.TempDir(), "outside.bin")
+	if err := os.WriteFile(outside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RenameLocalFile(outside, "hack.bin"); err == nil {
+		t.Fatal("越界路径应被拒绝")
+	}
+
+	// ③ 同名已存在报错
+	if err := os.WriteFile(filepath.Join(dir, "taken.bin"), []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RenameLocalFile(newPath, "taken.bin"); err == nil {
+		t.Fatal("同名已存在应报错")
+	}
+
+	// ④ 非法字符被过滤 (冒号/斜杠 → 下划线)
+	if err := m.RenameLocalFile(newPath, `a:b*c?.bin`); err != nil {
+		t.Fatalf("改名失败: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a_b_c_.bin")); err != nil {
+		t.Fatalf("非法字符未按预期过滤: %v", err)
+	}
+
+	// ⑤ 空名字 / 同名 / 与原名相同 均拒绝
+	cur := filepath.Join(dir, "a_b_c_.bin")
+	if err := m.RenameLocalFile(cur, "   "); err == nil {
+		t.Fatal("空名字应被拒绝")
+	}
+	if err := m.RenameLocalFile(cur, "."); err == nil {
+		t.Fatal("名字为 . 应被拒绝")
+	}
+	if err := m.RenameLocalFile(cur, "a_b_c_.bin"); err == nil {
+		t.Fatal("与原名相同应被拒绝")
+	}
+	// 被拒后文件仍在原地
+	if _, err := os.Stat(cur); err != nil {
+		t.Fatalf("校验失败不该动文件: %v", err)
+	}
+
+	// ⑥ 路径分隔符被过滤成下划线 —— 改名不得逃出下载目录
+	if err := m.RenameLocalFile(cur, "../escape.bin"); err != nil {
+		t.Fatalf("改名失败: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".._escape.bin")); err != nil {
+		t.Fatalf("路径分隔符未按预期过滤: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "escape.bin")); !os.IsNotExist(err) {
+		t.Fatal("改名逃出了下载目录")
+	}
+}
