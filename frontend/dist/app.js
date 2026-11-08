@@ -940,7 +940,7 @@ function extOf(u) {
 }
 
 function openBatch(prefill) {
-  if ($("#batch-scrape-zone")) $("#batch-scrape-zone").hidden = !!prefill;
+  if ($("#batch-scrape-zone")) $("#batch-scrape-zone").hidden = true; // 抓取是次级入口, 点链接才展开
   batchItems = []; batchFilter = null; batchProbeSeq++;
   $("#batch-title").textContent = prefill ? "检测到剪贴板链接" : "批量导入下载";
   $("#batch-urls").value = prefill ? prefill.join("\n") : "";
@@ -959,6 +959,16 @@ function updateBatchCount() {
   $("#batch-count").textContent = extractURLs($("#batch-urls").value).length + " 条";
 }
 $("#batch-urls").addEventListener("input", updateBatchCount);
+// v0.25.1: 粘贴后自动解析进勾选列表 (600ms 防抖, 用户不再需要找按钮)
+let batchAutoTimer = null;
+$("#batch-urls").addEventListener("input", () => {
+  clearTimeout(batchAutoTimer);
+  batchAutoTimer = setTimeout(() => {
+    if ($("#batch-list-zone").hidden && extractURLs($("#batch-urls").value).length > 0) {
+      batchParse();
+    }
+  }, 600);
+});
 
 // batchParse: textarea 文本 → 勾选列表 + 启动异步探测
 function batchParse() {
@@ -1077,9 +1087,15 @@ $("#btn-scrape").addEventListener("click", async () => {
     setTimeout(batchParse, 100);
   } catch (err) { $("#scrape-status").textContent = "抓取失败: " + err; }
 });
+$("#btn-scrape-open").addEventListener("click", () => {
+  $("#batch-scrape-zone").hidden = false;
+  $("#batch-input-zone").hidden = true;
+  $("#scrape-url").focus();
+});
 $("#btn-scrape-back").addEventListener("click", () => {
   $("#batch-scrape-zone").hidden = true;
   $("#batch-input-zone").hidden = false;
+  $("#batch-urls").focus();
 });
 $("#zip-dlg-close").addEventListener("click", () => { $("#zip-dlg").hidden = true; });
 $("#batch-ok").addEventListener("click", async () => {
