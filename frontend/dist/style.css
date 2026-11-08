@@ -255,6 +255,7 @@ svg.ic { width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-width
 
 /* ---- 筛选行 / pills ---- */
 .filterrow { display: flex; align-items: center; gap: var(--sp-3); margin-bottom: var(--sp-3); flex-wrap: wrap; }
+.filterrow .spacer { flex: 1; }
 /* 状态列 (IDM 词汇, v0.13.2) */
 .st { font-size: 11px; font-weight: 500; white-space: nowrap; }
 .st-done { color: var(--ok); }
@@ -306,6 +307,8 @@ svg.ic { width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-width
 .drow:hover { border-color: color-mix(in srgb, var(--brand) 45%, transparent); box-shadow: var(--shadow-hover); }
 .drow.sel { border-color: var(--brand); background: color-mix(in srgb, var(--brand) 8%, var(--surface)); }
 .drow .top { display: flex; align-items: center; gap: var(--sp-3); }
+/* 任务卡勾选框 (v0.26.1 批量选择): 与库表勾选框同款观感 */
+.drow .dl-chk { accent-color: var(--brand); width: 15px; height: 15px; cursor: pointer; flex: none; margin: 0; }
 .drow .fname { font-weight: 600; font-size: 13px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .drow .size { color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .proto {

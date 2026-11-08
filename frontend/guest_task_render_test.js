@@ -182,6 +182,19 @@ setTimeout(() => {
   check(row.includes('data-open="u1"'), "任务卡片带 data-open");
   check(appjs.includes('closest("#dl-list [data-open]")'), "app.js 有 data-open 点击处理器");
 
+  // --- 下载任务批量选择 (v0.26.1): 勾选框 + 全选 + 删除所选 + 框选 ---
+  check(row.includes('class="dl-chk"') && row.includes('data-id="u1"'), "任务卡带勾选框 (dl-chk)");
+  check(html.includes('id="dl-selall"') && html.includes('id="dl-delbatch"'), "下载页工具栏有全选框与删除所选按钮");
+  check(appjs.includes('id === "dl-selall"'), "app.js 接线下载页全选 (visibleTasks 范围)");
+  check(appjs.includes('$("#dl-delbatch")'), "app.js 接线删除所选 (确认后循环 RemoveTask)");
+  check(appjs.includes("updateDlBatchUI"), "app.js 有下载页批量按钮状态同步");
+  check(appjs.includes('attachRubberBand($("#dl-list")'), "下载任务列表挂了橡皮筋框选");
+  check(appjs.includes("dataset.libKey || dataset.open") || appjs.includes("dataset.libKey || tr.dataset.open"), "框选行键兼容任务卡 (data-open)");
+  check(appjs.includes('curView === "dl"'), "Ctrl+A 支持下载页 (全选可见任务)");
+  check(appjs.includes('closest("#dl-list .dl-chk")'), "点勾选框不触发打开详情");
+  check(appjs.includes("warnText"), "删除确认弹窗警告文案可按语义替换 (任务删除 ≠ 文件删除)");
+  check(/let\s+pollBusy\s*=/.test(appjs), "app.js 声明 pollBusy (漏声明则 pollTasks 抛错, 任务列表不刷新)");
+
   // --- 排队态 ---
   const queued = Object.assign({}, guestTask, { status: "queued" });
   const qrow = global.__taskRow(queued);

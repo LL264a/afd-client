@@ -78,6 +78,9 @@
             <button class="fpill" data-f="done" type="button">完成</button>
             <button class="fpill" data-f="error" type="button">失败</button>
           </div>
+          <span class="spacer"></span>
+          <label class="selall" title="全选当前可见任务 (配合筛选: 如「完成」筛选下全选 = 清已完成)"><input type="checkbox" id="dl-selall">全选</label>
+          <button class="btn danger" id="dl-delbatch" type="button" disabled title="移除所选任务 (已下载的文件保留)"><svg class="ic"><use href="#i-trash"/></svg>删除所选</button>
         <div class="card" id="speed-chart-card" style="padding:6px var(--sp-3) 2px">
           <canvas id="speed-chart" height="54" style="width:100%;display:block"></canvas>
         </div>
@@ -474,7 +477,7 @@
       <div class="dhead"><svg class="ic"><use href="#i-alert"/></svg>确认删除</div>
       <div class="dbody">
         <div id="del-msg" style="font-size:12.5px;line-height:1.8"></div>
-        <div class="closewarn" style="margin-top:12px">⚠ 此操作不可恢复 — 删除的是文件本体，不只是列表记录</div>
+        <div class="closewarn" id="del-warn" style="margin-top:12px">⚠ 此操作不可恢复 — 删除的是文件本体，不只是列表记录</div>
       </div>
       <div class="dfoot">
         <button class="btn" id="del-cancel" type="button">取消</button>

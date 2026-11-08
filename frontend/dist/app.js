@@ -635,7 +635,8 @@ document.body.addEventListener("dblclick", (e) => {
 // isSelected(key) → 是否已选; setSelected(key, on) → 写回选择集。
 function attachRubberBand(container, rowSelector, isSelected, setSelected) {
   if (!container || !container.addEventListener) return;
-  const keyOf = (tr) => (tr.dataset ? tr.dataset.libKey : "");
+  // 行键: 文件库行 = data-lib-key; 下载任务卡 (v0.26.1) = data-open (任务 id)
+  const keyOf = (tr) => (tr.dataset ? (tr.dataset.libKey || tr.dataset.open) : "") || "";
   const rowsOf = () => Array.from(container.querySelectorAll(rowSelector));
 
   let curX = 0, curY = 0, startX = 0, startY = 0;
@@ -699,14 +700,20 @@ function attachRubberBand(container, rowSelector, isSelected, setSelected) {
       }
       if (!anchorKey && tr) anchorKey = keyOf(tr);
     }
-    try { container.setPointerCapture(e.pointerId); } catch (err) { /* 老 WebView 不支持就算了 */ }
-    e.preventDefault();   // 顺带禁掉文字选中
+    // setPointerCapture / preventDefault 挪到 pointermove 确认拖拽之后:
+    // 此处就捕获会把后续 click 重定向到容器, 下载任务卡的"点击打开详情"
+    // 会失效 (文件库行没有点击动作所以一直没暴露) —— 纯点击路径必须零打扰
   });
 
   container.addEventListener("pointermove", (e) => {
     if (!active) return;
     curX = e.clientX; curY = e.clientY;
-    if (!moved && (Math.abs(curX - startX) > 3 || Math.abs(curY - startY) > 3)) moved = true;
+    if (!moved && (Math.abs(curX - startX) > 3 || Math.abs(curY - startY) > 3)) {
+      moved = true;
+      // 确认真拖拽 → 接管后续指针事件 (拖出容器也不丢), 并禁掉文字选中
+      try { container.setPointerCapture(e.pointerId); } catch (err) { /* 老 WebView 不支持就算了 */ }
+      e.preventDefault();
+    }
     if (!moved) return;
     box.style.display = "block";
     box.style.left = Math.min(startX, curX) + "px";
@@ -755,12 +762,28 @@ attachRubberBand($("#lib-local-tbl"), "tr[data-lib-key]",
   (k) => locSel.has(k), libSelWriter("loc"));
 attachRubberBand($("#lib-srv-tbl"), "tr[data-lib-key]",
   (k) => srvSel.has(k), libSelWriter("srv"));
+// 下载任务列表也挂一个 (v0.26.1) — 选择集就是 selectedIds, 与勾选框/Ctrl+点击同源
+attachRubberBand($("#dl-list"), ".drow",
+  (k) => selectedIds.has(k),
+  (k, on) => {
+    if (on) { selectedIds.add(k); selAnchor = k; } else selectedIds.delete(k);
+    applyTaskSelection();
+  });
 
 // Ctrl+A: 全选当前层 (输入框聚焦时让位给输入框自己的全选)。
 document.addEventListener("keydown", (e) => {
   if (!(e.ctrlKey || e.metaKey) || String(e.key).toLowerCase() !== "a") return;
   const t = e.target;
   if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+  // 下载页: 全选当前可见任务 (尊重筛选/搜索)
+  if (curView === "dl") {
+    e.preventDefault();
+    selectedIds.clear();
+    visibleTasks().forEach(x => selectedIds.add(x.id));
+    selAnchor = null;
+    applyTaskSelection();
+    return;
+  }
   if (curView !== "lib") return;
   const body = libFocusLayer === "loc" ? $("#lib-local-body") : $("#lib-body");
   if (!body || !body.querySelectorAll) return;
@@ -800,10 +823,12 @@ function renderCrumbs(p) {
 }
 
 // ---- 文件库批量勾选 + 删除 (两组独立, v0.14.6) ----
-// 确认弹窗 (服务器删除用): 提示连同集群所有节点一并删除
+// 确认弹窗 (服务器删除用): 提示连同集群所有节点一并删除。
+// warnText: 底部警告行文案 (可选; 默认 = 文件删除语义, 任务删除传自己的)。
 let delCb = null;
-function askDeleteConfirm(msg, cb) {
+function askDeleteConfirm(msg, cb, warnText) {
   $("#del-msg").textContent = msg;
+  $("#del-warn").textContent = warnText || "⚠ 此操作不可恢复 — 删除的是文件本体，不只是列表记录";
   delCb = cb;
   $("#del-dlg").hidden = false;
 }
@@ -813,6 +838,13 @@ $("#del-ok").addEventListener("click", () => { $("#del-dlg").hidden = true; cons
 // 勾选: 行复选框 / 全选框 (委托 change 事件)
 document.body.addEventListener("change", (e) => {
   const t = e.target;
+  // 下载任务卡勾选框 (v0.26.1): 与卡片点击/框选共用 selectedIds
+  if (t.classList && t.classList.contains("dl-chk")) {
+    if (t.checked) { selectedIds.add(t.dataset.id); selAnchor = t.dataset.id; }
+    else selectedIds.delete(t.dataset.id);
+    applyTaskSelection();
+    return;
+  }
   if (t.classList && t.classList.contains("loc-chk")) {
     if (t.checked) locSel.add(t.dataset.path); else locSel.delete(t.dataset.path);
     updateLibBatchUI();
@@ -839,6 +871,33 @@ document.body.addEventListener("change", (e) => {
     updateLibBatchUI();
     return;
   }
+  // 下载页全选 (v0.26.1): 只选当前可见的任务 (尊重筛选/搜索 ——
+  // 配合"完成"筛选 = 一键清已完成; "全部"筛选 = 全部删除)
+  if (t.id === "dl-selall") {
+    selectedIds.clear();
+    if (t.checked) visibleTasks().forEach(x => selectedIds.add(x.id));
+    selAnchor = null;
+    applyTaskSelection();
+    return;
+  }
+});
+
+// 下载页批量删除所选: 弹窗确认 (只移除任务记录, 磁盘文件保留 —— 与单个 ✕ 一致)
+$("#dl-delbatch").addEventListener("click", () => {
+  if (!selectedIds.size) return;
+  const ids = Array.from(selectedIds);
+  askDeleteConfirm(
+    `将移除所选的 ${ids.length} 个任务。` +
+    `只移除任务列表与断点记录，已下载到电脑上的文件会保留；下载中的任务会被停止。`,
+    async () => {
+      ids.forEach(id => App.RemoveTask(id));
+      selectedIds.clear();
+      selAnchor = null;
+      applyTaskSelection();
+      await pollTasks();
+      toast(`已移除 ${ids.length} 个任务 (文件保留)`);
+    },
+    "⚠ 此操作不可恢复 — 任务的下载进度/断点将丢失 (文件本体不受影响)");
 });
 
 // 本地批量删除: 即点即删 (管理本机文件, 无需弹窗)
@@ -1022,7 +1081,7 @@ function taskRow(d) {
       (d.status === "down" ? `<span>${d.conns} 连接 · 平均 ${(d.avg_speed || d.speed).toFixed(1)} MB/s</span>` : "")
     : `<span>${(d.sources || []).length || 1} 源 · ${d.status === "down" ? d.conns + " 连接 · 平均 " + (d.avg_speed || d.speed).toFixed(1) + " MB/s" : ""}</span>`;
   return `<div class="card drow" data-open="${d.id}">
-    <div class="top"><span class="proto">${esc(d.proto)}</span>
+    <div class="top"><input type="checkbox" class="dl-chk" data-id="${d.id}"${selectedIds.has(d.id) ? " checked" : ""} title="选中此任务 (可框选/全选后批量删除)"><span class="proto">${esc(d.proto)}</span>
     <span class="fname" title="${esc(d.name)}">${esc(d.name)}</span>
     <span class="size">${stat}</span>
     <div class="rowbtns">${orderBtns}${btns}<button class="ibtn" data-act="remove" data-id="${d.id}" title="移除">${ico("x")}</button></div></div>
@@ -1052,10 +1111,29 @@ function doneMark(d) {
 const selectedIds = new Set();
 let selAnchor = null; // Shift 范围选择的锚点
 
+// applyTaskSelection: 选中态的唯一同步点 —— 卡片高亮 + 勾选框 + 批量按钮。
+// (renderList 每 600ms 重建 DOM, 所以 taskRow 模板里也回显 checked;
+//  勾选框/框选/全选改的都只是 selectedIds, 落地全走这里。)
 function applyTaskSelection() {
   $$("#dl-list .drow").forEach(el => el.classList.toggle("sel", selectedIds.has(el.dataset.open)));
+  $$("#dl-list .dl-chk").forEach(c => { c.checked = selectedIds.has(c.dataset.id); });
+  updateDlBatchUI();
 }
 function clearTaskSelection() { selectedIds.clear(); selAnchor = null; applyTaskSelection(); }
+
+// updateDlBatchUI: 下载页「全选/删除所选」状态 (仿文件库 updateLibBatchUI)。
+function updateDlBatchUI() {
+  const btn = $("#dl-delbatch"), sa = $("#dl-selall");
+  if (btn) {
+    btn.disabled = selectedIds.size === 0;
+    btn.textContent = "删除所选" + (selectedIds.size ? " (" + selectedIds.size + ")" : "");
+  }
+  if (sa) {
+    const n = visibleTasks().length;
+    sa.checked = n > 0 && selectedIds.size >= n;
+    sa.indeterminate = selectedIds.size > 0 && selectedIds.size < n;
+  }
+}
 
 function hideCtxMenu() { const m = $("#ctx-menu"); if (m) m.hidden = true; }
 document.addEventListener("click", (e) => { if (!e.target.closest("#ctx-menu")) hideCtxMenu(); });
@@ -1132,7 +1210,7 @@ function renderList() {
   } else if (!shown.length) {
     el.innerHTML = '<div class="card empty">没有符合筛选条件的任务</div>';
   } else { el.innerHTML = shown.map(taskRow).join(""); }
-  $$("#dl-list .drow").forEach(el => el.classList.toggle("sel", selectedIds.has(el.dataset.open)));
+  applyTaskSelection(); // 选中态同步 (.sel 高亮 + 勾选框 + 批量按钮)
   $("#nav-dl-cnt").textContent = tasks.filter(t => t.status !== "done").length;
   updateSchedBadge();
   if (App.Queues) App.Queues().then(qs => { schedQueuesCache = qs || []; }).catch(() => {}); // (stub 测试无此绑定)
@@ -1710,9 +1788,8 @@ $("#btn-pauseall").addEventListener("click", async () => {
 });
 $("#btn-resumeall").addEventListener("click", async () => {
   App.ResumeAllTasks();
-  toast("已恢复全部暂停/失败的任务");
   await pollTasks();
-  toast("已暂停全部任务");
+  toast("已恢复全部暂停/失败的任务");
 });
 
 // ---- 集群页 (v0.14): 服务器卡片 + 集群统计 + 节点状态 ----
@@ -2318,6 +2395,8 @@ document.body.addEventListener("click", async (e) => {
     }
     return; // 别把点击按钮也当成打开详情
   }
+  // 勾选框自己吃掉点击 (change 事件处理选中), 别当成"打开详情"
+  if (e.target.closest("#dl-list .dl-chk")) return;
   // 任务卡片: 普通 = 详情; Ctrl/⌘ = 加入多选; Shift = 范围多选 (v0.12)
   const open = e.target.closest("#dl-list [data-open]");
   if (open) {
