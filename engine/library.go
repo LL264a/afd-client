@@ -368,6 +368,32 @@ func (m *Manager) DeleteLocalFile(full string) error {
 	return nil
 }
 
+// SourcesFromURLs: 由历史记录的源地址重建多源列表 (凭据在引擎侧补回)。
+//
+// 历史只存"去凭证"的源地址 (安全 —— 历史文件会落到用户磁盘上), 但 AFD 源的
+// 鉴权在 cookie/token 上, 拿历史地址直接重下必然 401。这里按地址前缀匹配
+// 已登录服务器, 把会话补回去; 匹配不上 (直链源) 就按普通直链处理。
+func (m *Manager) SourcesFromURLs(urls []string) []Source {
+	servers := m.loggedServers()
+	var out []Source
+	for _, raw := range urls {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			continue
+		}
+		s := Source{URL: u, Label: "外部", Kind: "url"}
+		for _, srv := range servers {
+			if strings.HasPrefix(u, strings.TrimRight(srv.URL, "/")+"/") {
+				s.Cookie, s.Token, s.Kind = srv.Cookie, srv.Token, "afd"
+				s.Label = serverLabel(srv.URL)
+				break
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
 // RenameLocalFile: 重命名本地文件 (文件库右键「重命名」)。
 //
 // 校验链: 目标必须在下载目录内 (仿 DeleteLocalFile 的 Rel 校验) → 名字走

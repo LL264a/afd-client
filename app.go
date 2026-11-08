@@ -316,6 +316,19 @@ func (a *App) RenameLocalFile(path, newName string) error {
 	return a.manager.RenameLocalFile(path, newName)
 }
 
+// RebuildDownload: 由历史记录的源地址重建一个多源下载任务 (文件库右键「重新下载」)。
+//
+// 历史里存的是"去凭证"的源地址, 直接拿去下 AFD 源会 401 —— 凭据由引擎在
+// 这里按地址匹配已登录服务器补回 (前端永远不碰 cookie)。
+// 目标目录 = 原文件所在目录, 重名由 auto-rename 策略自动让开 (x (1).ext)。
+func (a *App) RebuildDownload(name string, urls []string, outDir string, conns int) (string, error) {
+	sources := a.manager.SourcesFromURLs(urls)
+	if len(sources) == 0 {
+		return "", errors.New("没有可用的下载地址")
+	}
+	return a.manager.StartMultiTask(name, sources, outDir, conns)
+}
+
 // OpenWith: 用系统「打开方式」对话框选程序打开文件 (Windows OpenWith)。
 //
 // 无公开 Win32 API 能直接开这个对话框 —— 走 shell32 的 OpenAs_RunDLL。

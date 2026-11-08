@@ -512,6 +512,23 @@ function buildLibCtxMenu(kind, keys) {
         },
       });
     }
+    // 重新下载: 用历史记录里的源地址重建任务 (没下过的文件没有源 → 置灰)
+    const h0 = libHistEntry(f0);
+    const srcs = (h0 && h0.source_urls) || [];
+    items.push({
+      ico: "refresh",
+      label: "重新下载",
+      disabled: !srcs.length,
+      title: srcs.length ? "按原来的下载地址重新下载 (" + srcs.length + " 个源)" : "没有下载来源记录, 无法重新下载",
+      act: async () => {
+        try {
+          await App.RebuildDownload(f0.name || "", srcs, parentDir(p0), 8);
+          toast("已重新加入下载队列");
+          showView("dl");
+          await pollTasks();
+        } catch (err) { toast("重新下载失败: " + err); }
+      },
+    });
     items.push({ sep: true });
     items.push({ ico: "trash", label: one ? "删除" : "删除 (" + keys.length + ")", danger: true, act: () => deleteLocalFiles(keys) });
     items.push({ ico: "alert", label: "属性", act: () => showFileProps(kind, keys) });
@@ -519,9 +536,11 @@ function buildLibCtxMenu(kind, keys) {
   }
   // 服务器层
   const s0 = libSrvEntry(keys[0]) || {};
+  // 已下载过的条目 → 文案叫「重新下载」(走同一套多源任务, 但语义是重下)
+  const dlLabel = s0.downloaded ? "重新下载" : "多源下载";
   items.push({
     ico: "download",
-    label: one ? "多源下载" : "多源下载 (" + keys.length + ")",
+    label: one ? dlLabel : dlLabel + " (" + keys.length + ")",
     act: async () => {
       try {
         for (const k of keys) await App.BuildMultiSourceTask(k, saveDir, 8);

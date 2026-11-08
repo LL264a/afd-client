@@ -95,6 +95,36 @@ func TestV260_IsInternalStateFile(t *testing.T) {
 	}
 }
 
+// --- T5: 重新下载的数据通路 -----------------------------------------------
+
+// TestV260_SourcesFromURLs: 历史源地址重建多源时, 已登录服务器的会话要补回来
+// (历史只存去凭证地址, 不补 = AFD 源重下必然 401)。
+func TestV260_SourcesFromURLs(t *testing.T) {
+	useTempConfig(t)
+	m, _ := NewManager()
+	m.mu.Lock()
+	m.conf.Servers = []Server{{URL: "https://afd.example.com", Cookie: "afd_session=s", Token: "t"}}
+	m.mu.Unlock()
+
+	srcs := m.SourcesFromURLs([]string{
+		"https://afd.example.com/api/files/download?name=a.bin",
+		"http://mirror.example.com/a.bin",
+		"   ",
+	})
+	if len(srcs) != 2 {
+		t.Fatalf("源数 %d, 期望 2 (空串应被丢弃)", len(srcs))
+	}
+	if srcs[0].Kind != "afd" || srcs[0].Cookie != "afd_session=s" || srcs[0].Token != "t" {
+		t.Fatalf("AFD 源未补回会话: %+v", srcs[0])
+	}
+	if srcs[0].Label != "afd.example.com" {
+		t.Fatalf("AFD 源展示名不对: %+v", srcs[0])
+	}
+	if srcs[1].Kind != "url" || srcs[1].Cookie != "" || srcs[1].Token != "" {
+		t.Fatalf("直链源不该带会话: %+v", srcs[1])
+	}
+}
+
 // --- T4: RenameLocalFile --------------------------------------------------
 
 // TestV260_RenameLocalFile: 改名 + 断点状态跟随 + 各类校验拒绝。

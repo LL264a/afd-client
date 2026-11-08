@@ -324,6 +324,13 @@ setTimeout(() => {
     check(html.includes('id="prop-dlg"') && html.includes('id="prop-body"'), "有属性弹窗容器");
     check(appjs.includes("showFileProps"), "app.js 有属性弹窗渲染");
 
+    // --- 重新下载 (v0.26.0 T5) ---
+    check(appjs.includes("RebuildDownload"), "app.js 接线重新下载 (App.RebuildDownload)");
+    check(appjs.includes("source_urls"), "重新下载的源地址来自历史记录");
+    check(appjs.includes("没有下载来源记录"), "没有源地址时菜单项置灰并说明原因");
+    check(appjs.includes("重新下载"), "右键菜单有「重新下载」项");
+    check(appjs.includes("BuildMultiSourceTask"), "服务器层的重新下载走多源任务 (BuildMultiSourceTask)");
+
     // --- 进度条同序同色 (v0.8.2 修的错位) + 按实际供数节点记账 (v0.8.4) ---
     // v0.8.4 起 per_node (实际供数节点, 引擎按 Label 字母序稳定输出) 是
     // 字节账的权威口径; health (配置源) 只按 label 匹配补健康徽标。
