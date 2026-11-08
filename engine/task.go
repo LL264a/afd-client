@@ -141,6 +141,15 @@ type task struct {
 	// queue v0.23.0 (t.mu 保护): 任务所在队列 (main = 默认主队列)。
 	queue string
 
+	// HLS (v0.24.0, t.mu 保护): m3u8 任务的分段与按序写入状态。
+	// hls 段复用 chunks 记账 (chunks[i] 对应段 i, start=段索引);
+	// done 在**写入时**置位 (乱序下载窗口内崩溃 → 恢复重下未写段, 幂等)。
+	hls       []hlsSegment
+	hlsBuf    map[int][]byte // 下载完待按序写入的段 (窗口内)
+	hlsSeq    int            // 下一个待写入段
+	hlsDone   int64          // 已写入字节数
+	hlsCond   *sync.Cond     // 唤醒写入者 (与 t.mu 关联)
+
 	// startAt v0.20.0 (t.mu 保护): 定时开始时刻。未来 = scheduled 状态,
 	// 巡回到点自动启动; 手动「继续」= 立即开始 (清零)。
 	startAt time.Time
@@ -1135,4 +1144,147 @@ func loadState(outPath string) engineState {
 		return engineState{}
 	}
 	return loaded
+}
+
+// ---- HLS 下载 (v0.24.0) ------------------------------------------------
+
+// buildHLSChunks: 段 i → chunks[i] (start/end 存段索引, 字节偏移无意义)。
+func buildHLSChunks(n int) []chunk {
+	c := make([]chunk, n)
+	for i := range c {
+		c[i] = chunk{start: int64(i), end: int64(i)}
+	}
+	return c
+}
+
+// hlsWorker: HLS 分段抓取循环 (并发下载, 交给按序写入者记账)。
+func (t *task) hlsWorker(m *Manager, cl *Client, gen int) {
+	for {
+		if t.stale(gen) {
+			return
+		}
+		idx, allDone := t.claimChunk()
+		if allDone {
+			return // 写入者收尾 (cleanup/hash/history 在 launch 收尾统一走)
+		}
+		if idx < 0 {
+			select {
+			case <-t.ctx.Done():
+				return
+			case <-time.After(150 * time.Millisecond):
+			}
+			continue
+		}
+		t.mu.Lock()
+		seg := t.hls[idx]
+		t.mu.Unlock()
+		amScout := t.awaitRecon()
+		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout)
+		data, err := cl.fetchHLSSegment(ctx, seg, int64(idx))
+		cancel()
+		t.endRecon(amScout, err == nil)
+		if err != nil {
+			t.mu.Lock()
+			t.errStr = fmt.Sprintf("HLS 段 %d 下载失败: %v", idx, errText(err))
+			t.chunks[idx].busy = false
+			t.mu.Unlock()
+			t.saveState()
+			t.scheduleAutoRetry(m.AutoRetryMax())
+			return
+		}
+		t.mu.Lock()
+		if t.hlsBuf == nil {
+			t.hlsBuf = map[int][]byte{}
+		}
+		t.hlsBuf[idx] = data
+		t.chunks[idx].busy = false
+		if t.hlsCond != nil {
+			t.hlsCond.Broadcast()
+		}
+		t.mu.Unlock()
+	}
+}
+
+// hlsWriterLoop: 单写入者 —— 严格按序落盘 (TS 拼接), 写入时置 done。
+// 乱序窗口内的段在崩溃时丢失记账, 恢复重下 (幂等, 文件覆盖写同内容)。
+func (t *task) hlsWriterLoop(m *Manager, cl *Client, gen int) {
+	t.mu.Lock()
+	if t.hlsCond == nil {
+		t.hlsCond = sync.NewCond(&t.mu)
+	}
+	total := len(t.hls)
+	t.mu.Unlock()
+	for {
+		if t.stale(gen) {
+			return
+		}
+		t.mu.Lock()
+		for t.hlsSeq < total && t.hlsBuf[t.hlsSeq] == nil && !t.removed {
+			t.hlsCond.Wait()
+		}
+		if t.removed || t.hlsSeq >= total {
+			t.mu.Unlock()
+			return
+		}
+		data := t.hlsBuf[t.hlsSeq]
+		delete(t.hlsBuf, t.hlsSeq)
+		seq := t.hlsSeq
+		t.mu.Unlock()
+
+		f, err := t.hlsFile()
+		if err != nil {
+			t.mu.Lock()
+			t.errStr = fmt.Sprintf("HLS 写盘失败: %v", err)
+			t.mu.Unlock()
+			t.scheduleAutoRetry(m.AutoRetryMax())
+			return
+		}
+		if _, werr := f.WriteAt(data, t.hlsWrittenBytes()); werr != nil {
+			t.mu.Lock()
+			t.errStr = fmt.Sprintf("HLS 写盘失败: %v", werr)
+			t.mu.Unlock()
+			t.scheduleAutoRetry(m.AutoRetryMax())
+			return
+		}
+		t.mu.Lock()
+		t.hlsSeq++
+		t.hlsDone += int64(len(data))
+		if seq < len(t.chunks) {
+			t.chunks[seq].done = true
+			t.chunks[seq].by = "HLS"
+		}
+		t.doneBytes.Store(t.hlsDone)
+		t.mu.Unlock()
+		t.saveStateDebounced()
+		if t.hlsSeq >= total {
+			return // 全部写完 → worker 的 claimChunk allDone 走统一收尾
+		}
+	}
+}
+
+// hlsFile / hlsWrittenBytes: 落盘句柄 (复用 f) 与写入游标。
+func (t *task) hlsFile() (*os.File, error) {
+	t.mu.Lock()
+	f := t.f
+	if f == nil {
+		if err := os.MkdirAll(filepath.Dir(t.outPath), 0o755); err != nil {
+			t.mu.Unlock()
+			return nil, err
+		}
+		var oerr error
+		f, oerr = os.OpenFile(t.outPath, os.O_CREATE|os.O_RDWR, 0o644)
+		if oerr != nil {
+			t.mu.Unlock()
+			return nil, oerr
+		}
+		t.f = f
+	}
+	t.mu.Unlock()
+	return f, nil
+}
+
+func (t *task) hlsWrittenBytes() int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.hlsDone
 }

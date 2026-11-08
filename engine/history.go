@@ -154,6 +154,9 @@ func (t *task) protoLabelLocked() string {
 	if stream {
 		return "单流下载"
 	}
+	if len(t.hls) > 0 {
+		return "HLS 下载" // v0.24.0
+	}
 	if hasAfd {
 		if n > 1 {
 			return "多源下载"

@@ -982,12 +982,16 @@ func (t *task) status() string {
 		return "queued"
 	}
 	var done int64
+	allDone := len(t.chunks) > 0
 	for i := range t.chunks {
 		if t.chunks[i].done {
 			done += t.chunks[i].end - t.chunks[i].start + 1
+		} else {
+			allDone = false
 		}
 	}
-	if t.size > 0 && done >= t.size {
+	// v0.24.0: HLS 任务 size 未知 (按段计) —— 全段写入即完成
+	if (t.size > 0 && done >= t.size) || (len(t.hls) > 0 && allDone) {
 		return "done"
 	}
 	if t.paused {
@@ -1026,7 +1030,18 @@ func (t *task) launch(m *Manager) {
 				t.streamWorker(m, cl, gen)
 				return
 			}
+			if len(t.hls) > 0 {
+				t.hlsWorker(m, cl, gen)
+				return
+			}
 			t.worker(m, cl, gen)
+		}()
+	}
+	if len(t.hls) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			t.hlsWriterLoop(m, cl, gen) // v0.24.0: HLS 按序写入者
 		}()
 	}
 	go func() {
@@ -1334,7 +1349,7 @@ func (m *Manager) requestStart(t *task) {
 // createTask: 登记任务并启动。policy: 冲突策略 ("" = 设置默认)。
 // expectSHA: 预期指纹 (空 = 无比对; 多源 AFD 任务从 /api/files/sha256 拉取)。
 // startAt: 定时开始 (v0.20.0; 零值 = 立即, 未来时刻 = scheduled 状态等巡回)。
-func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy, expectSHA string, startAt time.Time) (string, error) {
+func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy, expectSHA string, startAt time.Time, hls []hlsSegment) (string, error) {
 	if conns < 1 {
 		conns = 1
 	}
@@ -1384,6 +1399,11 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 	t.chunkSize = chunkSize
 	t.expectSHA256 = expectSHA // v0.16.0: 预期指纹 (完成时自动比对 ✓/✗)
 	t.startAt = startAt           // v0.20.0: 定时开始
+	if len(hls) > 0 {
+		t.hls = hls
+		t.chunks = buildHLSChunks(len(hls)) // 段 i → chunks[i] (覆盖 buildChunks 的占位)
+		t.size = 0                          // HLS 总大小未知 (按段计)
+	}
 	// 302 调度目标 → 集群节点显示名 (per_node 里显示 "HK200" 而非裸域名)。
 	// 失败 (旧面板/网络抖动) 就是 nil, 按原始 host 显示, 不挡下载。
 	for _, s := range sources {
@@ -1545,7 +1565,7 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 	// 跳过 (旧面板无此端点 / 大文件未缓存 404), 行为同旧版, 绝不挡下载。
 	// 同名文件多源 = 集群同步出的同一份内容, 任一 AFD 源问一次即可。
 	expectSHA := m.fetchExpectSHA(relPath, finalSources)
-	return m.createTask(name, relPath, finalSources, outDir, conns, size, stream, policy, expectSHA, startAt)
+	return m.createTask(name, relPath, finalSources, outDir, conns, size, stream, policy, expectSHA, startAt, nil)
 }
 
 // fetchExpectSHA: 按 relPath 向首个 AFD 源所属面板查文件指纹。
@@ -2016,6 +2036,9 @@ func (m *Manager) States() []TaskView {
 // StartURLAsAdvanced v0.20.0: 直链任务的完整形态 —— 站点认证请求头
 // (每行 "Key: Value") + 定时开始 ("2006-01-02 15:04" 本地时区, 空 = 立即)。
 func (m *Manager) StartURLAsAdvanced(rawURL, name, outDir string, conns int, policy, headersText, startAtLocal string) (string, error) {
+	if isHLSURL(rawURL) {
+		return m.StartHLS(rawURL, name, outDir, conns, policy) // v0.24.0: m3u8 自动走 HLS 引擎
+	}
 	headers := parseHeaderLines(headersText)
 	var startAt time.Time
 	if s := strings.TrimSpace(startAtLocal); s != "" {
@@ -2030,8 +2053,11 @@ func (m *Manager) StartURLAsAdvanced(rawURL, name, outDir string, conns int, pol
 		startAt = parsed
 	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", errors.New("仅支持 http(s):// 链接")
+	if err != nil {
+		return "", errors.New("链接无法解析")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "ftp" {
+		return "", errors.New("仅支持 http(s)/ftp 链接")
 	}
 	raw := strings.TrimSpace(name)
 	if raw == "" || raw == "." || raw == "/" {
@@ -2041,7 +2067,11 @@ func (m *Manager) StartURLAsAdvanced(rawURL, name, outDir string, conns int, pol
 	if name == "" || name == "." || name == ".." {
 		name = "download.bin"
 	}
-	return m.startMulti("", name, []Source{{URL: rawURL, Label: u.Host, Kind: "url"}}, outDir, conns, policy, headers, startAt)
+	kind := "url"
+	if u.Scheme == "ftp" {
+		kind = "ftp" // v0.24.0: FTP 源 (探测走 SIZE, 下载走单流)
+	}
+	return m.startMulti("", name, []Source{{URL: rawURL, Label: u.Host, Kind: kind}}, outDir, conns, policy, headers, startAt)
 }
 
 // ---- v0.23.0 多队列 / 站点库 / 分类 / 重试可配 ------------------------
@@ -2386,4 +2416,32 @@ func (m *Manager) SetAutoRetryMax(n int) error {
 	m.conf.AutoRetryMax = n
 	m.mu.Unlock()
 	return m.conf.save()
+}
+
+// StartHLS v0.24.0: m3u8 任务入口 —— 解析播放列表 (多码率自动选最高),
+// 每段一个并发单元按序拼接; 不支持 live 流。
+func (m *Manager) StartHLS(rawURL, name, outDir string, conns int, policy string) (string, error) {
+	u := strings.TrimSpace(rawURL)
+	cl := m.cl
+	pl, err := cl.fetchHLSPlaylist(u)
+	if err != nil {
+		return "", fmt.Errorf("HLS 解析失败: %w", err)
+	}
+	if name == "" {
+		name = hlsNameFrom(u)
+	}
+	return m.createTask(name, "", []Source{{URL: u, Label: sourceHostOf(u), Kind: "url"}}, outDir, conns, 0, false, policy, "", time.Time{}, pl.Segments)
+}
+
+// hlsNameFrom: 从 URL/主列表推断输出名 (.ts 容器)。
+func hlsNameFrom(u string) string {
+	base := filepath.Base(u)
+	if i := strings.IndexAny(base, "?#"); i >= 0 {
+		base = base[:i]
+	}
+	base = strings.TrimSuffix(base, ".m3u8")
+	if base == "" || base == "." || base == "/" {
+		base = "stream"
+	}
+	return sanitizeFileName(base) + ".ts"
 }

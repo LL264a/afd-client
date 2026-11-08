@@ -1501,6 +1501,23 @@ function bindV23Settings() {
     $("#btn-tasks-export").addEventListener("click", async () => {
       try { const p = await App.ExportTasksDialog(); if (p) toast("已导出: " + p); } catch (e) { toast("导出失败: " + e); }
     });
+    const ub = $("#btn-update-check");
+    if (ub && !ub.dataset.bound) {
+      ub.dataset.bound = "1";
+      ub.addEventListener("click", async () => {
+        const info = $("#update-info");
+        info.textContent = "检查中…";
+        try {
+          const r = await App.CheckUpdate();
+          if (!r.has_update) { info.textContent = "已是最新版本 (" + r.current + ")"; return; }
+          info.textContent = "发现新版 " + r.latest + " — 下载中…";
+          const p = await App.DownloadUpdate(r.asset_url);
+          info.textContent = "已下载到 " + p + " — 关闭客户端后把它改名为 afd-client.exe 即完成更新";
+          toast("更新已下载, 关闭客户端后替换");
+        } catch (e) { info.textContent = "检查失败: " + e; }
+      });
+    }
+
     $("#btn-tasks-import").addEventListener("click", async () => {
       try { const n = await App.ImportTasksDialog(); if (n > 0) { toast("已导入 " + n + " 个任务 (暂停态, 点继续开始)"); pollTasks(); } } catch (e) { toast("导入失败: " + e); }
     });

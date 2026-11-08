@@ -495,6 +495,14 @@ func contentDispositionName(h string) string {
 //	   有的服务器只对 GET 支持 Range, 只看 HEAD 会误判成"不支持分段";
 //	③ 都不行 → 纯 HEAD 兜底。
 func (c *Client) probeSource(ctx context.Context, s Source) (probeResult, error) {
+	// v0.24.0: FTP 源 — SIZE 探测 (REST 支持断点, rangeOK 视为真)
+	if s.Kind == "ftp" || strings.HasPrefix(s.URL, "ftp://") {
+		sz, ferr := ftpSize(s.URL)
+		if ferr != nil {
+			return probeResult{}, ferr
+		}
+		return probeResult{size: sz, rangeOK: true}, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
@@ -747,6 +755,18 @@ func (c *Client) maybeSideProbe(loc string, blocked map[string]bool) {
 // 写坏文件 —— 这种情况返回 errRangeUnsupported, 由上层改走单流。
 // pinHost 非空 = 锁定入口节点 (见 redirectClient)。
 func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pinHost string, blocked map[string]bool) ([]byte, string, error) {
+	// v0.24.0: FTP 源 — REST 偏移 + RETR (服务端断点)
+	if s.Kind == "ftp" || strings.HasPrefix(s.URL, "ftp://") {
+		want := end - start + 1
+		data, ferr := ftpFetchRange(s.URL, start, want)
+		if ferr != nil {
+			return nil, "", ferr
+		}
+		if int64(len(data)) < want {
+			return nil, "", fmt.Errorf("%w: 短读 %d/%d", errShortRead, len(data), want)
+		}
+		return data, sourceHostOf(s.URL), nil
+	}
 	// v0.16.0 卡死看门狗: 请求挂在可取消的 wctx 上, socket 零字节推进超过
 	// stallTimeout 即 cancel —— 旧版这种"活死"连接要挂满 chunkTimeout 15 分钟。
 	wctx, wcancel := context.WithCancel(ctx)
@@ -855,6 +875,11 @@ func isTransferError(err error) bool {
 // 逐块写盘 + 回调进度; 服务器不支持 Range 就没有断点续传 —— 中途断了
 // 只能从头再来。
 func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProgress func(int64), pinHost string, blocked map[string]bool) (int64, string, error) {
+	// v0.24.0: FTP 源分派 (单流, REST 支持服务端断点)
+	if strings.HasPrefix(s.URL, "ftp://") {
+		n, ferr := ftpStream(s.URL, w, onProgress)
+		return n, "", ferr
+	}
 	// v0.16.0 卡死看门狗 (同 fetchRange)。
 	wctx, wcancel := context.WithCancel(ctx)
 	defer wcancel()

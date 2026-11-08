@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.23.0"
+const appVersion = "v0.24.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -443,3 +443,18 @@ func (a *App) ImportTasksDialog() (int, error) {
 	}
 	return a.manager.ImportTasksFrom(path)
 }
+
+func init() { engine.CurrentVersion = func() string { return appVersion } }
+
+// ---- v0.24.0 暴露 ----
+
+// StartHLS: m3u8 任务 (新建对话框识别 .m3u8 自动走)。
+func (a *App) StartHLS(rawURL, name, outDir string, conns int, policy string) (string, error) {
+	return a.manager.StartHLS(rawURL, name, outDir, conns, policy)
+}
+
+// CheckUpdate: 检查 gitea 最新 release。
+func (a *App) CheckUpdate() (*engine.UpdateInfo, error) { return engine.CheckUpdate() }
+
+// DownloadUpdate: 下载新版 exe 到程序目录 (.new)。
+func (a *App) DownloadUpdate(assetURL string) (string, error) { return engine.DownloadUpdate(assetURL) }

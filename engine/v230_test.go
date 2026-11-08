@@ -189,9 +189,23 @@ func TestV230_RetryMax(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Resume(id)
-	st2 := waitStatus(t, m, id, "error")
-	if st2.RetryIn <= 0 {
-		t.Fatal("重试开后失败应重新排程")
+	// 轮询窗口内见过任意一次 retry_in>0 即可 (耗尽前的多次 error 状态并存,
+	// 采样可能恰落在最终耗尽的 error 上)
+	deadline2 := time.Now().Add(5 * time.Second)
+	sawSched := false
+	for time.Now().Before(deadline2) {
+		for _, s := range m.States() {
+			if s.ID == id && s.Status == "error" && s.RetryIn > 0 {
+				sawSched = true
+			}
+		}
+		if sawSched {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !sawSched {
+		t.Fatal("重试开后失败应重新排程 (窗口内未见 retry_in>0)")
 	}
 }
 
