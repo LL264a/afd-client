@@ -1224,6 +1224,11 @@ function renderList() {
   const sp = tasks.filter(t => t.status === "down").reduce((a, t) => a + t.speed, 0);
   $("#gs-text").textContent = sp.toFixed(1) + " MB/s";
   $("#global-speed").classList.toggle("live", sp > 0);
+  // 筛选行的速度显示 (v0.26.1: 速度曲线 canvas 改纯文本)
+  const sn = $("#speed-now-text");
+  if (sn) sn.textContent = sp.toFixed(1) + " MB/s";
+  const snPill = $("#speed-now");
+  if (snPill) snPill.classList.toggle("live", sp > 0);
 }
 
 // ---- 任务详情 ----
@@ -2293,36 +2298,8 @@ $("#lib-refresh").addEventListener("click", () => refreshLibrary(libPath));
 
 // ---- 轮询 ----
 let lastStatus = {}; // 任务状态快照 → 用于"下载完成"提示
-// v0.23.0: 失败通知去重 + 全局速度曲线
+// v0.23.0: 失败通知去重 (速度曲线已于 v0.26.1 改为纯文本速度显示)
 const errorNotified = new Set();
-const speedHist = [];
-function drawSpeedChart() {
-  const cv = $("#speed-chart");
-  if (!cv || !cv.getContext || $("#view-dl").hidden) return; // getContext 缺失 = 非浏览器环境 (stub 测试)
-  const dpr = window.devicePixelRatio || 1;
-  const W = cv.clientWidth || 600, H = 54;
-  if (cv.width !== W * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
-  const g = cv.getContext("2d");
-  g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  g.clearRect(0, 0, W, H);
-  const peak = Math.max(1, ...speedHist);
-  g.strokeStyle = "rgba(128,140,160,.25)"; g.lineWidth = 1;
-  g.beginPath(); g.moveTo(0, H - 8); g.lineTo(W, H - 8); g.stroke();
-  const n = speedHist.length;
-  if (n >= 2) {
-    g.strokeStyle = "#5b8cff"; g.lineWidth = 1.6; g.beginPath();
-    for (let i = 0; i < n; i++) {
-      const x = W - (n - 1 - i) * (W / 239);
-      const y = (H - 10) - (speedHist[i] / peak) * (H - 16);
-      i === 0 ? g.moveTo(x, y) : g.lineTo(x, y);
-    }
-    g.stroke();
-    g.lineTo(W, H - 8); g.lineTo(W - (n - 1) * (W / 239), H - 8); g.closePath();
-    g.fillStyle = "rgba(91,140,255,.12)"; g.fill();
-  }
-  g.fillStyle = "rgba(140,150,168,.9)"; g.font = "10px Segoe UI";
-  g.fillText("峰值 " + peak.toFixed(1) + " MB/s", 4, 11);
-}
 async function pollTasks() {
   if (pollBusy) return;
   pollBusy = true;
@@ -2347,11 +2324,6 @@ async function pollTasks() {
     }
     if (t.status !== "error") errorNotified.delete(t.id);
   }
-  // v0.23.0 全局速度曲线采样
-  const spd = tasks.filter(t => t.status === "down").reduce((a, t) => a + (t.speed || 0), 0);
-  speedHist.push(spd);
-  if (speedHist.length > 240) speedHist.shift();
-  drawSpeedChart();
   pollBusy = false;
 }
 

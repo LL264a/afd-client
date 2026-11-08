@@ -380,6 +380,13 @@ setTimeout(() => {
     // --- 任务轮询互斥标志 (v0.23.0 误删声明 → 任务列表永不刷新) ---
     check(/let\s+pollBusy\s*=/.test(appjs), "app.js 声明 pollBusy (漏声明则 pollTasks 抛错, 任务列表不刷新)");
 
+    // --- 速度显示纯文本化 (v0.26.1) ---
+    check(html.includes('id="speed-now"') && html.includes('id="speed-now-text"'), "筛选行有纯文本速度显示 (#speed-now)");
+    check(!html.includes("speed-chart") && !html.includes("speed-chart-card"), "速度曲线 canvas 已移除");
+    check(!appjs.includes("drawSpeedChart") && !appjs.includes("speedHist"), "canvas 绘图代码已移除");
+    check(!appjs.includes("峰值"), "「峰值」标注已移除");
+    check(appjs.includes('$("#speed-now-text")'), "renderList 喂速度文本 (与标题栏徽章同源)");
+
     // --- 进度条同序同色 (v0.8.2 修的错位) + 按实际供数节点记账 (v0.8.4) ---
     // v0.8.4 起 per_node (实际供数节点, 引擎按 Label 字母序稳定输出) 是
     // 字节账的权威口径; health (配置源) 只按 label 匹配补健康徽标。

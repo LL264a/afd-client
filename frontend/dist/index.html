@@ -81,9 +81,7 @@
           <span class="spacer"></span>
           <label class="selall" title="全选当前可见任务 (配合筛选: 如「完成」筛选下全选 = 清已完成)"><input type="checkbox" id="dl-selall">全选</label>
           <button class="btn danger" id="dl-delbatch" type="button" disabled title="移除所选任务 (已下载的文件保留)"><svg class="ic"><use href="#i-trash"/></svg>删除所选</button>
-        <div class="card" id="speed-chart-card" style="padding:6px var(--sp-3) 2px">
-          <canvas id="speed-chart" height="54" style="width:100%;display:block"></canvas>
-        </div>
+          <span class="pill speedpill" id="speed-now" title="所有下载中任务的合计速度"><span class="dot ok-dot"></span>速度 <b id="speed-now-text">0.0 MB/s</b></span>
         </div>
         <div id="dl-list"></div>
       </div>
