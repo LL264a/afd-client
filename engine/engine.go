@@ -18,6 +18,7 @@
 package engine
 
 import (
+	"archive/zip"
 
 	"context"
 	"encoding/json"
@@ -51,7 +52,7 @@ type ChunkView struct {
 // NodeStatView: 单来源供流统计。
 type NodeStatView struct {
 	Label   string `json:"label"`
-	Host    string `json:"host,omitempty"`   // 节点 host:port (v0.19.0 禁用按钮的数据源)
+	Host    string `json:"host,omitempty"` // 节点 host:port (v0.19.0 禁用按钮的数据源)
 	Bytes   int64  `json:"bytes"`
 	Segs    int64  `json:"segs"`
 	Blocked bool   `json:"blocked,omitempty"` // 已被任务禁用 (详情页徽标)
@@ -95,11 +96,13 @@ type TaskView struct {
 	AvgSpeed   float64 `json:"avg_speed,omitempty"`
 	QueuePos   int     `json:"queue_pos,omitempty"`
 	// RetryIn v0.17.0: 距下次自动重试的秒数 (error 态且已排程时 > 0; 0 = 无)
-	RetryIn int64  `json:"retry_in,omitempty"`
+	RetryIn int64 `json:"retry_in,omitempty"`
 	// StartAt v0.20.0: 定时开始时刻 (scheduled 态; 空 = 无)
 	StartAt string `json:"start_at,omitempty"`
 	// Queue v0.23.0: 所在队列 (main 省略)
 	Queue string `json:"queue,omitempty"`
+	// Logs v0.25.0: 任务事件时间线 (详情页日志页签)
+	Logs []string `json:"logs,omitempty"`
 }
 
 // SessionView: 会话状态 (UI 门控数据源)。
@@ -119,43 +122,43 @@ type ServerView struct {
 
 // SettingsView: 客户端设置 (UI 设置页)。
 type SettingsView struct {
-	DownloadDir      string `json:"download_dir"`
-	MaxConcurrent    int    `json:"max_concurrent"` // 0 = 不限
-	ChunkMB          int    `json:"chunk_mb"`
-	PinEntry         bool   `json:"pin_entry"`         // 锁定入口节点 (拒跟 302 到其它节点)
-	SpeedLimitMBps   int    `json:"speed_limit_mbps"`  // 全局速度上限 (0 = 不限)
-	SpeedSchedule    string `json:"speed_schedule"`    // 计划限速规则文本 (v0.18.0)
-	SpeedNow         int    `json:"speed_now"`         // 当前生效限速 (计划接管时 = 规则值)
-	CloseAction      string `json:"close_action"`      // 点窗口 X: ""(=ask 询问) | tray | exit
-	ClipboardMonitor bool   `json:"clipboard_monitor"` // 监视剪贴板链接
-	ClipboardAuto    bool   `json:"clipboard_auto"`    // 检测到链接免确认直接建任务
-	AfterDone        string `json:"after_done"`        // 全部完成后: ""(无) | exit | shutdown
-	Theme            string `json:"theme"`             // default | light | black | custom
-	ThemeRGB         string `json:"theme_rgb"`         // custom 背景色 "R,G,B"
-	BGImage          string `json:"bg_image"`          // 壁纸绝对路径 (空 = 无)
-	BGDim            int    `json:"bg_dim"`            // 壁纸暗化 0-90
-	ConfirmDownload  bool   `json:"confirm_download"`  // 下载前先探测确认 (默认开)
-	ConflictPolicy   string `json:"conflict_policy"`   // auto-rename | overwrite | ask
-	AutoRetryMax     int         `json:"auto_retry_max"` // 自动重试次数 (0=关, 默认3)
-	AutoCategory     bool        `json:"auto_category"`  // 分类归档开关
-	ProxyURL         string      `json:"proxy_url"`      // 代理 (空=环境变量/direct/URL)
-	Queues           []QueueConf `json:"queues"`         // 队列列表
-	SiteAuths        []SiteAuth  `json:"site_auths"`     // 站点认证库
+	DownloadDir      string      `json:"download_dir"`
+	MaxConcurrent    int         `json:"max_concurrent"` // 0 = 不限
+	ChunkMB          int         `json:"chunk_mb"`
+	PinEntry         bool        `json:"pin_entry"`         // 锁定入口节点 (拒跟 302 到其它节点)
+	SpeedLimitMBps   int         `json:"speed_limit_mbps"`  // 全局速度上限 (0 = 不限)
+	SpeedSchedule    string      `json:"speed_schedule"`    // 计划限速规则文本 (v0.18.0)
+	SpeedNow         int         `json:"speed_now"`         // 当前生效限速 (计划接管时 = 规则值)
+	CloseAction      string      `json:"close_action"`      // 点窗口 X: ""(=ask 询问) | tray | exit
+	ClipboardMonitor bool        `json:"clipboard_monitor"` // 监视剪贴板链接
+	ClipboardAuto    bool        `json:"clipboard_auto"`    // 检测到链接免确认直接建任务
+	AfterDone        string      `json:"after_done"`        // 全部完成后: ""(无) | exit | shutdown
+	Theme            string      `json:"theme"`             // default | light | black | custom
+	ThemeRGB         string      `json:"theme_rgb"`         // custom 背景色 "R,G,B"
+	BGImage          string      `json:"bg_image"`          // 壁纸绝对路径 (空 = 无)
+	BGDim            int         `json:"bg_dim"`            // 壁纸暗化 0-90
+	ConfirmDownload  bool        `json:"confirm_download"`  // 下载前先探测确认 (默认开)
+	ConflictPolicy   string      `json:"conflict_policy"`   // auto-rename | overwrite | ask
+	AutoRetryMax     int         `json:"auto_retry_max"`    // 自动重试次数 (0=关, 默认3)
+	AutoCategory     bool        `json:"auto_category"`     // 分类归档开关
+	ProxyURL         string      `json:"proxy_url"`         // 代理 (空=环境变量/direct/URL)
+	Queues           []QueueConf `json:"queues"`            // 队列列表
+	SiteAuths        []SiteAuth  `json:"site_auths"`        // 站点认证库
 }
 
 // Manager: 管理会话与全部下载任务。
 type Manager struct {
-	conf             *Config
-	cl               *Client
-	mu               sync.Mutex
-	tasks            map[string]*task
-	order            []string
-	counter          atomic.Int64
-	manifestPath     string
+	conf         *Config
+	cl           *Client
+	mu           sync.Mutex
+	tasks        map[string]*task
+	order        []string
+	counter      atomic.Int64
+	manifestPath string
 	// 下载历史 (v0.20.0): done 任务归档, 与 manifest 语义分离
-	histMu        sync.Mutex
-	hist          []HistoryEntry
-	historyPath   string
+	histMu           sync.Mutex
+	hist             []HistoryEntry
+	historyPath      string
 	unauthorized     atomic.Bool
 	onUnauthorizedFn func()
 
@@ -192,16 +195,16 @@ type nodeNamesEntry struct {
 // Sources 只存地址与标签, **不存 cookie/token** —— 恢复时按服务器地址
 // 重新挂凭证 (凭证只活在配置与会话里)。
 type manifestEntry struct {
-	ID        string            `json:"id"`
-	Name      string            `json:"name"`
-	RelPath   string            `json:"rel_path,omitempty"`
-	OutDir    string            `json:"out_dir"`
-	Conns     int               `json:"conns"`
-	Stream    bool              `json:"stream,omitempty"`
-	ChunkSize int64             `json:"chunk_size,omitempty"`
-	Sources   []Source          `json:"sources,omitempty"`
-	PerNode      []NodeStatView    `json:"per_node,omitempty"`    // 各源贡献持久化 (重启不归零)
-	NameMap      map[string]string `json:"name_map,omitempty"`    // 调度目标 host → 节点显示名 (重启后标签不换名)
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	RelPath      string            `json:"rel_path,omitempty"`
+	OutDir       string            `json:"out_dir"`
+	Conns        int               `json:"conns"`
+	Stream       bool              `json:"stream,omitempty"`
+	ChunkSize    int64             `json:"chunk_size,omitempty"`
+	Sources      []Source          `json:"sources,omitempty"`
+	PerNode      []NodeStatView    `json:"per_node,omitempty"`      // 各源贡献持久化 (重启不归零)
+	NameMap      map[string]string `json:"name_map,omitempty"`      // 调度目标 host → 节点显示名 (重启后标签不换名)
 	BlockedHosts []string          `json:"blocked_hosts,omitempty"` // 任务级禁用节点 (v0.19.0)
 	StartAt      time.Time         `json:"start_at,omitempty"`      // 定时开始 (v0.20.0)
 	Queue        string            `json:"queue,omitempty"`         // 所在队列 (v0.23.0, main 省略)
@@ -224,7 +227,7 @@ func NewManager() (*Manager, error) {
 	m.loadHistory()
 	go m.retryLoop()
 	go m.speedLoop() // v0.18.0: 计划限速巡回
-	m.applyProxy() // v0.23.0: 代理设置生效 // v0.17.0: 自动重试巡回 (进程生命周期)
+	m.applyProxy()   // v0.23.0: 代理设置生效 // v0.17.0: 自动重试巡回 (进程生命周期)
 	return m, nil
 }
 
@@ -823,7 +826,7 @@ func (m *Manager) saveManifest() {
 		if t.status() == "done" {
 			continue // 已完成的不再登记 (断点状态文件也已清掉)
 		}
-			t.mu.Lock()
+		t.mu.Lock()
 		e := manifestEntry{
 			ID: t.id, Name: t.name, RelPath: t.relPath,
 			OutDir: filepath.Dir(t.outPath), Conns: t.conns, Stream: t.stream,
@@ -896,8 +899,8 @@ func (m *Manager) loadManifest() {
 		t.chunkSize = e.ChunkSize
 		t.nameMap = e.NameMap
 		t.startAt = e.StartAt // v0.20.0: 定时恢复
-		t.queue = e.Queue // v0.23.0: 队列恢复
-		t.queue = e.Queue // v0.23.0: 队列恢复
+		t.queue = e.Queue     // v0.23.0: 队列恢复
+		t.queue = e.Queue     // v0.23.0: 队列恢复
 		for _, h := range e.BlockedHosts {
 			if t.blocked == nil {
 				t.blocked = map[string]bool{}
@@ -1019,6 +1022,7 @@ func (t *task) launch(m *Manager) {
 	gen := t.gen
 	conns := t.conns
 	t.mu.Unlock()
+	t.logf("开始下载 (%d 连接, %d 源)", conns, len(t.sources)) // v0.25.0
 
 	cl := m.client()
 	var wg sync.WaitGroup
@@ -1398,7 +1402,7 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 	t.stream = stream
 	t.chunkSize = chunkSize
 	t.expectSHA256 = expectSHA // v0.16.0: 预期指纹 (完成时自动比对 ✓/✗)
-	t.startAt = startAt           // v0.20.0: 定时开始
+	t.startAt = startAt        // v0.20.0: 定时开始
 	if len(hls) > 0 {
 		t.hls = hls
 		t.chunks = buildHLSChunks(len(hls)) // 段 i → chunks[i] (覆盖 buildChunks 的占位)
@@ -1845,6 +1849,7 @@ func (m *Manager) Pause(id string) {
 	// v0.17.0: 暂停即强制落盘断点状态 —— 防抖尾部定时器可能还没到点,
 	// 进程这时退出会丢最后一两个段的进度 (幂等可重下, 但没必要)。
 	t.saveState()
+	t.logf("已暂停 (已下载 %s)", humanBytes(t.DoneBytes())) // v0.25.0
 	m.mu.Lock()
 	for i, pid := range m.pending {
 		if pid == id {
@@ -1861,6 +1866,7 @@ func (m *Manager) Resume(id string) {
 	if t == nil {
 		return
 	}
+	t.logf("手动继续") // v0.25.0
 	if t.status() == "done" {
 		return // 已完成的不再重跑
 	}
@@ -2027,6 +2033,7 @@ func (m *Manager) States() []TaskView {
 			ElapsedSec: elapsedSec, AvgSpeed: avgSpeed, QueuePos: qpos,
 			RetryIn: t.retryInSec(),
 			StartAt: startAtStr,
+			Logs:    t.Logs(),
 			Queue:   t.queueName(),
 		})
 	}
@@ -2444,4 +2451,37 @@ func hlsNameFrom(u string) string {
 		base = "stream"
 	}
 	return sanitizeFileName(base) + ".ts"
+}
+
+// ---- v0.25.0 站点抓取 / ZIP 预览 ----
+
+// ScrapePage v0.25.0: 站点抓取 —— 抓网页并提取全部链接 (批量导入用)。
+func (m *Manager) ScrapePage(pageURL string) ([]string, error) {
+	return m.cl.scrapePageLinks(strings.TrimSpace(pageURL))
+}
+
+// ZipEntry v0.25.0: zip 条目预览。
+type ZipEntry struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+}
+
+// ZipPreview v0.25.0: 已完成 zip 任务的条目预览 (archive/zip 读中央目录)。
+func (m *Manager) ZipPreview(path string) ([]ZipEntry, error) {
+	if !strings.EqualFold(filepath.Ext(path), ".zip") {
+		return nil, errors.New("不是 zip 文件")
+	}
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	out := make([]ZipEntry, 0, len(zr.File))
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		out = append(out, ZipEntry{Name: f.Name, Size: int64(f.UncompressedSize64)})
+	}
+	return out, nil
 }

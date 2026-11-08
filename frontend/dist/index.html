@@ -96,10 +96,12 @@
           <button class="dtab active" data-dt="ov" role="tab" aria-selected="true" type="button">概览</button>
           <button class="dtab" data-dt="blocks" role="tab" aria-selected="false" type="button">分块</button>
           <button class="dtab" data-dt="links" role="tab" aria-selected="false" type="button">链接</button>
+          <button class="dtab" data-dt="logs" role="tab" aria-selected="false" type="button">日志</button>
         </div>
         <div id="dt-ov"></div>
         <div id="dt-blocks" hidden></div>
         <div id="dt-links" hidden></div>
+        <div id="dt-logs" hidden></div>
       </div>
 
       <div id="view-cluster" hidden>
@@ -355,6 +357,15 @@
   <div class="overlay" id="batch-dlg" hidden>
     <div class="dialog">
       <div class="dhead"><svg class="ic"><use href="#i-batch"/></svg><span id="batch-title">批量导入下载</span></div>
+      <div class="dbody" id="batch-scrape-zone" hidden>
+        <div class="flabel"><span>网页地址 — 抓取页面里的全部链接</span></div>
+        <div style="display:flex;gap:8px">
+          <input class="tinput" id="scrape-url" style="flex:1;height:32px" placeholder="https://example.com/downloads.html">
+          <button class="btn" id="btn-scrape" style="padding:2px 10px;font-size:11px">抓取</button>
+        </div>
+        <div id="scrape-status" style="font-size:11px;color:var(--muted);margin-top:6px"></div>
+        <div style="margin-top:10px;text-align:center"><button class="btn" id="btn-scrape-back" style="font-size:11px">← 返回粘贴模式</button></div>
+      </div>
       <div class="dbody">
         <div id="batch-input-zone">
           <div class="flabel"><span>粘贴含链接的文本 (自动提取全部 http/https 链接, 不必每行一条)</span><span class="pill" id="batch-count">0 条</span></div>
@@ -407,6 +418,13 @@
     </div>
   </div>
 
+    <div class="overlay" id="zip-dlg" hidden>
+    <div class="dialog">
+      <div class="dhead"><svg class="ic"><use href="#i-folder"/></svg><span id="zip-dlg-title">ZIP 内容</span></div>
+      <div class="dbody"><div id="zip-dlg-body" style="max-height:300px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--r-md);padding:4px"></div></div>
+      <div class="dfoot"><button class="btn primary" id="zip-dlg-close" type="button">关闭</button></div>
+    </div>
+  </div>
   <div class="overlay" id="confirm-dlg" hidden>
     <div class="dialog">
       <div class="dhead"><svg class="ic"><use href="#i-download"/></svg>确认下载</div>

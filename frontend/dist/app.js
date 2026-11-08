@@ -489,6 +489,15 @@ function taskRow(d) {
     <div class="contrib">${contrib}<span style="margin-left:auto;color:var(--brand)">详情 ›</span></div>${errLine}</div>`;
 }
 
+// showToastDialog v0.25.0: 通用信息对话框 (ZIP 预览等)。
+function showToastDialog(title, html) {
+  const el = $("#zip-dlg");
+  if (!el) { toast(title); return; }
+  $("#zip-dlg-title").textContent = title;
+  $("#zip-dlg-body").innerHTML = html;
+  el.hidden = false;
+}
+
 // doneMark: 完成态标签 (附 SHA-256 校验徽标 — IDM 式的"下完就验")。
 function doneMark(d) {
   let s = STATUS_LABEL.done;
@@ -672,7 +681,7 @@ function renderDetail() {
         <div class="kv"><span class="k">队列</span><span><select class="tselect" id="dt-queue" style="height:26px;font-size:11.5px" data-dtid="${d.id}">${(schedQueuesCache.length ? schedQueuesCache : [{ name: "main" }]).map(q => `<option value="${esc(q.name)}" ${(d.queue || "main") === q.name ? "selected" : ""}>${esc(q.name)}</option>`).join("")}</select></span></div>
         <div class="kv"><span class="k">保存位置</span><span style="user-select:text;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(d.path)}">${esc(d.path)} <button class="btn" data-act="opendir" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">打开目录</button>${d.status === "done" ? ` <button class="btn" data-act="openfile" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">打开文件</button>` : ""}</span></div>
         <div class="kv"><span class="k">创建时间</span><span>${esc(d.created)}</span></div>
-        <div class="kv"><span class="k">SHA-256</span><span>${shaCell(d)}</span></div>
+        <div class="kv"><span class="k">SHA-256</span><span>${shaCell(d)}${d.status === "done" && (d.path || "").toLowerCase().endsWith(".zip") ? ` <button class="btn" data-act="zipview" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">ZIP 内容</button>` : ""}</span></div>
       </div></div>
       ${d.error ? `<div class="card" style="color:var(--danger)">${esc(d.error)}${d.retry_in > 0 ? `<span style="color:var(--warn)"> — ${d.retry_in >= 90 ? Math.round(d.retry_in / 60) + " 分钟" : d.retry_in + " 秒"}后自动重试</span>` : ""}</div>` : ""}`;
   }
@@ -718,7 +727,12 @@ function renderDetail() {
     $("#dt-links").innerHTML = `<div class="card">${rows}
       <div class="linkrow"><span class="llab">说明</span><span class="lurl" style="direction:ltr;color:var(--muted)">分段按来源轮转分配, 单源故障自动切换</span></div></div>`;
   }
-  $("#dt-links").hidden = curTab !== "links";
+    if (curTab === "logs") {
+    // 日志页签: 任务事件时间线 (v0.25.0)
+    const logs = d.logs || [];
+    $("#dt-logs").innerHTML = `<div class="card" style="padding:10px var(--sp-3);font-family:Consolas,monospace;font-size:11.5px;line-height:1.8">${logs.length ? logs.map(l => `<div style="direction:ltr">${esc(l)}</div>`).join("") : '<div style="color:var(--muted);font-family:inherit">还没有日志 — 开始下载后这里记录事件时间线</div>'}</div>`;
+  }
+  $("#dt-logs").hidden = curTab !== "logs";
 }
 
 // shaCell: 任务详情里的 SHA-256 单元格 (校验中 / 指纹+复制 / 校验结论)。
@@ -926,6 +940,7 @@ function extOf(u) {
 }
 
 function openBatch(prefill) {
+  if ($("#batch-scrape-zone")) $("#batch-scrape-zone").hidden = !!prefill;
   batchItems = []; batchFilter = null; batchProbeSeq++;
   $("#batch-title").textContent = prefill ? "检测到剪贴板链接" : "批量导入下载";
   $("#batch-urls").value = prefill ? prefill.join("\n") : "";
@@ -1049,6 +1064,24 @@ $("#batch-all").addEventListener("click", () => { batchItems.forEach(it => it.ch
 $("#batch-none").addEventListener("click", () => { batchItems.forEach(it => it.checked = false); renderBatchList(); });
 
 $("#batch-cancel").addEventListener("click", () => { batchProbeSeq++; $("#batch-dlg").hidden = true; });
+// 站点抓取 (v0.25.0): 网页 → 链接 → 勾选列表 (IDM Site Grabber 简版)
+$("#btn-scrape").addEventListener("click", async () => {
+  const pageURL = $("#scrape-url").value.trim();
+  if (!pageURL.startsWith("http")) { toast("填网页地址 (http/https)"); return; }
+  $("#scrape-status").textContent = "抓取中…";
+  try {
+    const links = await App.ScrapePage(pageURL);
+    if (!links || !links.length) { $("#scrape-status").textContent = "页面上没有提取到链接"; return; }
+    $("#scrape-status").textContent = "提取到 " + links.length + " 个链接";
+    $("#batch-urls").value = links.join("\n");
+    setTimeout(batchParse, 100);
+  } catch (err) { $("#scrape-status").textContent = "抓取失败: " + err; }
+});
+$("#btn-scrape-back").addEventListener("click", () => {
+  $("#batch-scrape-zone").hidden = true;
+  $("#batch-input-zone").hidden = false;
+});
+$("#zip-dlg-close").addEventListener("click", () => { $("#zip-dlg").hidden = true; });
 $("#batch-ok").addEventListener("click", async () => {
   // 列表模式: 只下载勾选项; 输入模式 (未解析): 全量提交 (旧行为兜底)
   let urls;
@@ -1660,7 +1693,7 @@ async function pollTasks() {
 }
 
 // ---- 行内操作 ----
-document.body.addEventListener("click", (e) => {
+document.body.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-act]");
   if (b) {
     const id = b.dataset.id;
@@ -1669,7 +1702,18 @@ document.body.addEventListener("click", (e) => {
     if (b.dataset.act === "remove") { App.RemoveTask(id); toast("已移除任务"); }
     if (b.dataset.act === "up") { App.MoveTask(id, -1); setTimeout(pollTasks, 60); }
     if (b.dataset.act === "down") { App.MoveTask(id, +1); setTimeout(pollTasks, 60); }
-    if (b.dataset.act === "nodeblock") {
+      if (b.dataset.act === "zipview") {
+    // v0.25.0: ZIP 内容预览
+    try {
+      const items = await App.ZipPreview(b.dataset.path);
+      const rows = items.map(z => `<div style="display:flex;gap:8px;padding:4px 8px;border-bottom:1px solid var(--border);font-size:12px">
+        <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr">${esc(z.name)}</span>
+        <span style="color:var(--muted);flex:none">${fmtSize(z.size)}</span></div>`).join("");
+      showToastDialog("ZIP 内容 (" + items.length + " 个条目)", rows || "空压缩包");
+    } catch (err) { toast("预览失败: " + err); }
+    return;
+  }
+  if (b.dataset.act === "nodeblock") {
       // v0.19.0: 任务级禁用/启用供流节点 (data-blocked = 当前状态, 取反)
       const host = b.dataset.host || "";
       const blocked = b.dataset.blocked === "1";

@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -453,7 +454,7 @@ type probeResult struct {
 }
 
 // contentDispositionName: 从 Content-Disposition 头取文件名 (取不到返回 "")。
-// 支持 filename="x" 与 filename*=UTF-8''%E2%80%A6 (RFC 5987)。
+// 支持 filename="x" 与 filename*=UTF-8”%E2%80%A6 (RFC 5987)。
 func contentDispositionName(h string) string {
 	if h == "" {
 		return ""
@@ -938,4 +939,26 @@ func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProg
 	}
 	c.noteHostThroughput(host, total, time.Since(streamStart))
 	return total, host, nil
+}
+
+// ---- v0.25.0 站点抓取 ----
+
+// scrapePageLinks: 抓网页 HTML, 提取全部 href/src 链接 (绝对化+去重)。
+func (c *Client) scrapePageLinks(pageURL string) ([]string, error) {
+	body, _, err := c.fetchText(pageURL)
+	if err != nil {
+		return nil, err
+	}
+	re := regexp.MustCompile(`(?i)(?:href|src)\s*=\s*["']([^"'#]+)["']`)
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range re.FindAllStringSubmatch(body, -1) {
+		u := absURL(pageURL, strings.TrimSpace(m[1]))
+		if u == "" || seen[u] || !strings.HasPrefix(u, "http") {
+			continue // javascript:/mailto:/data: 等伪协议与锚点排除
+		}
+		seen[u] = true
+		out = append(out, u)
+	}
+	return out, nil
 }

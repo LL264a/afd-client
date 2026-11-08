@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.24.0"
+const appVersion = "v0.25.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -458,3 +458,9 @@ func (a *App) CheckUpdate() (*engine.UpdateInfo, error) { return engine.CheckUpd
 
 // DownloadUpdate: 下载新版 exe 到程序目录 (.new)。
 func (a *App) DownloadUpdate(assetURL string) (string, error) { return engine.DownloadUpdate(assetURL) }
+
+// ScrapePage v0.25.0: 站点抓取 (网页 → 链接列表)。
+func (a *App) ScrapePage(pageURL string) ([]string, error) { return a.manager.ScrapePage(pageURL) }
+
+// ZipPreview v0.25.0: zip 条目预览 (详情页)。
+func (a *App) ZipPreview(path string) ([]engine.ZipEntry, error) { return a.manager.ZipPreview(path) }

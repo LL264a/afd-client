@@ -37,9 +37,10 @@ const (
 )
 
 // 节奏注入点 (包级变量, 测试可改小; 生产代码不碰):
-//   chunkRetryBackoff — runChunk 内部"所有源试过一轮"的退避基数 (乘 attempt+1)
-//   retryTick         — 自动重试巡回 tick
-//   chunkRetryGap     — 段失败间的固定间隔
+//
+//	chunkRetryBackoff — runChunk 内部"所有源试过一轮"的退避基数 (乘 attempt+1)
+//	retryTick         — 自动重试巡回 tick
+//	chunkRetryGap     — 段失败间的固定间隔
 var (
 	chunkRetryBackoff = time.Second
 	retryTick         = 5 * time.Second
@@ -53,10 +54,10 @@ var (
 //   - Kind="afd": 某台已登录 AFD 服务器的文件直链 (带该服务器会话凭证)
 type Source struct {
 	URL     string            `json:"url"`
-	Label   string            `json:"label"`  // 展示名: "SZ" / "HK" / 域名 / "外部"
-	Cookie  string            `json:"cookie"` // afd 源: afd_session cookie
-	Token   string            `json:"token"`  // afd 源: Bearer 兜底
-	Kind    string            `json:"kind"`   // url | afd
+	Label   string            `json:"label"`             // 展示名: "SZ" / "HK" / 域名 / "外部"
+	Cookie  string            `json:"cookie"`            // afd 源: afd_session cookie
+	Token   string            `json:"token"`             // afd 源: Bearer 兜底
+	Kind    string            `json:"kind"`              // url | afd
 	Headers map[string]string `json:"headers,omitempty"` // v0.20.0 站点认证: 用户自定义请求头
 	// (Referer/User-Agent/Cookie/Authorization 等; 显式 UA 覆盖默认 UA)
 }
@@ -138,17 +139,21 @@ type task struct {
 	retryN  int
 	retryAt time.Time
 
+	// logLines v0.25.0 (logMu 保护): 任务事件日志环形缓冲 (200 条) —
+	// 开始/暂停/失败/重试/源降级/完成全时间线, 详情页「日志」页签展示。
+	logMu    sync.Mutex
+	logLines []string
 	// queue v0.23.0 (t.mu 保护): 任务所在队列 (main = 默认主队列)。
 	queue string
 
 	// HLS (v0.24.0, t.mu 保护): m3u8 任务的分段与按序写入状态。
 	// hls 段复用 chunks 记账 (chunks[i] 对应段 i, start=段索引);
 	// done 在**写入时**置位 (乱序下载窗口内崩溃 → 恢复重下未写段, 幂等)。
-	hls       []hlsSegment
-	hlsBuf    map[int][]byte // 下载完待按序写入的段 (窗口内)
-	hlsSeq    int            // 下一个待写入段
-	hlsDone   int64          // 已写入字节数
-	hlsCond   *sync.Cond     // 唤醒写入者 (与 t.mu 关联)
+	hls     []hlsSegment
+	hlsBuf  map[int][]byte // 下载完待按序写入的段 (窗口内)
+	hlsSeq  int            // 下一个待写入段
+	hlsDone int64          // 已写入字节数
+	hlsCond *sync.Cond     // 唤醒写入者 (与 t.mu 关联)
 
 	// startAt v0.20.0 (t.mu 保护): 定时开始时刻。未来 = scheduled 状态,
 	// 巡回到点自动启动; 手动「继续」= 立即开始 (清零)。
@@ -592,7 +597,7 @@ func (t *task) worker(m *Manager, cl *Client, gen int) {
 		if allDone {
 			t.cleanupStateIfDone()
 			t.startHashing(m)
-			m.saveManifest() // 任务完成 → 从清单里摘掉
+			m.saveManifest()   // 任务完成 → 从清单里摘掉
 			m.recordHistory(t) // v0.20.0: 下载历史归档
 			m.maybeAfterDone()
 			return
@@ -786,6 +791,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 				ss.fails.Add(1)
 				if ss.fails.Load() >= int64(MaxChunkRetry) {
 					ss.down.Store(true) // 该源连续失败超限 → 停用
+					t.logf("源 %s 连续失败停用", sourceHost(ss.src))
 				}
 				var he *HTTPError
 				if errors.As(err, &he) && he.Code == http.StatusUnauthorized && ss.src.Kind == "afd" {
@@ -809,7 +815,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 	t.chunks[idx].busy = false
 	t.mu.Unlock()
 	if !pausedByUser {
-		t.saveState()         // 强制落盘 (防抖尾部可能还挂着)
+		t.saveState()                         // 强制落盘 (防抖尾部可能还挂着)
 		t.scheduleAutoRetry(m.AutoRetryMax()) // v0.17.0: 排程自动重试 (退避见 autoRetryBackoff)
 	}
 	return false
@@ -1288,3 +1294,29 @@ func (t *task) hlsWrittenBytes() int64 {
 	defer t.mu.Unlock()
 	return t.hlsDone
 }
+
+// ---- 任务事件日志 (v0.25.0) ----
+
+// logf: 追加一条时间线日志 (环形 200 条)。
+func (t *task) logf(format string, args ...interface{}) {
+	t.logMu.Lock()
+	t.logLines = append(t.logLines, time.Now().Format("15:04:05")+" "+fmt.Sprintf(format, args...))
+	if len(t.logLines) > 200 {
+		t.logLines = t.logLines[len(t.logLines)-200:]
+	}
+	t.logMu.Unlock()
+}
+
+// Logs: 日志快照。
+func (t *task) Logs() []string {
+	t.logMu.Lock()
+	defer t.logMu.Unlock()
+	out := make([]string, len(t.logLines))
+	copy(out, t.logLines)
+	return out
+}
+
+// DoneBytes: 已完成字节 (Pause 日志展示用)。
+func (t *task) DoneBytes() int64 { return t.doneBytes.Load() }
+
+// ---- 任务事件日志 (v0.25.0) ----
