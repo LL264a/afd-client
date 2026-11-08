@@ -26,7 +26,7 @@ const esc = (s) => { const d = document.createElement("div"); d.textContent = s 
 // ico: 动态行内嵌 SVG 图标 (sprite 见 index.html)
 const ico = (name) => `<svg class="ic"><use href="#i-${name}"/></svg>`;
 // STATUS_LABEL: 全站统一的状态文案 (IDM 词汇)
-const STATUS_LABEL = { down: "下载中", queued: "排队中", scheduled: "定时中", done: "下载完成", error: "下载失败", paused: "已暂停" };
+const STATUS_LABEL = { down: "下载中", queued: "排队中", scheduled: "定时中", probing: "探测中", done: "下载完成", error: "下载失败", paused: "已暂停" };
 const fmtSize = (b) => b >= GB ? (b / GB).toFixed(2) + " GB" : b >= MB ? (b / MB).toFixed(0) + " MB" : b + " B";
 const fmtEta = (sec) => { if (!isFinite(sec) || sec < 0) return "--"; const m = Math.floor(sec / 60), s = Math.round(sec % 60); return m + " 分 " + s + " 秒"; };
 
@@ -453,7 +453,9 @@ function taskRow(d) {
   const etaTxt = (d.status === "down" && d.speed > 0 && d.size > d.done)
     ? "剩余 " + fmtEta((d.size - d.done) / (d.speed * MB)) : "";
   const usedTxt = (d.status === "down" && d.elapsed_sec > 0) ? "已用 " + fmtEta(d.elapsed_sec) : "";
-  const stat = d.status === "down"
+  const stat = d.status === "probing"
+    ? `探测中 · 获取文件信息…`
+    : d.status === "down"
     ? `${fmtSize(d.done)} / ${fmtSize(d.size)} · ${pct.toFixed(1)}% · ${d.speed.toFixed(1)} MB/s` +
       (etaTxt ? ` · ${etaTxt}` : "") + (usedTxt ? ` · ${usedTxt}` : "")
     : d.status === "paused" ? `已暂停 · ${fmtSize(d.done)} / ${fmtSize(d.size)} · ${pct.toFixed(1)}%`
@@ -465,7 +467,9 @@ function taskRow(d) {
     ? `<button class="ibtn" data-act="up" data-id="${d.id}" title="上移 (提前开始下载)">${ico("up")}</button>
        <button class="ibtn" data-act="down" data-id="${d.id}" title="下移">${ico("down")}</button>`
     : "";
-  const btns = d.status === "down"
+  const btns = d.status === "probing"
+    ? "" // 探测中: 定型后自动开始, 不给继续/暂停 (点了也是空转)
+    : d.status === "down"
     ? `<button class="ibtn" data-act="pause" data-id="${d.id}" title="暂停">${ico("pause")}</button>`
     : d.status === "done"
       ? `<button class="ibtn" data-act="openfile" data-path="${esc(d.path)}" title="打开文件">${ico("folder-open")}</button>`
@@ -822,20 +826,27 @@ async function startFromDlg(lines, adv) {
 }
 
 // ---- 下载前确认对话框 (v0.12): 探测 → 文件名/目录/连接数/冲突策略 可改 ----
-let confirmCtx = null; // { url, lines }
+let confirmCtx = null; // { url, lines, seq }
+let confirmSeq = 0;
 
 async function openConfirm(lines, adv) {
-  confirmCtx = { url: lines[0], lines, adv: adv || { headers: "", startAt: "", used: false } };
+  // v0.25.5: seq 令牌 —— 连续复制时新对话框会重建 confirmCtx, 旧探测的
+  // 回调靠 seq 识别自己已过期, 不再把上一条链接的字段写进当前对话框
+  // (旧版只判 null, 连串复制时字段互相串)。
+  const seq = ++confirmSeq;
+  confirmCtx = { url: lines[0], lines, seq, adv: adv || { headers: "", startAt: "", used: false } };
   $("#cf-warn").textContent = "";
-  $("#cf-ok").disabled = true;
-  $("#cf-size").textContent = "探测中…";
+  // v0.25.5: 任务先行 —— 立即可点 (引擎拿到任务后自己在后台探测定型),
+  // 探测结果只用于回填文件名/大小; 探出磁盘不足再把按钮按住。
+  $("#cf-ok").disabled = false;
+  $("#cf-size").textContent = "探测中… (可直接开始, 引擎会重新探测)";
   $("#cf-range").textContent = "—";
   $("#cf-name").value = "";
   $("#cf-dir").textContent = saveDir || defaultDir || "—";
   $("#confirm-dlg").hidden = false;
   try {
     const p = await App.ProbeURL(lines[0]);
-    if (!confirmCtx) return; // 用户已取消
+    if (!confirmCtx || confirmCtx.seq !== seq) return; // 已取消/已被新复制取代
     $("#cf-name").value = p.name;
     $("#cf-size").textContent = p.size > 0 ? fmtSize(p.size) : "大小未知";
     $("#cf-range").textContent = p.range_ok ? "支持分段" : "不支持分段 · 单流";
@@ -846,7 +857,7 @@ async function openConfirm(lines, adv) {
     $("#cf-warn").textContent = warn;
     $("#cf-ok").disabled = warn !== "";
   } catch (err) {
-    if (!confirmCtx) return;
+    if (!confirmCtx || confirmCtx.seq !== seq) return;
     $("#cf-size").textContent = "探测失败";
     $("#cf-warn").textContent = String(err).replace(/^错误: /, "") + " — 仍可尝试开始";
     $("#cf-ok").disabled = false;
@@ -1111,12 +1122,14 @@ $("#batch-ok").addEventListener("click", async () => {
   const n = urls.length;
   $("#batch-dlg").hidden = true;
   showView("dl");
-  toast("正在创建 " + n + " 个任务… (慢链路下探测可能要一会儿)");
+  // v0.25.5: 任务先行 —— 后端立即建任务入列 (探测转后台), 列表马上有行
+  toast("正在创建 " + n + " 个任务…");
   batchProbeSeq++;
   App.StartURLBatch(urls, saveDir, 8).then(results => {
     const fail = results.filter(r => r.err);
-    toast("已创建 " + (results.length - fail.length) + " / " + results.length + " 个任务" +
-      (fail.length ? " · " + fail.length + " 个失败 (链路超时)" : ""));
+    // v0.25.5: 失败要给原因 (重名已在列表/磁盘不足), 别让用户对着空列表猜
+    const reason = fail.length ? " · " + (fail[0].err || "").slice(0, 60) + (fail.length > 1 ? ` 等 ${fail.length} 条` : "") : "";
+    toast("已创建 " + (results.length - fail.length) + " / " + results.length + " 个任务" + reason);
     if ($("#batch-auto").checked) {
       try { App.SetClipboardAuto(true); } catch (e) {}
     }

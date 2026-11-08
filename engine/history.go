@@ -10,24 +10,24 @@ package engine
 import (
 	"encoding/json"
 	"os"
-	"strings"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
 // HistoryEntry: 一条下载历史。
 type HistoryEntry struct {
-	ID         string   `json:"id"`
-	Name       string   `json:"name"`
-	Path       string   `json:"path"`
-	Size       int64    `json:"size"`
-	SHA256     string   `json:"sha256,omitempty"`
-	Verify     string   `json:"verify,omitempty"` // ok | mismatch (有预期指纹时)
-	ElapsedSec int64    `json:"elapsed_sec,omitempty"`
-	AvgSpeed   float64  `json:"avg_speed,omitempty"` // MB/s
-	Proto      string   `json:"proto,omitempty"`     // 多源下载 | AFD下载 | 直链下载 | 单流下载
-	SourceURLs []string `json:"source_urls,omitempty"`
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	Path       string    `json:"path"`
+	Size       int64     `json:"size"`
+	SHA256     string    `json:"sha256,omitempty"`
+	Verify     string    `json:"verify,omitempty"` // ok | mismatch (有预期指纹时)
+	ElapsedSec int64     `json:"elapsed_sec,omitempty"`
+	AvgSpeed   float64   `json:"avg_speed,omitempty"` // MB/s
+	Proto      string    `json:"proto,omitempty"`     // 多源下载 | AFD下载 | 直链下载 | 单流下载
+	SourceURLs []string  `json:"source_urls,omitempty"`
 	FinishedAt time.Time `json:"finished_at"`
 }
 
@@ -38,9 +38,9 @@ func (m *Manager) recordHistory(t *task) {
 	t.mu.Lock()
 	var (
 		name, outPath, proto string
-		size        int64
-		sha, verify string
-		started     time.Time
+		size                 int64
+		sha, verify          string
+		activeNanos          int64
 	)
 	proto = t.protoLabelLocked() // t.mu 已持有
 	name, outPath, size = t.name, t.outPath, t.size
@@ -52,7 +52,12 @@ func (m *Manager) recordHistory(t *task) {
 			verify = "mismatch"
 		}
 	}
-	started = t.startedAt
+	// v0.25.4: 已用时长 = 累计活跃下载时间 (暂停不算)。本轮若还在跑
+	// (理论上收尾时 running 已被 finisher 置 false, 兜底补上本轮增量)。
+	activeNanos = t.activeNanos.Load()
+	if t.running && !t.launchedAt.IsZero() {
+		activeNanos += int64(time.Since(t.launchedAt))
+	}
 	var urls []string
 	for _, s := range t.sources {
 		urls = append(urls, s.src.stripCredentials().URL)
@@ -64,8 +69,8 @@ func (m *Manager) recordHistory(t *task) {
 		SHA256: sha, Verify: verify, Proto: proto, SourceURLs: urls,
 		FinishedAt: time.Now(),
 	}
-	if !started.IsZero() {
-		el := int64(time.Since(started).Seconds())
+	if activeNanos > 0 {
+		el := activeNanos / int64(time.Second)
 		if el < 1 {
 			el = 1
 		}
@@ -138,8 +143,9 @@ func historyFilePath() string {
 }
 
 // protoLabel: 任务类型标签 (去协议化, v0.14.4 语义抽出来给历史共用)。
-//   文件库任务 (有 afd 源): 多源 = 多源下载, 单源 = AFD下载
-//   直链任务 (全 url 源):   直链下载; 单流模式 = 单流下载
+//
+//	文件库任务 (有 afd 源): 多源 = 多源下载, 单源 = AFD下载
+//	直链任务 (全 url 源):   直链下载; 单流模式 = 单流下载
 func (t *task) protoLabelLocked() string {
 	// t.mu 必须已持有 (States/recordHistory 都在锁内调用; 再拿锁 = 自死锁)
 	stream := t.stream

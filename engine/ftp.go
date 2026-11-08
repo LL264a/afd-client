@@ -20,6 +20,21 @@ import (
 
 const ftpTimeout = 30 * time.Second
 
+// ftpIdleTimeout: 数据连接空闲上限 (v0.25.4) —— 旧版数据连接裸 Read 无
+// 任何 deadline, 服务端半死不活时 worker 永久挂死 (HTTP 路径有零字节
+// 看门狗, FTP 没有)。每读到字节就续期: 慢而活着不误伤, 僵死 60s 必断。
+const ftpIdleTimeout = 60 * time.Second
+
+// idleConn: 带空闲超时的连接包装 (每次 Read 前刷新 deadline)。
+type idleConn struct {
+	net.Conn
+}
+
+func (c idleConn) Read(p []byte) (int, error) {
+	_ = c.Conn.SetReadDeadline(time.Now().Add(ftpIdleTimeout))
+	return c.Conn.Read(p)
+}
+
 // ftpSession: 一个 FTP 控制会话 (登录态)。
 type ftpSession struct {
 	tp   *textproto.Conn
@@ -136,7 +151,7 @@ func ftpOpenData(s *ftpSession, cmd string) (io.ReadCloser, error) {
 		dconn.Close()
 		return nil, fmt.Errorf("%s (code=%d err=%v)", cmd, code, err)
 	}
-	return dconn, nil
+	return idleConn{Conn: dconn}, nil // v0.25.4: 空闲超时防挂死
 }
 
 // ftpSize: SIZE 探测 (550 = 文件不存在/不支持)。

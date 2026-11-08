@@ -129,12 +129,21 @@ func waitTaskVerify(t *testing.T, m *Manager, id string) string {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		for _, st := range m.States() {
-			if st.ID == id && st.Status == "done" && !st.Hashing {
-				return st.Verify
+		// v0.25.4: 等哈希状态真正落定 (hashState "" → hashing → done),
+		// 旧判据 !Hashing 会把"还没开始算"误当成"算完了"。
+		if tk := m.task(id); tk != nil && tk.finished.Load() {
+			tk.mu.Lock()
+			hs := tk.hashState
+			tk.mu.Unlock()
+			if hs == "done" {
+				for _, st := range m.States() {
+					if st.ID == id {
+						return st.Verify
+					}
+				}
 			}
 		}
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 	}
 	t.Fatal("任务 15s 内未完成+哈希")
 	return ""

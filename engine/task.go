@@ -34,6 +34,9 @@ const (
 	// maxChunks: 分段总数上限 (自适应拆分会增加段数, 得有个闸)。
 	maxChunks   = 4096
 	stateSuffix = ".afdstate.json"
+	// MaxConnsPerTask v0.25.4: 单任务连接数上限 (IDM 默认 8, 上限 24/32 ——
+	// 旧版无钳制, UI 传多大就开多少 worker, 打服务器没商量)。
+	MaxConnsPerTask = 32
 )
 
 // 节奏注入点 (包级变量, 测试可改小; 生产代码不碰):
@@ -110,6 +113,35 @@ type task struct {
 
 	// startedAt: 首次开始下载的时刻 (继续/恢复不重置) —— "已用时间"与平均速度的基准。
 	startedAt time.Time
+
+	// launchedOnce: 该任务是否跑过至少一轮 (v0.25.4 续传校验的开关)。
+	// 新建任务首轮跳过 (startMulti 刚探测过); 之后的每次 launch (暂停后继续 /
+	// 失败自动重试 / 重启恢复) 都先对远端做一次"文件是否变更"校验 —— IDM
+	// 断点续传的核心安全网: 服务器上的文件换了, 按旧偏移续写就是拼凑出
+	// 一个损坏文件。manifest 恢复的任务直接置 true (重启前跑过)。
+	launchedOnce bool
+
+	// probing v0.25.5 (t.mu 保护): 任务已入列但源探测还在后台跑 —— v0.25.5
+	// 起 startMulti "任务先行" (IDM 语义: 点下载列表立刻有行), 探测在后台
+	// 完成后定型 (分段/单流/多源取舍) 并自动启动。探测期间 requestStart
+	// 拒绝启动 (chunks 还没定形, 起了 worker 也是空转)。
+	probing bool
+
+	// launchedAt / activeNanos (t.mu / 原子): 本轮启动时刻与累计活跃下载时长。
+	// IDM 的"已用时间"只计下载中的时间 —— 旧版用 startedAt 直减, 挂起一晚
+	// 暂停会把"已用 3 分钟"算成"已用 9 小时"、平均速度被稀释到不可读。
+	launchedAt  time.Time
+	activeNanos atomic.Int64
+
+	// finished (原子): 完成收尾 (断点清理/哈希起算/清单摘除/历史入账) 已
+	// 跑完 —— v0.25.4 收尾统一到 finisher 单点后, "done" 状态只代表字节
+	// 齐了, 收尾产物要等这个标志 (测试与关机判定用)。
+	finished atomic.Bool
+
+	// validator (t.mu 保护): 远端文件变更校验串 (ETag 优先, 回退 Last-Modified)。
+	// 探测/分段抓取响应里取到后存断点状态; 续传校验时两侧都有且不等 →
+	// 服务器文件已变更, 断点作废重下。空 = 服务器不给, 只能按大小判。
+	validator string
 
 	mu        sync.Mutex
 	chunks    []chunk
@@ -276,6 +308,16 @@ func (t *task) claimChunk() (int, bool) {
 		}
 	}
 	return -1, true
+}
+
+// releaseChunk: 归还一个已占用的分段 (worker 异常退出路径用; 正常成功/
+// 失败路径各有自己的清账)。idx 越界 (分段被并发重构过) 时静默忽略。
+func (t *task) releaseChunk(idx int) {
+	t.mu.Lock()
+	if idx >= 0 && idx < len(t.chunks) {
+		t.chunks[idx].busy = false
+	}
+	t.mu.Unlock()
 }
 
 // pickSource: 选一个可用源 —— 轮转起手, 已提供字节最少优先。
@@ -595,11 +637,9 @@ func (t *task) worker(m *Manager, cl *Client, gen int) {
 		}
 		idx, allDone := t.claimChunk()
 		if allDone {
-			t.cleanupStateIfDone()
-			t.startHashing(m)
-			m.saveManifest()   // 任务完成 → 从清单里摘掉
-			m.recordHistory(t) // v0.20.0: 下载历史归档
-			m.maybeAfterDone()
+			// v0.25.4: 完成收尾统一在 launch 的 finisher (单点) —— 旧版
+			// 每个空闲 worker 都会走到这里, 收尾逻辑被执行 N 遍
+			// (8 连接任务 = 历史记 8 条)。
 			return
 		}
 		if idx < 0 {
@@ -686,6 +726,12 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 	tried := map[*sourceState]bool{}
 	for attempt := 0; attempt <= maxAttempts; attempt++ {
 		if t.stale(gen) {
+			// v0.25.4: 归还占用再退 (stale = 新一代已在跑) —— 旧版直接
+			// return, 段的 busy 标志泄漏, 新 worker 永远领不到这段,
+			// 任务卡在"差一段"且不报错不完成 (暂停→继续竞态即触发)。
+			t.mu.Lock()
+			t.chunks[idx].busy = false
+			t.mu.Unlock()
 			return false
 		}
 		t.mu.Lock()
@@ -706,6 +752,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			tried = map[*sourceState]bool{}
 			select {
 			case <-t.ctx.Done():
+				t.releaseChunk(idx) // v0.25.4: 退出前归还占用
 				return false
 			case <-time.After(time.Duration(attempt+1) * chunkRetryBackoff):
 			}
@@ -779,6 +826,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 					attempt-- // 偏好路由不是故障, 不消耗重试预算
 					select {
 					case <-t.ctx.Done():
+						t.releaseChunk(idx) // v0.25.4: 退出前归还占用
 						return false
 					case <-time.After(50 * time.Millisecond):
 					}
@@ -801,6 +849,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		}
 		select {
 		case <-t.ctx.Done():
+			t.releaseChunk(idx) // v0.25.4: 退出前归还占用
 			return false
 		case <-time.After(chunkRetryGap):
 		}
@@ -824,6 +873,14 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 // streamWorker: 单流模式 (服务器忽略 Range)。
 //
 // 一个连接从头拉到尾, 边下边写。没有断点续传: 中途失败只能从头重下。
+// v0.25.4 修复三处:
+//   - 外层不再套 chunkTimeout*4 的**总时长**上限 —— 旧版任何单流下载超过
+//     60 分钟必被掐断重头再来, 大文件慢链路永远下不完; 卡死检测交给
+//     streamSource 内置的零字节看门狗 (30s 无字节 = 连接僵死才断)。
+//   - 每次重试前轮转选源 (跳过已停用/被禁的), 旧版只在开头选一次,
+//     首选源挂了就 6 次全打同一个源, 其它源干看着。
+//   - 完成时校验总字节数与探测到的大小一致 (IDM 语义: 服务器提前 EOF =
+//     传输失败, 不许把半截文件当成功)。
 func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 	t.mu.Lock()
 	if len(t.chunks) == 0 {
@@ -845,26 +902,37 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 			s.fails.Store(0)
 		}
 	}
-	var ss *sourceState
-	for _, s := range t.sources {
-		if !s.down.Load() && !t.isBlocked(sourceHost(s.src)) {
-			ss = s
-			break
-		}
-	}
-	if ss == nil {
-		t.mu.Lock()
-		t.errStr = "所有源均不可用"
-		t.paused = true
-		t.mu.Unlock()
-		t.scheduleAutoRetry(m.AutoRetryMax()) // 同样进退避, 服务恢复后能自动回来
-		return
-	}
 	var lastErr error
 	pinRetries := 0
 	for attempt := 0; attempt < MaxChunkRetry; attempt++ {
 		if t.stale(gen) {
 			return
+		}
+		// 每轮重试重新选源 (跳过停用/被禁; 全停用则复位一轮) —— 旧版只在
+		// worker 启动时选一次, 重试全部打在同一个源上。
+		allDown = true
+		for _, s := range t.sources {
+			if !s.down.Load() {
+				allDown = false
+				break
+			}
+		}
+		if allDown {
+			for _, s := range t.sources {
+				s.down.Store(false)
+				s.fails.Store(0)
+			}
+		}
+		var ss *sourceState
+		for _, s := range t.sources {
+			if !s.down.Load() && !t.isBlocked(sourceHost(s.src)) {
+				ss = s
+				break
+			}
+		}
+		if ss == nil {
+			lastErr = errors.New("所有源均不可用")
+			break
 		}
 		if err := os.MkdirAll(filepath.Dir(t.outPath), 0o755); err != nil {
 			lastErr = err
@@ -878,9 +946,34 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 		t.doneBytes.Store(0)
 		amScout := t.awaitRecon()
 		streamStart := time.Now()
-		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout*4)
-		_, host, err := cl.streamSource(ctx, ss.src, f, func(delta int64) { t.doneBytes.Add(delta) }, t.pinHost, t.blockedSnapshot())
-		cancel()
+		// v0.25.4: 暂停即断 (IDM 语义) —— 挂一个巡回去 cancel 本轮请求,
+		// 用户按暂停后正在拉的流立刻停, 而不是等整个响应体拉完。
+		// v0.25.4: 不再套总时长上限 (旧版 chunkTimeout*4 = 60 分钟封顶,
+		// 大文件必死); 看门狗 + 任务 ctx 兜底。
+		pctx, pcancel := context.WithCancel(t.ctx)
+		pauseWatchDone := make(chan struct{})
+		go func() {
+			defer close(pauseWatchDone)
+			tk := time.NewTicker(100 * time.Millisecond)
+			defer tk.Stop()
+			for {
+				select {
+				case <-pctx.Done():
+					return
+				case <-tk.C:
+					t.mu.Lock()
+					p := t.paused
+					t.mu.Unlock()
+					if p {
+						pcancel()
+						return
+					}
+				}
+			}
+		}()
+		total, host, err := cl.streamSource(pctx, ss.src, f, func(delta int64) { t.doneBytes.Add(delta) }, t.pinHost, t.blockedSnapshot())
+		pcancel()
+		<-pauseWatchDone
 		f.Close()
 		t.endRecon(amScout, err == nil && (host == "" || host == sourceHost(ss.src)))
 		if errors.Is(err, errDispatchPinned) && pinRetries < 32 {
@@ -895,39 +988,56 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 			}
 			continue
 		}
-		if err == nil {
-			label := t.servingLabel(ss.src, host)
-			noteThroughput(ss, t.doneBytes.Load(), time.Since(streamStart))
-			// 进度回调已经累加过 doneBytes —— 这里只记来源账, 不重复计字节。
-			st := t.statFor(label, host)
-			st.bytes.Add(t.doneBytes.Load())
-			st.segs.Add(1)
-			ss.bytes.Add(t.doneBytes.Load())
-			ss.segs.Add(1)
-			ss.fails.Store(0)
-			ss.down.Store(false)
-			t.mu.Lock()
-			for i := range t.chunks {
-				t.chunks[i].done = true
-				t.chunks[i].by = label
-			}
-			t.mu.Unlock()
-			t.saveState()
-			t.cleanupStateIfDone()
-			t.startHashing(m)
-			m.saveManifest()
-			m.recordHistory(t) // v0.20.0: 下载历史归档
-			m.maybeAfterDone()
+		// v0.25.4: 暂停引发的取消不是失败 —— worker 直接退出, 状态留给
+		// paused; 旧版会把 context canceled 记成源失败 + 任务报错。
+		t.mu.Lock()
+		wasPaused := t.paused
+		t.mu.Unlock()
+		if wasPaused && (errors.Is(err, context.Canceled) || err == nil) {
 			return
 		}
-		lastErr = err
-		ss.fails.Add(1)
-		if ss.fails.Load() >= int64(MaxChunkRetry) {
-			ss.down.Store(true)
-		}
-		var he *HTTPError
-		if errors.As(err, &he) && he.Code == http.StatusUnauthorized && ss.src.Kind == "afd" {
-			m.markUnauthorized()
+		if err == nil {
+			t.mu.Lock()
+			sizeKnown := t.size
+			t.mu.Unlock()
+			if sizeKnown > 0 && total != sizeKnown {
+				// IDM 语义: 少于 Content-Length = 传输被服务器提前掐断
+				// (干净 EOF 不代表完整), 当传输失败重试, 不落"成功"。
+				lastErr = fmt.Errorf("%w: 单流短收 %d/%d", errShortRead, total, sizeKnown)
+				t.decayThroughput(cl, ss, host)
+			} else {
+				label := t.servingLabel(ss.src, host)
+				noteThroughput(ss, total, time.Since(streamStart))
+				t.mu.Lock()
+				if t.size == 0 {
+					t.size = total // size 未知单流: 完成时以实收为准 (历史/统计用)
+				}
+				for i := range t.chunks {
+					t.chunks[i].done = true
+					t.chunks[i].by = label
+				}
+				t.mu.Unlock()
+				// 进度回调已经累加过 doneBytes —— 这里只记来源账, 不重复计字节。
+				st := t.statFor(label, host)
+				st.bytes.Add(total)
+				st.segs.Add(1)
+				ss.bytes.Add(total)
+				ss.segs.Add(1)
+				ss.fails.Store(0)
+				ss.down.Store(false)
+				return
+			}
+		} else {
+			lastErr = err
+			t.decayThroughput(cl, ss, host)
+			ss.fails.Add(1)
+			if ss.fails.Load() >= int64(MaxChunkRetry) {
+				ss.down.Store(true)
+			}
+			var he *HTTPError
+			if errors.As(err, &he) && he.Code == http.StatusUnauthorized && ss.src.Kind == "afd" {
+				m.markUnauthorized()
+			}
 		}
 		select {
 		case <-t.ctx.Done():
@@ -936,10 +1046,17 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 		}
 	}
 	t.mu.Lock()
-	t.errStr = fmt.Sprintf("单流下载失败: %v (该服务器不支持断点续传, 需从头重下)", lastErr)
+	t.errStr = fmt.Sprintf("单流下载失败: %v (该服务器不支持断点续传, 需从头重下)", errText(lastErr))
 	t.paused = true
 	t.mu.Unlock()
 	t.scheduleAutoRetry(m.AutoRetryMax())
+}
+
+// decayThroughput: 传输失败/短收 = 源太慢的证据, 吞吐 EWMA 减半
+// (选源尽快把它降级)。host 非空时同步衰减 host 级样本 (302 避让输入)。
+func (t *task) decayThroughput(cl *Client, ss *sourceState, host string) {
+	ss.speed.Store(ss.speed.Load() / 2)
+	cl.decayHostThroughput(host)
 }
 
 // cleanupStateIfDone: 全部完成后删掉断点状态文件。
@@ -1009,6 +1126,9 @@ func (t *task) startHashing(m *Manager) {
 type engineState struct {
 	Size   int64        `json:"size"`
 	Chunks []chunkState `json:"chunks"`
+	// Validator v0.25.4: 远端文件变更校验串 (ETag 优先, 回退 Last-Modified)
+	// —— 续传时两侧都有且不等 = 服务器文件已换, 断点作废 (IDM 的 If-Range 语义)。
+	Validator string `json:"validator,omitempty"`
 }
 
 type chunkState struct {
@@ -1117,7 +1237,7 @@ func (t *task) writeStateLocked() bool {
 		}
 		t.stateGone = false // resume 后有新的未完成段 → 状态文件恢复存在
 	}
-	st := engineState{Size: t.size, Chunks: make([]chunkState, len(t.chunks))}
+	st := engineState{Size: t.size, Validator: t.validator, Chunks: make([]chunkState, len(t.chunks))}
 	for i, ch := range t.chunks {
 		st.Chunks[i] = chunkState{Start: ch.start, End: ch.end, Done: ch.done, By: ch.by}
 	}
@@ -1174,6 +1294,14 @@ func (t *task) hlsWorker(m *Manager, cl *Client, gen int) {
 		if t.stale(gen) {
 			return
 		}
+		// v0.25.4: 响应暂停 —— 旧版 hlsWorker 不看 paused 标志, 界面显示
+		// "已暂停"流量却还在跑, 只有点继续 (换代) 才停得下来。
+		t.mu.Lock()
+		paused := t.paused
+		t.mu.Unlock()
+		if paused {
+			return
+		}
 		idx, allDone := t.claimChunk()
 		if allDone {
 			return // 写入者收尾 (cleanup/hash/history 在 launch 收尾统一走)
@@ -1196,6 +1324,13 @@ func (t *task) hlsWorker(m *Manager, cl *Client, gen int) {
 		t.endRecon(amScout, err == nil)
 		if err != nil {
 			t.mu.Lock()
+			// v0.25.4: 暂停/移除引发的取消不算段失败 —— 别把用户暂停
+			// 记成 "HLS 段 N 下载失败: context canceled"。
+			if t.ctx.Err() != nil || t.stale(gen) {
+				t.chunks[idx].busy = false
+				t.mu.Unlock()
+				return
+			}
 			t.errStr = fmt.Sprintf("HLS 段 %d 下载失败: %v", idx, errText(err))
 			t.chunks[idx].busy = false
 			t.mu.Unlock()
@@ -1230,10 +1365,13 @@ func (t *task) hlsWriterLoop(m *Manager, cl *Client, gen int) {
 			return
 		}
 		t.mu.Lock()
-		for t.hlsSeq < total && t.hlsBuf[t.hlsSeq] == nil && !t.removed {
+		// v0.25.4: 暂停也唤醒退出 (Pause/Remove 里 Broadcast) —— 旧版写入者
+		// 在 cond.Wait 上只能被"新段到货"叫醒, 移除一个没新段的 HLS 任务
+		// 会让写入者永远挂着, wg.Wait 不归、槽位不还、文件句柄不关。
+		for t.hlsSeq < total && t.hlsBuf[t.hlsSeq] == nil && !t.removed && !t.paused {
 			t.hlsCond.Wait()
 		}
-		if t.removed || t.hlsSeq >= total {
+		if t.removed || t.paused || t.hlsSeq >= total {
 			t.mu.Unlock()
 			return
 		}

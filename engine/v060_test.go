@@ -485,6 +485,13 @@ func waitTask(t *testing.T, m *Manager, id string, timeout time.Duration) TaskVi
 		if tv := findTask(m.States(), id); tv != nil {
 			st = *tv
 			if st.Status == "done" || st.Status == "error" {
+				// v0.25.4: done 需等完成收尾 (finisher 单点) 跑完,
+				// 否则断言哈希/断点清理的用例会和收尾赛跑。
+				if st.Status == "done" {
+					if tk := m.task(id); tk == nil || !tk.finished.Load() {
+						continue
+					}
+				}
 				return st
 			}
 		}

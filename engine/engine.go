@@ -208,6 +208,7 @@ type manifestEntry struct {
 	BlockedHosts []string          `json:"blocked_hosts,omitempty"` // 任务级禁用节点 (v0.19.0)
 	StartAt      time.Time         `json:"start_at,omitempty"`      // 定时开始 (v0.20.0)
 	Queue        string            `json:"queue,omitempty"`         // 所在队列 (v0.23.0, main 省略)
+	ExpectSHA    string            `json:"expect_sha,omitempty"`    // 预期指纹 (v0.25.4: 重启后继续比对 ✓/✗)
 }
 
 // NewManager: 创建任务管理器 (加载配置 + 恢复任务清单)。
@@ -601,13 +602,13 @@ func (m *Manager) SetConflictPolicy(s string) error {
 	return m.conf.save()
 }
 
-// ActiveCount: 下载中 + 排队的任务数 (退出警告/任务栏聚合用)。
+// ActiveCount: 下载中 + 排队 + 探测中的任务数 (退出警告/任务栏聚合用)。
 func (m *Manager) ActiveCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := 0
 	for _, t := range m.tasks {
-		if st := t.status(); st == "down" || st == "queued" {
+		if st := t.status(); st == "down" || st == "queued" || st == "probing" {
 			n++
 		}
 	}
@@ -831,7 +832,7 @@ func (m *Manager) saveManifest() {
 			ID: t.id, Name: t.name, RelPath: t.relPath,
 			OutDir: filepath.Dir(t.outPath), Conns: t.conns, Stream: t.stream,
 			ChunkSize: t.chunkSize, StartAt: t.startAt,
-			Queue: t.queue,
+			Queue: t.queue, ExpectSHA: t.expectSHA256,
 		}
 		t.mu.Unlock()
 		for _, s := range t.sources {
@@ -901,12 +902,23 @@ func (m *Manager) loadManifest() {
 		if id == "" {
 			id = fmt.Sprintf("r%03d", m.counter.Add(1))
 		}
+		m.mu.Lock()
+		if _, dup := m.tasks[id]; dup {
+			// v0.25.4: 同 ID 已在内存 (导入清单重复执行/清单与内存双写) →
+			// 跳过, 别让 m.order 出现重复条目。
+			m.mu.Unlock()
+			continue
+		}
+		m.mu.Unlock()
 		t := m.newTask(id, e.Name, rel, outPath, e.Conns, m.reattachSources(e.Sources), size, engineChunks(st))
 		t.stream = e.Stream
 		t.chunkSize = e.ChunkSize
 		t.nameMap = e.NameMap
-		t.startAt = e.StartAt // v0.20.0: 定时恢复
-		t.queue = e.Queue     // v0.23.0: 队列恢复
+		t.startAt = e.StartAt        // v0.20.0: 定时恢复
+		t.queue = e.Queue            // v0.23.0: 队列恢复
+		t.validator = st.Validator   // v0.25.4: 续传变更校验串 (断点状态里带出)
+		t.expectSHA256 = e.ExpectSHA // v0.25.4: 预期指纹重启不丢
+		t.launchedOnce = true        // v0.25.4: 重启前跑过 → 恢复后的首次继续也做续传校验
 		for _, h := range e.BlockedHosts {
 			if t.blocked == nil {
 				t.blocked = map[string]bool{}
@@ -987,6 +999,11 @@ func (t *task) status() string {
 	if !t.startAt.IsZero() && t.startAt.After(time.Now()) && t.startedAt.IsZero() {
 		return "scheduled"
 	}
+	// v0.25.5: 源探测还在后台跑 —— 任务已入列 (IDM 语义: 点下载列表立刻
+	// 有行), 探测定型后自动转排队/下载。
+	if t.probing {
+		return "probing"
+	}
 	if t.queued {
 		return "queued"
 	}
@@ -999,8 +1016,15 @@ func (t *task) status() string {
 			allDone = false
 		}
 	}
-	// v0.24.0: HLS 任务 size 未知 (按段计) —— 全段写入即完成
-	if (t.size > 0 && done >= t.size) || (len(t.hls) > 0 && allDone) || (t.stream && t.size == 0) {
+	// v0.24.0: HLS 任务 size 未知 (按段计) —— 全段写入即完成。
+	// v0.25.4: 单流任务回归统一的 allDone 判据。v0.25.2 引入的
+	// `t.stream && t.size == 0` 让 size 未知的单流任务**任何时刻**都报 done
+	// (排队中/暂停中/刚开始全中招): 界面秒变"已完成"、"完成后关机"在任务
+	// 还在跑时就触发、重启恢复的任务被 Resume 的 done 守卫拒绝而永远无法
+	// 继续。流任务的占位段在下载成功时才置 done, allDone 天然覆盖; 下载
+	// 成功时若 size 未知会以实收回填 t.size, 占位段 {0,0} 只记 1 字节,
+	// 所以流任务必须走 allDone 而不是 done>=size。
+	if (t.size > 0 && done >= t.size) || (len(t.hls) > 0 && allDone) || (t.stream && allDone) {
 		return "done"
 	}
 	if t.paused {
@@ -1017,10 +1041,19 @@ func (t *task) launch(m *Manager) {
 		m.releaseSlot(t)
 		return
 	}
+	// v0.25.4: 新一代开始前清掉所有段的 busy 占用。旧代 worker 在
+	// runChunk 的 stale 检查处退出时可能来不及归还 (见该处注释), 漏一个
+	// busy 段 = 新 worker 永远领不到它 = 任务卡在差一段且不报错不完成。
+	for i := range t.chunks {
+		t.chunks[i].busy = false
+	}
 	t.paused = false
 	t.errStr = ""
 	t.queued = false
 	t.running = true
+	revalidate := t.launchedOnce && !t.stream && len(t.hls) == 0 && len(t.sources) > 0
+	t.launchedOnce = true
+	t.launchedAt = time.Now()
 	if t.startedAt.IsZero() {
 		t.startedAt = time.Now() // 首次开始 (继续/恢复不重置)
 	}
@@ -1029,6 +1062,16 @@ func (t *task) launch(m *Manager) {
 	conns := t.conns
 	t.mu.Unlock()
 	t.logf("开始下载 (%d 连接, %d 源)", conns, len(t.sources)) // v0.25.0
+
+	// v0.25.4 续传校验 (IDM 核心安全网): 不是首轮启动的分段任务, 先探测
+	// 远端文件是否变更 (大小 / ETag / Last-Modified)。变更 = 按旧偏移续写
+	// 会拼出一个前半旧文件后半新文件的损坏物 —— 断点作废重下。同步执行:
+	// 此刻上一代 worker 必已全部退出 (launch 只在 t.running=false 或上一轮
+	// finisher 里被调), 无并发写 chunks 的风险; 校验自身 ≤8s, 换来的
+	// 是"续传永不写坏文件"。
+	if revalidate {
+		t.revalidateRemote(m)
+	}
 
 	cl := m.client()
 	var wg sync.WaitGroup
@@ -1062,13 +1105,36 @@ func (t *task) launch(m *Manager) {
 		// 兜住暂停/失败/完成的所有退出路径; completed 任务由
 		// cleanupStateIfDone 删文件 (stateGone 挡住写回)。
 		t.saveState()
+		// v0.25.4: 累计本轮活跃时长 (已用时间/平均速度的基准, 只计下载中)
 		t.mu.Lock()
+		if !t.launchedAt.IsZero() {
+			t.activeNanos.Add(int64(time.Since(t.launchedAt)))
+			t.launchedAt = time.Time{}
+		}
 		t.running = false
-		resume := t.resumeReq && !t.removed
+		done := len(t.chunks) > 0
+		for i := range t.chunks {
+			if !t.chunks[i].done {
+				done = false
+				break
+			}
+		}
+		resume := t.resumeReq && !t.removed && !done
 		if resume {
 			t.resumeReq = false
 		}
 		t.mu.Unlock()
+		if done {
+			// v0.25.4: 完成收尾统一到这里 (单点)。旧版放在 worker 的
+			// claimChunk allDone 分支 —— 收尾时所有空闲 worker 都会同时
+			// 看见 allDone, 8 连接的任务把历史/清单/哈希各记 8 遍。
+			t.cleanupStateIfDone()
+			t.startHashing(m)
+			m.saveManifest()   // 任务完成 → 从清单里摘掉
+			m.recordHistory(t) // v0.20.0: 下载历史归档
+			m.maybeAfterDone()
+			t.finished.Store(true) // v0.25.4: 收尾完成信号 (历史/哈希可观测)
+		}
 		if resume {
 			// 暂停后马上点了继续 → 直接接上新一轮 (槽位不还)
 			t.launch(m)
@@ -1076,6 +1142,39 @@ func (t *task) launch(m *Manager) {
 		}
 		m.releaseSlot(t)
 	}()
+}
+
+// revalidateRemote: 续传校验 —— 探测首源, 比对大小与变更校验串
+// (ETag / Last-Modified)。文件已变更 → 断点作废重下; 探测失败 → 按现有
+// 断点继续 (可能只是网络抖动, IDM 同语义: 连不上就重试, 不冤枉断点)。
+func (t *task) revalidateRemote(m *Manager) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	p, err := m.client().probeSource(ctx, t.sources[0].src)
+	if err != nil {
+		t.logf("续传校验: 探测失败 (%v), 按现有断点继续", errText(err))
+		return
+	}
+	t.mu.Lock()
+	oldSize := t.size
+	oldValidator := t.validator
+	changed := (p.size > 0 && oldSize > 0 && p.size != oldSize) ||
+		(p.validator != "" && oldValidator != "" && p.validator != oldValidator)
+	if changed {
+		t.size = p.size
+		t.validator = p.validator
+		t.chunks = buildChunks(p.size, t.chunkSize)
+		t.doneBytes.Store(0)
+		for _, ss := range t.sources {
+			ss.size = p.size
+		}
+	}
+	t.mu.Unlock()
+	if changed {
+		t.logf("续传校验: 服务器文件已变更 (原 %s → 现 %s), 断点已重置",
+			humanBytes(oldSize), humanBytes(p.size))
+		t.saveState()
+	}
 }
 
 // runWorker: 统一入口 (留作扩展点)。
@@ -1194,7 +1293,11 @@ func (m *Manager) pump() {
 			}
 		}
 		if id == "" {
-			id = m.pending[0] // 兜底 (全满则等 releaseSlot 再 pump)
+			// v0.25.4: 剩下的排队任务全在已满的自定义队列里 → 收手等
+			// releaseSlot 再 pump。旧版兜底取 pending[0] 强行启动, 队列
+			// 并发上限形同虚设。
+			m.mu.Unlock()
+			return
 		}
 		m.pending = removeID(m.pending, id)
 		t := m.tasks[id]
@@ -1274,14 +1377,18 @@ func (m *Manager) MoveTask(id string, dir int) {
 	m.pump()
 }
 
-// PauseAll: 暂停全部下载中的任务 (托盘/前端「暂停全部」)。
+// PauseAll: 暂停全部下载中/探测中的任务 (托盘/前端「暂停全部」)。
+// 探测中的任务一并按住 —— 否则探测定型后又开跑 (v0.25.5)。
 func (m *Manager) PauseAll() {
 	m.mu.Lock()
 	ids := append([]string(nil), m.order...)
 	m.mu.Unlock()
 	for _, id := range ids {
-		if t := m.task(id); t != nil && t.status() == "down" {
-			m.Pause(id)
+		if t := m.task(id); t != nil {
+			st := t.status()
+			if st == "down" || st == "probing" {
+				m.Pause(id)
+			}
 		}
 	}
 }
@@ -1308,6 +1415,13 @@ func (m *Manager) requestStart(t *task) {
 	m.afterDoneFired.Store(false)
 	t.mu.Lock()
 	if t.removed {
+		t.mu.Unlock()
+		return
+	}
+	// v0.25.5: 探测未完成时不启动 —— chunks/模式还没定型, 起了 worker 也
+	// 是空转 (0 段任务会被 claimChunk 判成"全部完成")。启动由探测收尾的
+	// requestStart 统一发起。
+	if t.probing {
 		t.mu.Unlock()
 		return
 	}
@@ -1359,9 +1473,13 @@ func (m *Manager) requestStart(t *task) {
 // createTask: 登记任务并启动。policy: 冲突策略 ("" = 设置默认)。
 // expectSHA: 预期指纹 (空 = 无比对; 多源 AFD 任务从 /api/files/sha256 拉取)。
 // startAt: 定时开始 (v0.20.0; 零值 = 立即, 未来时刻 = scheduled 状态等巡回)。
-func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy, expectSHA string, startAt time.Time, hls []hlsSegment) (string, error) {
+// validator: 远端文件变更校验串 (v0.25.4; ETag/Last-Modified, 续传比对用)。
+func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy, expectSHA string, startAt time.Time, hls []hlsSegment, validator string) (string, error) {
 	if conns < 1 {
 		conns = 1
+	}
+	if conns > MaxConnsPerTask {
+		conns = MaxConnsPerTask // v0.25.4: IDM 同款上限, 拒绝 UI 传来的暴力值
 	}
 	if stream {
 		conns = 1 // 单流模式只能一个连接
@@ -1386,14 +1504,23 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 		}
 	}
 
+	// v0.25.5: 重名任务不再一律拒绝 —— IDM 语义是"再加一条", 默认
+	// auto-rename 策略下交给 resolveConflict 改名 (否则反复导入同一批
+	// 链接时, 之前失败/暂停留下的任务会把整批新任务全部挡在门外,
+	// 用户看到的就是"点了下载列表里什么都没有")。只有 overwrite 策略
+	// 仍拒绝 —— 覆盖一个正被在跑任务写着的文件 = 两边都坏。
 	m.mu.Lock()
+	dup := false
 	for _, t := range m.tasks {
 		if t.name == name && t.outPath == outPath && t.status() != "done" {
-			m.mu.Unlock()
-			return "", errors.New("相同任务已在列表中")
+			dup = true
+			break
 		}
 	}
 	m.mu.Unlock()
+	if dup && policy == "overwrite" {
+		return "", errors.New("相同任务已在列表中 (如需重下请先移除旧任务)")
+	}
 
 	// 冲突处理 (v0.12): 目标文件/断点已存在 → 按策略改名或覆盖。
 	// 断点续传 (.afdstate 存在的任务恢复) 不经过这里, 不受影响。
@@ -1409,6 +1536,7 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 	t.chunkSize = chunkSize
 	t.expectSHA256 = expectSHA // v0.16.0: 预期指纹 (完成时自动比对 ✓/✗)
 	t.startAt = startAt        // v0.20.0: 定时开始
+	t.validator = validator    // v0.25.4: 续传变更校验串
 	if len(hls) > 0 {
 		t.hls = hls
 		t.chunks = buildHLSChunks(len(hls)) // 段 i → chunks[i] (覆盖 buildChunks 的占位)
@@ -1493,6 +1621,11 @@ func (m *Manager) StartMultiTask(name string, sources []Source, outDir string, c
 
 // startMulti: 真正的多源任务入口 (relPath 非空 = 来自服务器文件库)。
 // policy: 冲突策略 ("": 用设置默认; 确认框流程会带显式选择)。
+//
+// v0.25.5 起任务先行 (IDM 语义: 点下载, 列表立刻有行): 任务以 probing 态
+// 同步入列, 源探测 (每源最长 20s, 批量导入下延迟会被放大成分钟级空白)
+// 全部挪到后台; 探测定型 (分段/单流/多源取舍、指纹、磁盘复查) 后自动
+// 请求启动。批量导入因此秒级出全量条目, 不再有"点了下载列表是空的"。
 func (m *Manager) startMulti(relPath, name string, sources []Source, outDir string, conns int, policy string, headers map[string]string, startAt time.Time) (string, error) {
 	if len(sources) == 0 {
 		return "", errors.New("至少需要一个下载源")
@@ -1522,11 +1655,32 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 	if conns < 1 {
 		conns = 1
 	}
+	// 任务先行: size/模式未知, 以占位形态入列 (probing 态挡住启动)。
+	id, err := m.createTask(name, relPath, sources, outDir, conns, 0, false, policy, "", startAt, nil, "")
+	if err != nil {
+		return "", err
+	}
+	t := m.task(id)
+	if t == nil {
+		return id, nil
+	}
+	t.mu.Lock()
+	t.probing = true
+	t.mu.Unlock()
+	t.logf("已创建, 正在探测 %d 个源…", len(sources))
+	go m.finalizeProbing(t, sources, relPath)
+	return id, nil
+}
 
+// finalizeProbing: 后台探测定型 —— 探测各源 → 取舍多源/单流 → 回填任务的
+// size/分段/校验串/预期指纹 → 磁盘复查 → 解除 probing 并请求启动。
+// 探测全失败 = 降级单流 (v0.25.2 语义, 说明写任务日志)。
+func (m *Manager) finalizeProbing(t *task, sources []Source, relPath string) {
 	type probed struct {
 		src     Source
 		size    int64
 		rangeOK bool
+		val     string
 	}
 	var ok []probed
 	var lastErr error
@@ -1536,37 +1690,43 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 			lastErr = err
 			continue
 		}
-		ok = append(ok, probed{src: s, size: p.size, rangeOK: p.rangeOK})
+		ok = append(ok, probed{src: s, size: p.size, rangeOK: p.rangeOK, val: p.validator})
+	}
+	removed := false
+	t.mu.Lock()
+	removed = t.removed
+	t.mu.Unlock()
+	if removed {
+		t.mu.Lock()
+		t.probing = false
+		t.mu.Unlock()
+		return
 	}
 	if len(ok) == 0 {
-		// v0.25.2: 探测全失败 (慢链路超时/防盗链) → 降级单流 size 未知建任务,
-		// 不再直接报错 —— 批量导入点下载就必须有任务出现, 下载期再重试。
-		for i := range sources {
-			if sources[i].Kind == "url" {
-				sources[i].Headers = map[string]string{}
-			}
-		}
-		// lastErr 带进任务错误串 (下载期一目了然为何 size 未知)
-		id, cerr := m.createTask(name, relPath, sources, outDir, conns, 0, true, policy, "", startAt, nil)
-		if cerr == nil {
-			if tt := m.task(id); tt != nil {
-				tt.mu.Lock()
-				tt.errStr = "探测失败, 已按单流模式创建 (未知大小): " + errText(lastErr)
-				tt.mu.Unlock()
-			}
-		}
-		return id, cerr
+		// 探测全失败 (慢链路超时/防盗链) → 降级单流 size 未知, 下载期再重试。
+		// 保留用户/站点认证头; 原因写任务日志 (不占 errStr —— 那是故障语义)。
+		t.mu.Lock()
+		t.stream = true
+		t.conns = 1
+		t.mu.Unlock()
+		t.logf("探测失败, 按单流模式下载 (未知大小): %s", errText(lastErr))
+		m.finishProbingAndStart(t)
+		return
 	}
-	size := ok[0].size
+	// 参考大小优先取"探测到真实大小"的源 (首源未知时不再丢掉有真实大小的源);
 	// 各源大小必须一致 —— 尺寸不同的源供流会写坏文件, 直接剔除。
+	size := int64(0)
+	for _, p := range ok {
+		if p.size > 0 {
+			size = p.size
+			break
+		}
+	}
 	var same []probed
 	for _, p := range ok {
 		if p.size == size {
 			same = append(same, p)
 		}
-	}
-	if len(same) == 0 {
-		return "", fmt.Errorf("各源文件大小不一致 (%d vs %d), 无法合并下载", size, ok[1].size)
 	}
 	var ranged []probed
 	for _, p := range same {
@@ -1574,7 +1734,9 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 			ranged = append(ranged, p)
 		}
 	}
-	stream := len(ranged) == 0
+	// size 未知 (<=0) 强制单流 —— 分段模式靠 buildChunks(size) 切段,
+	// size=0 切出 0 个段, 任务建出来瞬间"全部完成" (空文件)。
+	stream := len(ranged) == 0 || size <= 0
 	final := same
 	if !stream {
 		final = ranged
@@ -1583,12 +1745,70 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 	for _, p := range final {
 		finalSources = append(finalSources, p.src)
 	}
-	// v0.16.0 预期指纹: 服务端 (v3.19.78) /api/files/sha256 提供下载根文件
-	// 指纹 —— 拉一次填 expectSHA256, 下载完自动比对 (✓/✗)。任何失败都静默
-	// 跳过 (旧面板无此端点 / 大文件未缓存 404), 行为同旧版, 绝不挡下载。
-	// 同名文件多源 = 集群同步出的同一份内容, 任一 AFD 源问一次即可。
+	// v0.16.0 预期指纹: 服务端 /api/files/sha256 提供下载根文件指纹, 完成
+	// 后自动比对 (✓/✗)。任何失败都静默跳过, 绝不挡下载。
 	expectSHA := m.fetchExpectSHA(relPath, finalSources)
-	return m.createTask(name, relPath, finalSources, outDir, conns, size, stream, policy, expectSHA, startAt, nil)
+	// 变更校验串 (ETag/Last-Modified) 取自首个入选源 —— 续传比对用。
+	validator := ""
+	if len(final) > 0 {
+		validator = final[0].val
+	}
+	t.mu.Lock()
+	if stream {
+		t.stream = true
+		t.conns = 1
+		if size > 0 {
+			// CL 已知必须回填 —— 单流完成时的"实收 ≠ Content-Length = 短收
+			// 判失败"校验全靠它; 丢了它半截文件又会静默标成已完成
+			t.size = size
+		}
+	} else {
+		t.size = size
+		t.validator = validator
+		t.chunks = buildChunks(size, t.chunkSize)
+	}
+	// v0.25.5: 按探测结论重建源列表 (剔除大小不一致/不支持 Range 的源) ——
+	// 旧版在 createTask 前就过滤, 任务先行后必须在这里补上, 否则不一致的
+	// 源照样供流写坏文件。workers 未启动 (probing), 换列表安全。
+	states := make([]*sourceState, 0, len(finalSources))
+	for _, s := range finalSources {
+		states = append(states, &sourceState{src: s, size: size})
+	}
+	t.sources = states
+	// 锁定入口节点按最终首源重算 (原首源可能已被剔除)
+	if m.PinEntry() && len(finalSources) > 0 {
+		t.pinHost = sourceHost(finalSources[0])
+	}
+	t.expectSHA256 = expectSHA
+	t.mu.Unlock()
+	// 磁盘复查 (创建时大小未知没查成): 剩余 < 文件大小 → 停在失败态等人工
+	if size > 0 {
+		if free := DiskFree(filepath.Dir(t.outPath)); free >= 0 && free < size {
+			t.mu.Lock()
+			t.errStr = fmt.Sprintf("磁盘空间不足: 需要 %s, 目标盘仅剩 %s", humanBytes(size), humanBytes(free))
+			t.paused = true
+			t.probing = false
+			t.mu.Unlock()
+			t.logf("探测完成: %s, 磁盘空间不足", humanBytes(size))
+			return
+		}
+	}
+	t.logf("探测完成: %s, %d 个可用源, %s", humanBytes(size), len(finalSources),
+		map[bool]string{true: "单流模式", false: "分段模式"}[stream])
+	m.finishProbingAndStart(t)
+}
+
+// finishProbingAndStart: 解除 probing 并请求启动 —— 探测期间用户按了暂停
+// 就不启动 (v0.25.5 修复: 旧路径 launch 会清 paused, 用户按的暂停被探测
+// 收尾覆盖, 任务照跑不误)。
+func (m *Manager) finishProbingAndStart(t *task) {
+	t.mu.Lock()
+	paused := t.paused
+	t.probing = false
+	t.mu.Unlock()
+	if !paused {
+		m.requestStart(t)
+	}
 }
 
 // fetchExpectSHA: 按 relPath 向首个 AFD 源所属面板查文件指纹。
@@ -1876,6 +2096,9 @@ func (m *Manager) Pause(id string) {
 	t.paused = true
 	t.queued = false
 	t.resumeReq = false
+	if t.hlsCond != nil {
+		t.hlsCond.Broadcast() // v0.25.4: 唤醒按序写入者退出 (否则挂着等下一段)
+	}
 	t.mu.Unlock()
 	// v0.17.0: 暂停即强制落盘断点状态 —— 防抖尾部定时器可能还没到点,
 	// 进程这时退出会丢最后一两个段的进度 (幂等可重下, 但没必要)。
@@ -1930,8 +2153,12 @@ func (m *Manager) Remove(id string) {
 	t.removed = true
 	t.paused = true
 	t.resumeReq = false
+	if t.hlsCond != nil {
+		t.hlsCond.Broadcast() // v0.25.4: 唤醒写入者 (挂着 cond.Wait 就 wg.Wait 永不归)
+	}
 	t.mu.Unlock()
 	t.cancel()
+	t.closeFile() // v0.25.4: 暂停中的任务句柄还开着, 不关 = Windows 下半成品删不掉
 	_ = os.Remove(t.outPath + stateSuffix)
 	m.mu.Lock()
 	delete(m.tasks, id)
@@ -1995,13 +2222,21 @@ func (m *Manager) States() []TaskView {
 				verify = "mismatch"
 			}
 		}
-		// IDM 式信息: 已用秒数 + 平均速度 (下载中; 基准 = 首次开始时刻)
+		// IDM 式信息: 已用秒数 + 平均速度 (下载中)。v0.25.4 起基准是
+		// 累计活跃时长 (activeNanos + 本轮已跑时间) —— 旧版用 startedAt
+		// 直减, 暂停一晚"已用 3 分钟"会被算成"已用 9 小时"。
+		// (此块在大 t.mu 临界区内, running/launchedAt 直接读 —— 这里再
+		// Lock 一次 = 自死锁)
 		var elapsedSec int64
 		var avgSpeed float64
-		if st == "down" && !t.startedAt.IsZero() {
-			elapsedSec = int64(now.Sub(t.startedAt).Seconds())
+		if st == "down" {
+			elapsed := t.activeNanos.Load()
+			if t.running && !t.launchedAt.IsZero() {
+				elapsed += int64(time.Since(t.launchedAt))
+			}
+			elapsedSec = elapsed / int64(time.Second)
 			if elapsedSec > 0 && done > 0 {
-				avgSpeed = float64(done) / float64(elapsedSec) / (1 << 20)
+				avgSpeed = float64(done) / float64(elapsed) * 1e9 / (1 << 20)
 			}
 		}
 		qpos := queuePos[t.id]
@@ -2468,7 +2703,7 @@ func (m *Manager) StartHLS(rawURL, name, outDir string, conns int, policy string
 	if name == "" {
 		name = hlsNameFrom(u)
 	}
-	return m.createTask(name, "", []Source{{URL: u, Label: sourceHostOf(u), Kind: "url"}}, outDir, conns, 0, false, policy, "", time.Time{}, pl.Segments)
+	return m.createTask(name, "", []Source{{URL: u, Label: sourceHostOf(u), Kind: "url"}}, outDir, conns, 0, false, policy, "", time.Time{}, pl.Segments, "")
 }
 
 // hlsNameFrom: 从 URL/主列表推断输出名 (.ts 容器)。

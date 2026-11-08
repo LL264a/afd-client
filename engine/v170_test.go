@@ -91,6 +91,14 @@ func waitStatus(t *testing.T, m *Manager, id string, statuses ...string) TaskVie
 			}
 			for _, s := range statuses {
 				if st.Status == s {
+					// v0.25.4: done 的语义含完成收尾 (断点清理/哈希起算/
+					// 历史入账统一在 finisher) —— 等收尾标志, 否则断言
+					// 收尾产物的用例会和收尾赛跑。
+					if s == "done" {
+						if tk := m.task(id); tk == nil || !tk.finished.Load() {
+							break
+						}
+					}
 					return st
 				}
 			}

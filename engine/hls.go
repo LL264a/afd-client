@@ -9,9 +9,8 @@ package engine
 // 不支持 live 直播流 (无 #EXT-X-ENDLIST 时报错)。
 
 import (
-	"context"
-	"sync"
 	"bufio"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"errors"
@@ -22,6 +21,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -180,7 +180,6 @@ func (c *Client) fetchHLSPlaylist(rawURL string) (*hlsPlaylist, error) {
 	}
 	return parseHLS(body, rawURL)
 }
-
 
 // fetchText: GET 文本 (下载客户端, 带 UA/认证; 30s 超时)。
 func (c *Client) fetchText(rawURL string) (string, string, error) {
@@ -347,7 +346,13 @@ func (c *Client) fetchHLSSegment(ctx context.Context, seg hlsSegment, seq int64)
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return nil, &HTTPError{Code: resp.StatusCode}
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	// v0.25.4: 挂全局限速器 —— 旧版 HLS 分段绕过令牌桶, 开着限速 HLS
+	// 照样满速跑。
+	var body io.Reader = resp.Body
+	if l := c.limiter.Load(); l != nil {
+		body = &rateReader{r: resp.Body, l: l, ctx: ctx}
+	}
+	data, err := io.ReadAll(io.LimitReader(body, 64<<20))
 	if err != nil {
 		return nil, err
 	}

@@ -451,6 +451,18 @@ type probeResult struct {
 	size    int64  // 文件总长 (字节)
 	rangeOK bool   // 服务器是否支持 Range (决定能否分段)
 	name    string // Content-Disposition 文件名 (空 = 未知, 上层回退 URL 推断)
+	// validator v0.25.4: 文件变更校验串 (ETag 优先, 回退 Last-Modified)。
+	// IDM 断点续传的 If-Range 语义: 续传前两侧都有且不等 = 服务器文件
+	// 已更换, 按旧偏移续写会拼出损坏文件 —— 断点作废重下。
+	validator string
+}
+
+// responseValidator: 从响应头取变更校验串 (ETag 优先, 回退 Last-Modified)。
+func responseValidator(h http.Header) string {
+	if v := h.Get("ETag"); v != "" {
+		return v
+	}
+	return h.Get("Last-Modified")
 }
 
 // contentDispositionName: 从 Content-Disposition 头取文件名 (取不到返回 "")。
@@ -539,18 +551,19 @@ func (c *Client) probeHead(ctx context.Context, s Source) (probeResult, bool, er
 	}
 	defer resp.Body.Close()
 	name := contentDispositionName(resp.Header.Get("Content-Disposition"))
+	val := responseValidator(resp.Header)
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		total := contentRangeTotal(resp.Header.Get("Content-Range"))
 		if total <= 0 {
 			return probeResult{}, false, fmt.Errorf("Content-Range 无总长")
 		}
-		return probeResult{size: total, rangeOK: true, name: name}, true, nil
+		return probeResult{size: total, rangeOK: true, name: name, validator: val}, true, nil
 	case http.StatusOK:
 		if resp.ContentLength <= 0 {
 			return probeResult{}, false, fmt.Errorf("HEAD 无 Content-Length")
 		}
-		return probeResult{size: resp.ContentLength, rangeOK: false, name: name}, true, nil
+		return probeResult{size: resp.ContentLength, rangeOK: false, name: name, validator: val}, true, nil
 	}
 	return probeResult{}, false, fmt.Errorf("HTTP %d", resp.StatusCode)
 }
@@ -574,7 +587,7 @@ func (c *Client) probeHeadPlain(ctx context.Context, s Source) (probeResult, err
 	if resp.ContentLength <= 0 {
 		return probeResult{}, fmt.Errorf("响应无 Content-Length")
 	}
-	return probeResult{size: resp.ContentLength, rangeOK: false, name: name}, nil
+	return probeResult{size: resp.ContentLength, rangeOK: false, name: name, validator: responseValidator(resp.Header)}, nil
 }
 
 // probeGet: GET + Range 探测 —— 权威判定 Range 支持。
@@ -591,18 +604,19 @@ func (c *Client) probeGet(ctx context.Context, s Source) (probeResult, bool, err
 	}
 	defer resp.Body.Close() // 200 时整份 body 直接丢弃, 不下载
 	name := contentDispositionName(resp.Header.Get("Content-Disposition"))
+	val := responseValidator(resp.Header)
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		total := contentRangeTotal(resp.Header.Get("Content-Range"))
 		if total <= 0 {
 			return probeResult{}, false, fmt.Errorf("Content-Range 无总长")
 		}
-		return probeResult{size: total, rangeOK: true, name: name}, true, nil
+		return probeResult{size: total, rangeOK: true, name: name, validator: val}, true, nil
 	case http.StatusOK:
 		if resp.ContentLength <= 0 {
 			return probeResult{}, false, fmt.Errorf("响应无 Content-Length")
 		}
-		return probeResult{size: resp.ContentLength, rangeOK: false, name: name}, true, nil
+		return probeResult{size: resp.ContentLength, rangeOK: false, name: name, validator: val}, true, nil
 	}
 	return probeResult{}, false, fmt.Errorf("HTTP %d", resp.StatusCode)
 }
