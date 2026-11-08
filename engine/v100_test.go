@@ -129,22 +129,36 @@ func TestV100_StartURLBatch(t *testing.T) {
 	results := m.StartURLBatch([]string{
 		srv.URL + "/a.bin",
 		srv.URL + "/b.bin",
-		"notaurl",
+		"http://127.0.0.1:1/nx.bin", // 探测必败 (端口 1 拒连) → 降级单流 // 探测必败 (端口 1 拒连) → 降级单流
 		"",
 	}, outDir, 2)
-	if len(results) != 3 { // 空串被跳过
-		t.Fatalf("results = %d 条, 期望 3", len(results))
+	if len(results) != 4 { // v0.25.2: 结果按入参序回填, 空串占位
+		t.Fatalf("results = %d 条, 期望 4", len(results))
+	}
+	if results[3].URL != "" && results[3].ID != "" {
+		t.Fatal("空串不应创建任务")
 	}
 	okCount, errCount := 0, 0
 	for _, r := range results {
+		if r.ID == "" && r.Err == "" {
+			continue // 空串占位 (既非成功也非失败)
+		}
 		if r.Err == "" {
 			okCount++
 		} else {
 			errCount++
 		}
 	}
-	if okCount != 2 || errCount != 1 {
-		t.Fatalf("ok=%d err=%d, 期望 2/1 (坏链接逐条报错, 不拖垮整批)", okCount, errCount)
+	// v0.25.2: "notaurl" 探测失败不再报错, 降级为单流任务 (ok=3 含降级);
+	// 空串占位 (无 ID 无 Err) 单列
+	degraded := 0
+	for _, r := range results {
+		if strings.Contains(r.URL, ":1/") && r.Err == "" && r.ID != "" {
+			degraded++
+		}
+	}
+	if okCount != 3 || errCount != 0 || degraded != 1 {
+		t.Fatalf("ok=%d err=%d degraded=%d, 期望 3/0/1 (探测失败降级单流, 空串占位不计)", okCount, errCount, degraded)
 	}
 }
 

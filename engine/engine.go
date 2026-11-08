@@ -994,7 +994,7 @@ func (t *task) status() string {
 		}
 	}
 	// v0.24.0: HLS 任务 size 未知 (按段计) —— 全段写入即完成
-	if (t.size > 0 && done >= t.size) || (len(t.hls) > 0 && allDone) {
+	if (t.size > 0 && done >= t.size) || (len(t.hls) > 0 && allDone) || (t.stream && t.size == 0) {
 		return "done"
 	}
 	if t.paused {
@@ -1533,10 +1533,23 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 		ok = append(ok, probed{src: s, size: p.size, rangeOK: p.rangeOK})
 	}
 	if len(ok) == 0 {
-		if lastErr == nil {
-			lastErr = errors.New("没有可用源")
+		// v0.25.2: 探测全失败 (慢链路超时/防盗链) → 降级单流 size 未知建任务,
+		// 不再直接报错 —— 批量导入点下载就必须有任务出现, 下载期再重试。
+		for i := range sources {
+			if sources[i].Kind == "url" {
+				sources[i].Headers = map[string]string{}
+			}
 		}
-		return "", fmt.Errorf("探测文件大小失败: %v", lastErr)
+		// lastErr 带进任务错误串 (下载期一目了然为何 size 未知)
+		id, cerr := m.createTask(name, relPath, sources, outDir, conns, 0, true, policy, "", startAt, nil)
+		if cerr == nil {
+			if tt := m.task(id); tt != nil {
+				tt.mu.Lock()
+				tt.errStr = "探测失败, 已按单流模式创建 (未知大小): " + errText(lastErr)
+				tt.mu.Unlock()
+			}
+		}
+		return id, cerr
 	}
 	size := ok[0].size
 	// 各源大小必须一致 —— 尺寸不同的源供流会写坏文件, 直接剔除。
@@ -1657,21 +1670,33 @@ type BatchResult struct {
 // StartURLBatch: 批量导入 —— 每条链接各建一个任务 (IDM 的 Import Batch)。
 // 与多源合并 (StartMultiTask) 是两回事: 这里的多行 = 多个不同文件。
 func (m *Manager) StartURLBatch(urls []string, outDir string, conns int) []BatchResult {
-	out := make([]BatchResult, 0, len(urls))
-	for _, u := range urls {
+	// v0.25.2: 并发 8 路创建 (旧版串行逐条同步探测, 慢链路下 56 条 =
+	// 前端卡 18 分钟无任何任务出现)。结果按入参顺序回填。
+	out := make([]BatchResult, len(urls))
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i, u := range urls {
 		u = strings.TrimSpace(u)
+		out[i] = BatchResult{URL: u}
 		if u == "" {
 			continue
 		}
-		r := BatchResult{URL: u}
-		id, err := m.StartURL(u, outDir, conns)
-		if err != nil {
-			r.Err = errText(err)
-		} else {
-			r.ID = id
-		}
-		out = append(out, r)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, u string) {
+			defer wg.Done()
+			<-sem
+			r := BatchResult{URL: u}
+			id, err := m.StartURL(u, outDir, conns)
+			if err != nil {
+				r.Err = errText(err)
+			} else {
+				r.ID = id
+			}
+			out[i] = r
+		}(i, u)
 	}
+	wg.Wait()
 	return out
 }
 

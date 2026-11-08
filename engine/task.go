@@ -825,6 +825,11 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 //
 // 一个连接从头拉到尾, 边下边写。没有断点续传: 中途失败只能从头重下。
 func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
+	t.mu.Lock()
+	if len(t.chunks) == 0 {
+		t.chunks = []chunk{{start: 0, end: 0}} // size 未知单流: 占位段供完成记账
+	}
+	t.mu.Unlock()
 	// 源全部停用 (上次失败遗留) → 复位一轮再选 —— 对齐 pickSource 语义:
 	// 否则自动重试启动后源仍 down, 永远卡"所有源均不可用"且不再退避。
 	allDown := true

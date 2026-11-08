@@ -1108,18 +1108,21 @@ $("#batch-ok").addEventListener("click", async () => {
     urls = batchURLs();
     if (!urls.length) { toast("请先粘贴下载链接 (http/https)"); return; }
   }
-  try {
-    const results = await App.StartURLBatch(urls, saveDir, 8);
+  const n = urls.length;
+  $("#batch-dlg").hidden = true;
+  showView("dl");
+  toast("正在创建 " + n + " 个任务… (慢链路下探测可能要一会儿)");
+  batchProbeSeq++;
+  App.StartURLBatch(urls, saveDir, 8).then(results => {
     const fail = results.filter(r => r.err);
-    toast("已创建 " + (results.length - fail.length) + " 个任务" + (fail.length ? " · " + fail.length + " 个失败" : ""));
+    toast("已创建 " + (results.length - fail.length) + " / " + results.length + " 个任务" +
+      (fail.length ? " · " + fail.length + " 个失败 (链路超时)" : ""));
     if ($("#batch-auto").checked) {
-      try { await App.SetClipboardAuto(true); } catch (e) {}
+      try { App.SetClipboardAuto(true); } catch (e) {}
     }
-    batchProbeSeq++;
-    $("#batch-dlg").hidden = true;
-    showView("dl");
-    await pollTasks();
-  } catch (err) { toast("批量导入失败: " + err); }
+    pollTasks();
+  }).catch(err => { toast("批量导入失败: " + err); });
+  await pollTasks();
 });
 
 function batchURLs() {
