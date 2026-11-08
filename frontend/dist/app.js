@@ -25,6 +25,8 @@ const $$ = (s) => Array.from(document.querySelectorAll(s));
 const esc = (s) => { const d = document.createElement("div"); d.textContent = s == null ? "" : String(s); return d.innerHTML; };
 // ico: 动态行内嵌 SVG 图标 (sprite 见 index.html)
 const ico = (name) => `<svg class="ic"><use href="#i-${name}"/></svg>`;
+// parentDir: 取路径的父目录 (Windows \ 与 POSIX / 都认)。
+const parentDir = (p) => { const s = String(p || ""); const i = Math.max(s.lastIndexOf("\\"), s.lastIndexOf("/")); return i > 0 ? s.slice(0, i) : s; };
 // STATUS_LABEL: 全站统一的状态文案 (IDM 词汇)
 const STATUS_LABEL = { down: "下载中", queued: "排队中", scheduled: "定时中", probing: "探测中", done: "下载完成", error: "下载失败", paused: "已暂停" };
 const fmtSize = (b) => b >= GB ? (b / GB).toFixed(2) + " GB" : b >= MB ? (b / MB).toFixed(0) + " MB" : b + " B";
@@ -216,16 +218,18 @@ function renderLibrary() {
     }).join("");
   }
 
-  // 本地层渲染 (每行: 打开文件 + 删除 — 管理功能)
+  // 本地层渲染 (每行: 打开文件 + 打开文件夹 + 删除 — 管理功能)
   const ltb = $("#lib-local-body");
   ltb.innerHTML = localShown.map(f => {
     const key = f.local_path || f.path;
-    return '<tr><td><input type="checkbox" class="loc-chk" data-path="' + esc(key) + '"' + (locSel.has(key) ? " checked" : "") + '></td>' +
+    const dir = parentDir(key);
+    return '<tr data-lib-loc-row="' + esc(key) + '"><td><input type="checkbox" class="loc-chk" data-path="' + esc(key) + '"' + (locSel.has(key) ? " checked" : "") + '></td>' +
     '<td class="fname" title="' + esc(key) + '"><svg class="ic" style="color:var(--muted);margin-right:8px"><use href="#i-file"/></svg>' + esc(f.name) + '</td>' +
     '<td class="num">' + fmtSize(f.size) + '</td>' +
     '<td class="num">' + esc(f.mod_time || "") + '</td>' +
     '<td><div class="rowbtns" style="justify-content:flex-end">' +
     '<button class="btn primary" data-lib-openfile="' + esc(f.path) + '" data-lib-local="' + esc(f.local_path) + '" style="padding:4px 10px">' + ico("folder-open") + '打开文件</button>' +
+    '<button class="btn" data-lib-opendir="' + esc(dir) + '" title="打开所在文件夹" style="padding:4px 10px">' + ico("folder") + '打开文件夹</button>' +
     '<button class="btn danger" data-lib-delfile="' + esc(key) + '" style="padding:4px 10px">' + ico("trash") + '删除</button>' +
     '</div></td></tr>';
   }).join("");
@@ -357,6 +361,12 @@ document.body.addEventListener("click", async (e) => {
   const openfile = e.target.closest("[data-lib-openfile]");
   if (openfile) {
     App.OpenPath(openfile.dataset.libLocal).then(() => toast("已打开文件")).catch(err => toast("打开失败: " + err));
+    return;
+  }
+  // 打开所在文件夹 (v0.26.0 T2, R1)
+  const opendir = e.target.closest("[data-lib-opendir]");
+  if (opendir) {
+    App.OpenDir(opendir.dataset.libOpendir).then(() => toast("已打开文件夹")).catch(err => toast("打开文件夹失败: " + err));
     return;
   }
   const retry = e.target.closest("[data-lib-retry]");

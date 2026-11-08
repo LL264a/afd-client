@@ -497,6 +497,16 @@ body.has-bg .side { backdrop-filter: blur(24px) saturate(1.35); -webkit-backdrop
 .selall input { accent-color: var(--brand); width: 14px; height: 14px; cursor: pointer; }
 .tbl input[type="checkbox"] { accent-color: var(--brand); width: 14px; height: 14px; cursor: pointer; }
 
+/* ---- 文件库表格对齐 (IDM 式: 定宽列 + 等宽数字 + 省略号, v0.26.0 T2) ----
+   之前各列宽度由内容撑开, "大小/修改时间" 表头左对齐而数据右对齐, 看着
+   是散的。table-layout:fixed 让列宽只由表头决定, 两层表格列宽一致。 */
+.lib-tbl { table-layout: fixed; }
+.lib-tbl th, .lib-tbl td { height: 38px; }
+.lib-tbl th.num, .lib-tbl td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.lib-tbl td.fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-tbl td.fname .ic { vertical-align: -2px; }
+.lib-tbl .rowbtns { flex-wrap: nowrap; }
+
 /* ---- 壁纸活跃时: 页头/面包屑玻璃底; 分组卡片自身已是玻璃面 ---- */
 body.has-bg .viewhead,
 body.has-bg .crumbs {

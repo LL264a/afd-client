@@ -117,7 +117,7 @@ setTimeout(() => {
   // 注入一个游客直链任务 + 一个集群任务, 然后直接调用内部渲染
   const appjs2 = appjs.replace(
     /\(async function init\(\) \{[\s\S]*?\)\(\);/,
-    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; global.__srcStatsOf = srcStatsOf; })();"
+    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibLocalFiles = (f) => { libLocalFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; global.__srcStatsOf = srcStatsOf; })();"
   );
   new Function(appjs2)();
 
@@ -248,6 +248,20 @@ setTimeout(() => {
     global.__renderLibrary();
     const all = el("lib-body")._html;
     check(all.includes("ubuntu.iso") && all.includes("movie.mp4"), "清空搜索恢复全部");
+
+    // --- 本地文件库: 打开文件夹 + 表格对齐 (v0.26.0 T2, R1/R2) ---
+    global.__setLibLocalFiles([
+      { name: "movie.mp4", path: "movie.mp4", local_path: "E:\\Download\\movie.mp4", size: 4096, mod_time: "11-02 10:00", downloaded: true, local_only: true },
+    ]);
+    global.__renderLibrary();
+    const ltb = el("lib-local-body")._html;
+    check(ltb.includes("打开文件夹"), "本地行有「打开文件夹」按钮");
+    check(ltb.includes('data-lib-opendir="E:\\Download"'), "「打开文件夹」按钮带的是文件所在目录");
+    check(ltb.includes('data-lib-openfile='), "本地行仍有「打开文件」按钮");
+    check(appjs.includes("App.OpenDir"), "app.js 接线打开文件夹 (App.OpenDir)");
+    check(html.includes("lib-tbl"), "文件库两张表都有对齐样式类 (lib-tbl)");
+    check(css.includes(".lib-tbl") && css.includes("table-layout: fixed"), "文件库表格定宽列 (表头宽度即列宽)");
+    check(css.includes(".lib-tbl") && css.includes("text-overflow: ellipsis"), "文件库名称列超长省略号");
 
     // --- 进度条同序同色 (v0.8.2 修的错位) + 按实际供数节点记账 (v0.8.4) ---
     // v0.8.4 起 per_node (实际供数节点, 引擎按 Label 字母序稳定输出) 是
