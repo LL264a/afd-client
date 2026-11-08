@@ -506,6 +506,8 @@ body.has-bg .side { backdrop-filter: blur(24px) saturate(1.35); -webkit-backdrop
 .lib-tbl td.fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lib-tbl td.fname .ic { vertical-align: -2px; }
 .lib-tbl .rowbtns { flex-wrap: nowrap; }
+/* 行内按钮不许被挤扁 —— 否则「打开文件」会折成两行, 表格高度就飘了 */
+.lib-tbl .rowbtns > .btn { flex: none; white-space: nowrap; }
 
 /* ---- 文件库表头排序 (v0.26.0 T3): 三态循环 无→升→降→无 ---- */
 .lib-tbl th.sortable { cursor: pointer; user-select: none; }

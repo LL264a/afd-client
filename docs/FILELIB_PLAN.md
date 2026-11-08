@@ -30,7 +30,12 @@
 - **仓库当前有未提交的 v0.25.4 / v0.25.5 改动** (下载核心修复 + 任务先行)。开工第一件事: 先跑 `go test ./engine/` 确认绿, 然后按 §5 的提交顺序先提交这批旧改动, 再开始本计划的提交。
 - 构建/验证命令:
   - `go build ./...`、`go vet ./engine/`、`go test ./engine/ -count=1`、`node frontend/guest_task_render_test.js`
-  - 出 exe: `go build -trimpath -ldflags "-s -w -H windowsgui" -o afd-client.exe .`
+  - 出 exe: `go build -tags "desktop,production" -trimpath -ldflags "-s -w -H windowsgui" -o afd-client.exe .`
+    - ⚠ **必须带 `production` tag**: Wails 应用缺 tag 时编译**不报错**, 但启动时弹
+      一个 "Wails applications will not build without the correct build tags" 错误框,
+      窗口都出不来。本计划原先写的命令漏了这个 tag —— 照着走的 exe 是坏的。
+    - 正规入口是 `wails build` (本机: `C:\Users\ll264\go\bin\wails.exe`), 它自动带
+      正确的 tag; 只想出个 exe 用上面的 go build 也行。
   - 部署: 覆盖 `E:\Work\DeepSeek\afd\afd-client.exe` (客户端在跑会锁文件, 关掉再覆盖)
 
 ---
