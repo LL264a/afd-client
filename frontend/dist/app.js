@@ -620,6 +620,168 @@ document.body.addEventListener("dblclick", (e) => {
   }
 });
 
+// ---- 滑动框选 (rubber-band, v0.26.0 T7, R6) ----
+//
+// Windows 资源管理器的「橡皮筋选择」: 在表格空白处按下左键拖动, 画一个半透明
+// 选框, 与选框相交的条目被选中, 方向任意 (从下往上滑也行)。
+// Web 没有原生 API, 必须自绘 —— 三件套:
+//   ① pointerdown 记起点 (排除按钮/勾选框/表头), setPointerCapture
+//   ② pointermove 画 position:fixed 的选框 (视口坐标, 与行的
+//      getBoundingClientRect 同一坐标系 → 滚动时自动正确)
+//   ③ 每次移动对候选行求交, 交叠 = 选中
+//
+// container: 表格容器; rowSelector: 行选择器;
+// isSelected(key) → 是否已选; setSelected(key, on) → 写回选择集。
+function attachRubberBand(container, rowSelector, isSelected, setSelected) {
+  if (!container || !container.addEventListener) return;
+  const keyOf = (tr) => (tr.dataset ? tr.dataset.libKey : "");
+  const rowsOf = () => Array.from(container.querySelectorAll(rowSelector));
+
+  let curX = 0, curY = 0, startX = 0, startY = 0;
+  let active = false, moved = false, baseSel = null, anchorKey = null;
+
+  const box = document.createElement("div");
+  box.className = "rubber-band";
+  box.style.display = "none";
+  document.body.appendChild(box);
+
+  // applySel: 把几何选区落到行上 (Ctrl 追加 / Shift 范围 / 无修饰 = 从零选)。
+  const applySel = () => {
+    const l = Math.min(startX, curX), t = Math.min(startY, curY);
+    const r = Math.max(startX, curX), b = Math.max(startY, curY);
+    const rows = rowsOf();
+    const hit = [];
+    for (const tr of rows) {
+      const bb = tr.getBoundingClientRect();
+      if (bb.right > l && bb.left < r && bb.bottom > t && bb.top < b) hit.push(tr);
+    }
+    // Ctrl = 追加: 只增不减, 基线快照里的选中项一律保留
+    if (baseSel) {
+      for (const tr of hit) {
+        const k = keyOf(tr);
+        if (!isSelected(k)) setSelected(k, true);
+      }
+      return;
+    }
+    const desired = new Set();
+    if (anchorKey && rows.length) {
+      // Shift = 范围: 锚点行 → 命中区间 (按 DOM 序)
+      const ai = rows.findIndex(tr => keyOf(tr) === anchorKey);
+      const hi = hit.length ? rows.lastIndexOf(hit[hit.length - 1]) : -1;
+      if (ai >= 0 && hi >= 0) {
+        const lo = Math.min(ai, hi), hh = Math.max(ai, hi);
+        for (let i = lo; i <= hh; i++) desired.add(keyOf(rows[i]));
+      }
+    } else {
+      for (const tr of hit) desired.add(keyOf(tr));
+    }
+    for (const tr of rows) {
+      const k = keyOf(tr);
+      const want = desired.has(k);
+      if (!!isSelected(k) !== want) setSelected(k, want);
+    }
+  };
+
+  container.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;                                 // 只左键
+    if (e.target.closest("button, input, a, label, thead")) return; // 按钮/勾选框/表头不启动
+    const tr = e.target.closest(rowSelector);
+    startX = curX = e.clientX; startY = curY = e.clientY;
+    active = true; moved = false;
+    const rows = rowsOf();
+    // Ctrl = 追加 (基线快照); Shift = 从锚点行起算范围
+    baseSel = (e.ctrlKey || e.metaKey) ? new Set(rows.map(keyOf).filter(k => isSelected(k))) : null;
+    anchorKey = null;
+    if (e.shiftKey) {
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (isSelected(keyOf(rows[i]))) { anchorKey = keyOf(rows[i]); break; }
+      }
+      if (!anchorKey && tr) anchorKey = keyOf(tr);
+    }
+    try { container.setPointerCapture(e.pointerId); } catch (err) { /* 老 WebView 不支持就算了 */ }
+    e.preventDefault();   // 顺带禁掉文字选中
+  });
+
+  container.addEventListener("pointermove", (e) => {
+    if (!active) return;
+    curX = e.clientX; curY = e.clientY;
+    if (!moved && (Math.abs(curX - startX) > 3 || Math.abs(curY - startY) > 3)) moved = true;
+    if (!moved) return;
+    box.style.display = "block";
+    box.style.left = Math.min(startX, curX) + "px";
+    box.style.top = Math.min(startY, curY) + "px";
+    box.style.width = Math.abs(curX - startX) + "px";
+    box.style.height = Math.abs(curY - startY) + "px";
+    applySel();
+  });
+
+  const finish = (e) => {
+    if (!active) return;
+    active = false;
+    box.style.display = "none";
+    try { container.releasePointerCapture(e.pointerId); } catch (err) {}
+    if (!moved) return;   // 移动 <3px = 普通点击, 不动选择集
+    applySel();           // 最后一帧: 以松手位置定稿
+  };
+  container.addEventListener("pointerup", finish);
+  container.addEventListener("pointercancel", finish);
+}
+
+// libSelWriter: 选择集写回 (框选/全选共用) —— 改集合 + 同步勾选框 + 刷新计数。
+function libSelWriter(kind) {
+  const set = kind === "loc" ? locSel : srvSel;
+  const cls = kind === "loc" ? ".loc-chk" : ".srv-chk";
+  return (key, on) => {
+    if (on) set.add(key); else set.delete(key);
+    // 直接按 key 找那一个勾选框 —— 框选时每帧会写很多行, 扫全表是 O(n²)
+    let box = null;
+    try {
+      const esc = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(key) : key.replace(/["\\]/g, "\\$&");
+      box = document.querySelector(cls + '[data-path="' + esc + '"]');
+    } catch (e) { box = null; }
+    if (!box) box = Array.from(document.querySelectorAll(cls)).find(c => c.dataset.path === key);
+    if (box) box.checked = on;
+    updateLibBatchUI();
+  };
+}
+
+// libFocusLayer: 最近交互过的层 (Ctrl+A 全选哪一层)。
+let libFocusLayer = "loc";
+function markLibLayer(kind) { libFocusLayer = kind; }
+
+// 两层各挂一个框选
+attachRubberBand($("#lib-local-tbl"), "tr[data-lib-key]",
+  (k) => locSel.has(k), libSelWriter("loc"));
+attachRubberBand($("#lib-srv-tbl"), "tr[data-lib-key]",
+  (k) => srvSel.has(k), libSelWriter("srv"));
+
+// Ctrl+A: 全选当前层 (输入框聚焦时让位给输入框自己的全选)。
+document.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey) || String(e.key).toLowerCase() !== "a") return;
+  const t = e.target;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+  if (curView !== "lib") return;
+  const body = libFocusLayer === "loc" ? $("#lib-local-body") : $("#lib-body");
+  if (!body || !body.querySelectorAll) return;
+  const rows = body.querySelectorAll("tr[data-lib-key]");
+  if (!rows.length) return;
+  e.preventDefault();
+  const set = libFocusLayer === "loc" ? locSel : srvSel;
+  set.clear();
+  rows.forEach(tr => set.add(tr.dataset.libKey));
+  syncSelChecks();
+});
+
+// 交互某层 → 记住是哪一层 (Ctrl+A / Shift 锚点用)
+document.addEventListener("pointerdown", (e) => {
+  const tr = e.target.closest("tr[data-lib-row]");
+  if (tr) markLibLayer(tr.dataset.libRow);
+}, true);
+document.body.addEventListener("change", (e) => {
+  if (e.target.classList && e.target.classList.contains("loc-chk")) markLibLayer("loc");
+  if (e.target.classList && e.target.classList.contains("srv-chk")) markLibLayer("srv");
+});
+
 // renderCrumbs: 目录面包屑 (下载根 / 子目录逐级)。
 function renderCrumbs(p) {
   const box = $("#lib-crumbs");

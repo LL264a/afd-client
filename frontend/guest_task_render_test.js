@@ -352,6 +352,18 @@ setTimeout(() => {
     global.__renderLibrary();
     check(el("lib-local-body")._html.includes("data-lib-openfile"), "all 模式: 行内按钮恢复");
 
+    // --- 滑动框选 (v0.26.0 T7, R6) ---
+    check(appjs.includes("attachRubberBand"), "app.js 有橡皮筋选择实现");
+    check(appjs.includes("rubber-band"), "app.js 画橡皮筋选框");
+    check(css.includes(".rubber-band"), "橡皮筋选框有样式 (半透明 brand 色)");
+    check(appjs.includes("setPointerCapture"), "框选用 pointer capture (拖出表格也不丢)");
+    check(appjs.includes("getBoundingClientRect"), "框选按行的几何求交");
+    check(appjs.includes("pointermove") && appjs.includes("pointerup"), "框选处理 pointermove/pointerup");
+    check(html.includes('id="lib-local-tbl"') && html.includes('id="lib-srv-tbl"'), "两层表格各有 id (框选各自挂载)");
+    check(appjs.includes("tr[data-lib-key]"), "框选按行 key 定位");
+    check(appjs.includes("Ctrl+A") || (appjs.includes('"a"') && appjs.includes("libFocusLayer")), "Ctrl+A 全选当前层");
+    check(appjs.includes("libSelWriter"), "框选结果写回选择集并同步勾选框");
+
     // --- 进度条同序同色 (v0.8.2 修的错位) + 按实际供数节点记账 (v0.8.4) ---
     // v0.8.4 起 per_node (实际供数节点, 引擎按 Label 字母序稳定输出) 是
     // 字节账的权威口径; health (配置源) 只按 label 匹配补健康徽标。

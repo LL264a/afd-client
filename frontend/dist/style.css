@@ -513,6 +513,14 @@ body.has-bg .side { backdrop-filter: blur(24px) saturate(1.35); -webkit-backdrop
 .lib-tbl th.sorted { color: var(--brand); }
 .lib-tbl .sortind { display: inline-block; width: 12px; margin-left: 4px; font-size: 9px; vertical-align: 1px; }
 
+/* ---- 滑动框选 (v0.26.0 T7): 橡皮筋选框 (视口坐标, 跟随指针) ---- */
+.rubber-band {
+  position: fixed; z-index: 999; pointer-events: none;
+  background: color-mix(in srgb, var(--brand) 20%, transparent);
+  border: 1px solid var(--brand);
+  border-radius: 2px;
+}
+
 /* ---- 壁纸活跃时: 页头/面包屑玻璃底; 分组卡片自身已是玻璃面 ---- */
 body.has-bg .viewhead,
 body.has-bg .crumbs {
