@@ -67,7 +67,7 @@ function applyMode() {
 function showView(v) {
   curView = v;
   $$(".navbtn").forEach(b => b.classList.toggle("active", b.dataset.view === v));
-  ["dl", "cluster", "lib", "hist", "set"].forEach(x => { $("#view-" + x).hidden = (x !== v); });
+  ["dl", "cluster", "lib", "hist", "set", "batch"].forEach(x => { $("#view-" + x).hidden = (x !== v); });
   if (v === "hist") renderHist();
   $("#view-detail").hidden = true;
   hideCtxMenu();
@@ -635,8 +635,9 @@ document.body.addEventListener("dblclick", (e) => {
 // isSelected(key) → 是否已选; setSelected(key, on) → 写回选择集。
 function attachRubberBand(container, rowSelector, isSelected, setSelected) {
   if (!container || !container.addEventListener) return;
-  // 行键: 文件库行 = data-lib-key; 下载任务卡 (v0.26.1) = data-open (任务 id)
-  const keyOf = (tr) => (tr.dataset ? (tr.dataset.libKey || tr.dataset.open) : "") || "";
+  // 行键: 文件库行 = data-lib-key; 下载任务卡 (v0.26.1) = data-open (任务 id);
+  // 批量列表行 (v0.26.2) = data-bkey (条目 url)
+  const keyOf = (tr) => (tr.dataset ? (tr.dataset.libKey || tr.dataset.open || tr.dataset.bkey) : "") || "";
   const rowsOf = () => Array.from(container.querySelectorAll(rowSelector));
 
   let curX = 0, curY = 0, startX = 0, startY = 0;
@@ -768,6 +769,20 @@ attachRubberBand($("#dl-list"), ".drow",
   (k, on) => {
     if (on) { selectedIds.add(k); selAnchor = k; } else selectedIds.delete(k);
     applyTaskSelection();
+  });
+// 批量导入列表也挂一个 (v0.26.2) — 写回 batchItems[].checked 并同步行勾选框/计数
+attachRubberBand($("#batch-list"), ".brow",
+  (k) => { const it = batchItems.find(x => x.url === k); return !!(it && it.checked); },
+  (k, on) => {
+    const it = batchItems.find(x => x.url === k);
+    if (!it || it.checked === on) return;
+    it.checked = on;
+    const cb = document.querySelector('#batch-list input[data-burl="' + (typeof CSS !== "undefined" && CSS.escape ? CSS.escape(k) : k.replace(/["\\]/g, "\\$&")) + '"]');
+    if (cb) cb.checked = on;
+    const row = cb && cb.closest(".brow");
+    if (row) row.classList.toggle("sel", on);
+    const picked = batchItems.filter(x => x.checked).length;
+    $("#batch-picked").textContent = `已选 ${picked}/${batchItems.length}`;
   });
 
 // Ctrl+A: 全选当前层 (输入框聚焦时让位给输入框自己的全选)。
@@ -1583,13 +1598,16 @@ function openBatch(prefill) {
   $("#batch-input-zone").hidden = false;
   $("#batch-list-zone").hidden = true;
   $("#batch-reparse").hidden = true;
+  $("#batch-picked").hidden = true; // 输入模式没有"已选"概念
   $("#batch-ok").textContent = "批量下载";
   updateBatchCount();
-  $("#batch-dlg").hidden = false;
+  // v0.26.2: 弹窗改独立整页 (IDM 同款) —— 窗口最大化列表就最大化
+  showView("batch");
   // 剪贴板预填的已经是独立 URL 列表 → 自动解析进勾选列表 (IDM 同款体验)
   if (prefill && prefill.length) batchParse();
 }
 $("#btn-batch").addEventListener("click", () => openBatch(null));
+$("#batch-back").addEventListener("click", () => showView("dl"));
 
 function updateBatchCount() {
   $("#batch-count").textContent = extractURLs($("#batch-urls").value).length + " 条";
@@ -1618,6 +1636,7 @@ function batchParse() {
   $("#batch-input-zone").hidden = true;
   $("#batch-list-zone").hidden = false;
   $("#batch-reparse").hidden = false;
+  $("#batch-picked").hidden = false; // 列表模式: 页头显示已选计数
   $("#batch-ok").textContent = "下载勾选项";
   renderBatchList();
   startBatchProbe(++batchProbeSeq);
@@ -1627,6 +1646,7 @@ $("#batch-reparse").addEventListener("click", () => {
   $("#batch-input-zone").hidden = false;
   $("#batch-list-zone").hidden = true;
   $("#batch-reparse").hidden = true;
+  $("#batch-picked").hidden = true;
   $("#batch-ok").textContent = "批量下载";
   batchItems = []; batchFilter = null;
 });
@@ -1682,15 +1702,26 @@ function renderBatchList() {
   const picked = batchItems.filter(it => it.checked).length;
   $("#batch-picked").textContent = `已选 ${picked}/${batchItems.length}`;
   $("#batch-list").innerHTML = visibleBatch().map(it => `
-    <label style="display:flex;gap:8px;align-items:center;padding:5px 8px;border-radius:var(--r-sm);cursor:pointer">
+    <div class="brow${it.checked ? " sel" : ""}" data-bkey="${esc(it.url)}">
       <input type="checkbox" data-burl="${esc(it.url)}" ${it.checked ? "checked" : ""} style="accent-color:var(--brand);flex:none">
       <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.name)}</span>
       ${it.probing ? '<span style="color:var(--muted);font-size:11px;flex:none">探测中…</span>'
         : it.size > 0 ? `<span style="color:var(--muted);font-size:11px;flex:none">${fmtSize(it.size)}</span>`
         : '<span style="color:var(--muted);font-size:11px;flex:none">大小未知</span>'}
       ${it.ext ? `<span class="pill" style="flex:none">${esc(it.ext)}</span>` : ""}
-    </label>`).join("") || '<div style="padding:14px;text-align:center;color:var(--muted);font-size:12px">当前过滤下没有文件</div>';
+    </div>`).join("") || '<div style="padding:14px;text-align:center;color:var(--muted);font-size:12px">当前过滤下没有文件</div>';
 }
+
+// 行点击 = 切换勾选 (v0.26.2 行从 label 改 div 以支持框选; label 的整行点击语义在这里补回)
+$("#batch-list").addEventListener("click", (e) => {
+  if (e.target.closest("input")) return; // 勾选框自己吃掉点击 (change 事件处理)
+  const row = e.target.closest(".brow");
+  if (!row) return;
+  const cb = row.querySelector("input[data-burl]");
+  if (!cb) return;
+  cb.checked = !cb.checked;
+  cb.dispatchEvent(new Event("change", { bubbles: true }));
+});
 
 $("#batch-list").addEventListener("change", (e) => {
   const cb = e.target.closest("[data-burl]");
@@ -1709,7 +1740,6 @@ $("#batch-filters").addEventListener("click", (e) => {
 $("#batch-all").addEventListener("click", () => { batchItems.forEach(it => it.checked = true); renderBatchList(); });
 $("#batch-none").addEventListener("click", () => { batchItems.forEach(it => it.checked = false); renderBatchList(); });
 
-$("#batch-cancel").addEventListener("click", () => { batchProbeSeq++; $("#batch-dlg").hidden = true; });
 // 站点抓取 (v0.25.0): 网页 → 链接 → 勾选列表 (IDM Site Grabber 简版)
 $("#btn-scrape").addEventListener("click", async () => {
   const pageURL = $("#scrape-url").value.trim();
@@ -1745,8 +1775,7 @@ $("#batch-ok").addEventListener("click", async () => {
     if (!urls.length) { toast("请先粘贴下载链接 (http/https)"); return; }
   }
   const n = urls.length;
-  $("#batch-dlg").hidden = true;
-  showView("dl");
+  showView("dl"); // v0.26.2 起批量是整页, 提交即回下载页
   // v0.25.5: 任务先行 —— 后端立即建任务入列 (探测转后台), 列表马上有行
   toast("正在创建 " + n + " 个任务…");
   batchProbeSeq++;

@@ -478,10 +478,22 @@ setTimeout(() => {
     check(appjs.includes("d.retry_in"), "任务卡消费 TaskView.retry_in 字段");
 
     // --- 批量导入勾选列表 (v0.21.0, IDM 剪贴板批量下载) ---
-    check(html.includes("batch-list") && html.includes("batch-picked"), "批量对话框有勾选列表与已选计数");
-    check(appjs.includes("extractURLs") && appjs.includes("batchParse"), "批量对话框从文本提取链接并解析");
+    check(html.includes("batch-list") && html.includes("batch-picked"), "批量页有勾选列表与已选计数");
+    check(appjs.includes("extractURLs") && appjs.includes("batchParse"), "批量页从文本提取链接并解析");
     check(appjs.includes("ProbeURL") && appjs.includes("startBatchProbe"), "批量列表异步探测大小 (ProbeURL 并发)");
-    check(appjs.includes("batch-filters") && appjs.includes("batch-all"), "批量对话框有类型过滤与全选/全不选");
+    check(appjs.includes("batch-filters") && appjs.includes("batch-all"), "批量页有类型过滤与全选/全不选");
+
+    // --- 批量导入改独立整页 (v0.26.2, IDM 同款可缩放列表) ---
+    check(html.includes('id="view-batch"'), "批量导入是独立整页 (view-batch)");
+    check(!html.includes("batch-dlg"), "旧弹窗壳 batch-dlg 已移除");
+    check(html.includes('id="batch-back"'), "整页有返回按钮");
+    check(appjs.includes('showView("batch")'), "openBatch 走整页视图");
+    check(appjs.includes('$("#batch-back")'), "返回按钮接线 (showView dl)");
+    check(!html.includes("max-height:220px"), "列表不再固定 220px (随窗口缩放)");
+    check(css.includes("#view-batch") && css.includes("flex-direction: column"), "整页 flex 布局 (列表撑满剩余高度)");
+    check(appjs.includes('class="brow'), "列表行是 div.brow (支持框选)");
+    check(appjs.includes("dataset.bkey"), "框选行键覆盖批量列表 (data-bkey)");
+    check(appjs.includes('attachRubberBand($("#batch-list")'), "批量列表挂了橡皮筋框选");
 
     // --- 调度面板一级入口 (v0.22.0, IDM Scheduler 同级) ---
     check(html.includes("btn-sched") && html.includes("sched-cnt"), "工具栏有调度按钮与徽章 (一级入口)");

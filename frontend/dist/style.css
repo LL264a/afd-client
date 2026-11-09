@@ -256,6 +256,15 @@ svg.ic { width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-width
 /* ---- 筛选行 / pills ---- */
 .filterrow { display: flex; align-items: center; gap: var(--sp-3); margin-bottom: var(--sp-3); flex-wrap: wrap; }
 .filterrow .spacer { flex: 1; }
+
+/* ---- 批量导入整页 (v0.26.2): 撑满内容区, 列表随窗口缩放 ----
+   .main 定高 (flex:1 of 100vh) + overflow-y:auto, 页面 height:100% 即视口内容高;
+   列表/粘贴框 flex:1 占满剩余高度内部滚动, 窗口最大化 = 列表最大化 (IDM 同款)。 */
+#view-batch { height: 100%; display: flex; flex-direction: column; }
+#view-batch .viewhead { flex: none; }
+#view-batch .brow { display: flex; gap: 8px; align-items: center; padding: 5px 8px; border-radius: var(--r-sm); cursor: pointer; }
+#view-batch .brow:hover { background: var(--surface-2); }
+#view-batch .brow.sel { background: color-mix(in srgb, var(--brand) 10%, var(--surface)); }
 /* 状态列 (IDM 词汇, v0.13.2) */
 .st { font-size: 11px; font-weight: 500; white-space: nowrap; }
 .st-done { color: var(--ok); }
