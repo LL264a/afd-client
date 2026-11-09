@@ -34,6 +34,36 @@ export namespace engine {
 	        this.by = source["by"];
 	    }
 	}
+	export class ClusterStatusView {
+	    enabled: boolean;
+	    total_nodes: number;
+	    online_nodes: number;
+	    offline_nodes: number;
+	    version?: string;
+	    disk_total?: number;
+	    disk_free?: number;
+	    disk_used?: number;
+	    degraded: boolean;
+	    degraded_reason?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ClusterStatusView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.enabled = source["enabled"];
+	        this.total_nodes = source["total_nodes"];
+	        this.online_nodes = source["online_nodes"];
+	        this.offline_nodes = source["offline_nodes"];
+	        this.version = source["version"];
+	        this.disk_total = source["disk_total"];
+	        this.disk_free = source["disk_free"];
+	        this.disk_used = source["disk_used"];
+	        this.degraded = source["degraded"];
+	        this.degraded_reason = source["degraded_reason"];
+	    }
+	}
 	export class FileEntry {
 	    name: string;
 	    size: number;
@@ -51,6 +81,57 @@ export namespace engine {
 	        this.is_dir = source["is_dir"];
 	        this.mod_time = source["mod_time"];
 	    }
+	}
+	export class HistoryEntry {
+	    id: string;
+	    name: string;
+	    path: string;
+	    size: number;
+	    sha256?: string;
+	    verify?: string;
+	    elapsed_sec?: number;
+	    avg_speed?: number;
+	    proto?: string;
+	    source_urls?: string[];
+	    // Go type: time
+	    finished_at: any;
+	
+	    static createFrom(source: any = {}) {
+	        return new HistoryEntry(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.path = source["path"];
+	        this.size = source["size"];
+	        this.sha256 = source["sha256"];
+	        this.verify = source["verify"];
+	        this.elapsed_sec = source["elapsed_sec"];
+	        this.avg_speed = source["avg_speed"];
+	        this.proto = source["proto"];
+	        this.source_urls = source["source_urls"];
+	        this.finished_at = this.convertValues(source["finished_at"], null);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class LibrarySource {
 	    server: string;
@@ -73,6 +154,12 @@ export namespace engine {
 	    mod_time: string;
 	    is_dir: boolean;
 	    sources: LibrarySource[];
+	    downloaded: boolean;
+	    local_only?: boolean;
+	    local_path?: string;
+	    task_id?: string;
+	    task_status?: string;
+	    task_pct?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new LibraryEntry(source);
@@ -86,6 +173,12 @@ export namespace engine {
 	        this.mod_time = source["mod_time"];
 	        this.is_dir = source["is_dir"];
 	        this.sources = this.convertValues(source["sources"], LibrarySource);
+	        this.downloaded = source["downloaded"];
+	        this.local_only = source["local_only"];
+	        this.local_path = source["local_path"];
+	        this.task_id = source["task_id"];
+	        this.task_status = source["task_status"];
+	        this.task_pct = source["task_pct"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -110,6 +203,7 @@ export namespace engine {
 	export class LibraryView {
 	    path: string;
 	    entries: LibraryEntry[];
+	    local_entries?: LibraryEntry[];
 	    truncated: boolean;
 	    total: number;
 	
@@ -121,6 +215,7 @@ export namespace engine {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.path = source["path"];
 	        this.entries = this.convertValues(source["entries"], LibraryEntry);
+	        this.local_entries = this.convertValues(source["local_entries"], LibraryEntry);
 	        this.truncated = source["truncated"];
 	        this.total = source["total"];
 	    }
@@ -165,8 +260,10 @@ export namespace engine {
 	}
 	export class NodeStatView {
 	    label: string;
+	    host?: string;
 	    bytes: number;
 	    segs: number;
+	    blocked?: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new NodeStatView(source);
@@ -175,8 +272,10 @@ export namespace engine {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.label = source["label"];
+	        this.host = source["host"];
 	        this.bytes = source["bytes"];
 	        this.segs = source["segs"];
+	        this.blocked = source["blocked"];
 	    }
 	}
 	export class NodeView {
@@ -185,6 +284,16 @@ export namespace engine {
 	    status: string;
 	    id: string;
 	    is_local: boolean;
+	    load: number;
+	    region?: string;
+	    mode?: string;
+	    data_dir?: string;
+	    disk_total?: number;
+	    disk_avail?: number;
+	    disk_used?: number;
+	    disk_pct?: number;
+	    ping_ms?: number;
+	    ping_avg?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new NodeView(source);
@@ -197,6 +306,52 @@ export namespace engine {
 	        this.status = source["status"];
 	        this.id = source["id"];
 	        this.is_local = source["is_local"];
+	        this.load = source["load"];
+	        this.region = source["region"];
+	        this.mode = source["mode"];
+	        this.data_dir = source["data_dir"];
+	        this.disk_total = source["disk_total"];
+	        this.disk_avail = source["disk_avail"];
+	        this.disk_used = source["disk_used"];
+	        this.disk_pct = source["disk_pct"];
+	        this.ping_ms = source["ping_ms"];
+	        this.ping_avg = source["ping_avg"];
+	    }
+	}
+	export class QueueConf {
+	    name: string;
+	    max_concurrent?: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new QueueConf(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.max_concurrent = source["max_concurrent"];
+	    }
+	}
+	export class ServerCardView {
+	    base: string;
+	    username: string;
+	    nickname?: string;
+	    avatar_url?: string;
+	    version?: string;
+	    ok: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new ServerCardView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.base = source["base"];
+	        this.username = source["username"];
+	        this.nickname = source["nickname"];
+	        this.avatar_url = source["avatar_url"];
+	        this.version = source["version"];
+	        this.ok = source["ok"];
 	    }
 	}
 	export class ServerView {
@@ -251,12 +406,28 @@ export namespace engine {
 		    return a;
 		}
 	}
+	export class SiteAuth {
+	    host: string;
+	    headers: Record<string, string>;
+	
+	    static createFrom(source: any = {}) {
+	        return new SiteAuth(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.host = source["host"];
+	        this.headers = source["headers"];
+	    }
+	}
 	export class SettingsView {
 	    download_dir: string;
 	    max_concurrent: number;
 	    chunk_mb: number;
 	    pin_entry: boolean;
 	    speed_limit_mbps: number;
+	    speed_schedule: string;
+	    speed_now: number;
 	    close_action: string;
 	    clipboard_monitor: boolean;
 	    clipboard_auto: boolean;
@@ -265,6 +436,15 @@ export namespace engine {
 	    theme_rgb: string;
 	    bg_image: string;
 	    bg_dim: number;
+	    confirm_download: boolean;
+	    conflict_policy: string;
+	    auto_retry_max: number;
+	    auto_category: boolean;
+	    proxy_url: string;
+	    queues: QueueConf[];
+	    site_auths: SiteAuth[];
+	    lib_inline_buttons: string;
+	    dblclick_action: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new SettingsView(source);
@@ -277,6 +457,8 @@ export namespace engine {
 	        this.chunk_mb = source["chunk_mb"];
 	        this.pin_entry = source["pin_entry"];
 	        this.speed_limit_mbps = source["speed_limit_mbps"];
+	        this.speed_schedule = source["speed_schedule"];
+	        this.speed_now = source["speed_now"];
 	        this.close_action = source["close_action"];
 	        this.clipboard_monitor = source["clipboard_monitor"];
 	        this.clipboard_auto = source["clipboard_auto"];
@@ -285,14 +467,43 @@ export namespace engine {
 	        this.theme_rgb = source["theme_rgb"];
 	        this.bg_image = source["bg_image"];
 	        this.bg_dim = source["bg_dim"];
+	        this.confirm_download = source["confirm_download"];
+	        this.conflict_policy = source["conflict_policy"];
+	        this.auto_retry_max = source["auto_retry_max"];
+	        this.auto_category = source["auto_category"];
+	        this.proxy_url = source["proxy_url"];
+	        this.queues = this.convertValues(source["queues"], QueueConf);
+	        this.site_auths = this.convertValues(source["site_auths"], SiteAuth);
+	        this.lib_inline_buttons = source["lib_inline_buttons"];
+	        this.dblclick_action = source["dblclick_action"];
 	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
+	
 	export class Source {
 	    url: string;
 	    label: string;
 	    cookie: string;
 	    token: string;
 	    kind: string;
+	    headers?: Record<string, string>;
 	
 	    static createFrom(source: any = {}) {
 	        return new Source(source);
@@ -305,6 +516,7 @@ export namespace engine {
 	        this.cookie = source["cookie"];
 	        this.token = source["token"];
 	        this.kind = source["kind"];
+	        this.headers = source["headers"];
 	    }
 	}
 	export class SourceHealthView {
@@ -349,6 +561,14 @@ export namespace engine {
 	    sha256?: string;
 	    hashing?: boolean;
 	    verify?: string;
+	    source_urls?: string[];
+	    elapsed_sec?: number;
+	    avg_speed?: number;
+	    queue_pos?: number;
+	    retry_in?: number;
+	    start_at?: string;
+	    queue?: string;
+	    logs?: string[];
 	
 	    static createFrom(source: any = {}) {
 	        return new TaskView(source);
@@ -375,6 +595,14 @@ export namespace engine {
 	        this.sha256 = source["sha256"];
 	        this.hashing = source["hashing"];
 	        this.verify = source["verify"];
+	        this.source_urls = source["source_urls"];
+	        this.elapsed_sec = source["elapsed_sec"];
+	        this.avg_speed = source["avg_speed"];
+	        this.queue_pos = source["queue_pos"];
+	        this.retry_in = source["retry_in"];
+	        this.start_at = source["start_at"];
+	        this.queue = source["queue"];
+	        this.logs = source["logs"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -394,6 +622,60 @@ export namespace engine {
 		    }
 		    return a;
 		}
+	}
+	export class URLProbeView {
+	    name: string;
+	    size: number;
+	    range_ok: boolean;
+	    free: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new URLProbeView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.size = source["size"];
+	        this.range_ok = source["range_ok"];
+	        this.free = source["free"];
+	    }
+	}
+	export class UpdateInfo {
+	    latest: string;
+	    current: string;
+	    asset_url: string;
+	    size: number;
+	    has_update: boolean;
+	    notes?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new UpdateInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.latest = source["latest"];
+	        this.current = source["current"];
+	        this.asset_url = source["asset_url"];
+	        this.size = source["size"];
+	        this.has_update = source["has_update"];
+	        this.notes = source["notes"];
+	    }
+	}
+	export class ZipEntry {
+	    name: string;
+	    size: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ZipEntry(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.size = source["size"];
+	    }
 	}
 
 }
