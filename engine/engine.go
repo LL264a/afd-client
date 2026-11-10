@@ -1814,7 +1814,24 @@ func (m *Manager) finalizeProbing(t *task, sources []Source, relPath string) {
 	} else {
 		t.size = size
 		t.validator = validator
-		t.chunks = buildChunks(size, t.chunkSize)
+		// v0.29.1: 大文件自适应大段 (IDM 同款"按连接数分大块")。
+		// 实测: 每次 Range 请求服务端有 1~3s 固定开销 (代理建连/首字节),
+		// 段越小开销占比越高 —— 2MB 段实测只有 1.4-1.6 MB/s, 16MB 段 18.7
+		// MB/s (裸速 20)。仅对 ≥64MB 的大文件生效 (段 = max(用户配置,
+		// min(16MB, size/连接数)), 内存峰值 8×16=128MB 可接受); 小文件段数
+		// 本来就少, 保持用户配置不动。
+		eff := t.chunkSize
+		if size >= 64<<20 && t.conns > 0 {
+			ideal := size / int64(t.conns)
+			const maxChunk = int64(16 << 20)
+			if ideal > maxChunk {
+				ideal = maxChunk
+			}
+			if ideal > eff {
+				eff = ideal
+			}
+		}
+		t.chunks = buildChunks(size, eff)
 	}
 	// v0.25.5: 按探测结论重建源列表 (剔除大小不一致/不支持 Range 的源) ——
 	// 旧版在 createTask 前就过滤, 任务先行后必须在这里补上, 否则不一致的
