@@ -521,6 +521,11 @@ setTimeout(() => {
     check(appjs.includes("条正在下载中已跳过"), "批量提交: 活动链接跳过计数提示");
     check(appjs.includes("链接正在下载中, 未重复添加"), "剪贴板 auto: 纯跳过时也出声 (不再沉默)");
     check(css.includes(".brow.sel"), "批量行选中态样式");
+
+    // --- 自动建任务后关对话框 + 粘贴时当场提示 (v0.27.1) ---
+    check(/clipboard:auto-added[\s\S]{0,600}new-dlg/.test(appjs), "剪贴板自动建任务后关闭还开着的新建对话框");
+    check(appjs.includes("关闭本窗口即可, 无需重复添加"), "对话框粘贴链接当场提示'已在下载中' (不用点下载才发现)");
+    check(appjs.includes("dlgActiveQuery"), "对话框活动查询有去重缓存 (不每键一查)");
     check(css.includes("#batch-cols") && css.includes(".bsz"), "列头与大小列有对齐样式 (tabular-nums 右对齐)");
 
     // --- 调度面板一级入口 (v0.22.0, IDM Scheduler 同级) ---

@@ -1409,19 +1409,32 @@ function openDlg() {
   $("#new-dlg").hidden = false;
   $("#dlg-urls").value = "";
   $("#dlg-proto").textContent = "自动识别: 粘贴链接后检测";
+  dlgActiveQuery = "";
   if ($("#dlg-headers")) $("#dlg-headers").value = "";   // v0.20.0 高级区清空
   if ($("#dlg-when")) $("#dlg-when").value = "";
   renderSaveDir();
 }
 $("#btn-new").addEventListener("click", openDlg);
 $("#dlg-cancel").addEventListener("click", () => { $("#new-dlg").hidden = true; });
+let dlgActiveQuery = ""; // 新建对话框: 已提示"已在下载"的链接 (避免每次敲键都查询)
 $("#dlg-urls").addEventListener("input", function () {
   const v = this.value.trim(), badge = $("#dlg-proto");
-  if (!v) { badge.textContent = "自动识别: 粘贴链接后检测"; return; }
+  if (!v) { badge.textContent = "自动识别: 粘贴链接后检测"; dlgActiveQuery = ""; return; }
   if (v.startsWith("magnet:")) badge.textContent = "自动识别: BT / 磁力";
   else if (v.startsWith("ftp://") || v.startsWith("sftp://")) badge.textContent = "自动识别: FTP / SFTP";
   else if (v.startsWith("http")) badge.textContent = "自动识别: 直链下载";
   else badge.textContent = "无法识别的协议";
+  // v0.27.1: 粘贴的链接如果已经被剪贴板自动建过任务, 当场告知 ——
+  // 别等用户点了下载才说"已在下载中"
+  const first = extractURLs(v)[0];
+  if (first && first !== dlgActiveQuery) {
+    dlgActiveQuery = first;
+    App.ActiveTaskForURL(first).then(at => {
+      if (at && at.active && dlgActiveQuery === first) {
+        badge.textContent = `⚠ 该链接已在下载中 (「${at.name}」) — 关闭本窗口即可, 无需重复添加`;
+      }
+    }).catch(() => {});
+  }
 });
 $("#dlg-ok").addEventListener("click", async () => {
   // 多源: 每行一个链接 → 一个任务带多个源, 分段摊给各源并发拉
@@ -1966,6 +1979,10 @@ window.runtime?.EventsOn?.("clipboard:auto-added", (info) => {
   if (added > 0 && skipped > 0) toast(`已自动添加 ${added} 个任务 · ${skipped} 条正在下载中已跳过`);
   else if (added > 0) toast(`已自动添加 ${added} 个任务`);
   else if (skipped > 0) toast("链接正在下载中, 未重复添加");
+  // v0.27.1: 任务已被自动创建 —— 还开着的新建对话框当场关掉。
+  // 不关的话用户对着一个已经下着的任务, 窗口还在等他说"下载", 纯属逗他。
+  const nd = document.getElementById("new-dlg");
+  if (nd && !nd.hidden) nd.hidden = true;
   pollTasks();
 });
 // 全部完成 + 设置了关机 → 提示 60 秒缓冲
