@@ -40,6 +40,37 @@
 面板 `/api/files` 目前不返回 sha256 (`/api/adopt` 有返回), 等服务端在文件
 列表/详情 API 里暴露指纹后, 客户端 `task.expectSHA256` 字段一接即通。
 
+## 二·二十四、v0.30.3 —— 第二轮全盘扫描 (三路子代理, 21 项)
+
+上轮 (二·二十二) 修复本身又被复查出 2 项没真正落地 (PinEntry 只加了注释
+代码未动 / 2 项列入清单但代码未改), 本轮连同新代码一起再扫, 全部落地:
+
+**P0** 自动重试退避表越界 panic (SetAutoRetryMax 允许 20 次, 表只有 3 档,
+第 4 次失败即 index out of range 全进程崩溃) — 索引钳制。
+**P1** PinEntry ABBA 死锁真正修复 (上轮只加注释) / HLS worker 全灭后写入者
+永远卡 cond.Wait (任务假死) 与写盘失败后 worker 无限重拉堆内存 (互死双向
+修复: worker 计数 + errStr 感知 + 全路径 Broadcast) / OpenPath 经
+cmd /c start 的命令注入 (文件名含 & 即触发) → rundll32 FileProtocolHandler /
+SetQueueLimit 绑定 v0.23.0 起就没暴露 (调度面板改队列并发整体失效)。
+**P2** 暂停取消对 HLS 漏网 (在途段注册 fetchCancels + paused 守卫) / live
+直播流静默当 VOD (无 ENDLIST 报错) / HLS 段 Content-Length 校验 (64MB 截断
+静默损坏) / FTP 控制连接零 deadline (半死服务器永久挂死 probing) / update
+版本比较纯字符串不等 (回滚也报"发现新版") + 下载字节数校验 / config.save
+序列化挪进锁内 (上轮声称已修实际未动, 本轮落地) / RemoveTask 返回错误前端
+allSettled 回执 (文件删除失败不再谎报已删) / 确认框改目录后保存位置显示刷新 /
+新建对话框放行 ftp:// (后端 v0.24.0 起支持)。
+**P3** fetchExpectSHA 首源失败即放弃 (多源指纹静默丢失) / resolveConflict
+999 候选耗尽回落原名覆盖既有文件 (改为报错) / 集群页 disk_pct=0 节点
+undefined.toFixed 崩整页 / 头像 onerror 引号逃逸 / SourceHealthView.Speed
+tag 错名 (speed_mb_s → speed) / Esc 覆盖属性/调度/ZIP/关闭对话框 / 详情
+"链接"页签显示真实 URL。
+
+**账目勘误**: 二·二十二 (v0.30.1) 清单中第 13/14/17 三项标注"已修"但代码
+实际未落地 (config.save / esc 引号 / 重复按钮), 本轮全部补齐 — 以后每轮
+提交前逐项 grep 验证, 不再只对着清单打勾。
+
+**回归**: 引擎全量 ok (112s) + 契约测试全绿。
+
 ## 二·二十三、v0.30.2 —— 认领路径收掉新建对话框
 
 用户实测: 新建对话框粘贴一条**已在下载中**的链接, 点「下载」——认领路径

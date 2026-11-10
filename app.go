@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.30.2"
+const appVersion = "v0.30.3"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -307,11 +307,13 @@ func (a *App) StartURLAs(rawURL, name, outDir string, conns int, policy string) 
 }
 
 // OpenPath: 用系统默认程序打开文件 (区别于 OpenDir 的打开目录)。
+// v0.30.3: Windows 改走 rundll32 FileProtocolHandler —— 旧 `cmd /c start`
+// 对文件名里的 & (合法字符, sanitize 不滤) 会被 cmd 当命令分隔符 = 命令注入。
 func (a *App) OpenPath(path string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", "", path)
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", path)
 	case "darwin":
 		cmd = exec.Command("open", path)
 	default:
@@ -449,6 +451,10 @@ func (a *App) Queues() []engine.QueueConf { return a.manager.Queues() }
 func (a *App) AddQueue(name string, n int) error      { return a.manager.AddQueue(name, n) }
 func (a *App) RemoveQueue(name string) error          { return a.manager.RemoveQueue(name) }
 func (a *App) SetTaskQueue(id, queue string) error    { return a.manager.SetTaskQueue(id, queue) }
+
+// SetQueueLimit v0.30.3: 改队列并发上限 (调度面板) —— v0.23.0 起前端就在
+// 调用, 但绑定一直没暴露 (App.SetQueueLimit is not a function, 功能整体失效)。
+func (a *App) SetQueueLimit(name string, n int) error { return a.manager.SetQueueLimit(name, n) }
 
 // SiteAuths / SetSiteAuth / RemoveSiteAuth: 站点认证库 (设置页)。
 func (a *App) SiteAuths() []engine.SiteAuth             { return a.manager.SiteAuths() }

@@ -67,8 +67,40 @@ func CheckUpdate() (*UpdateInfo, error) {
 			break
 		}
 	}
-	info.HasUpdate = rel.TagName != "" && rel.TagName != CurrentVersion() && info.AssetURL != ""
+	// v0.30.3: 数值比较 (v 前缀剥离, 逐段 int) —— 旧版纯字符串不等,
+	// release 回滚/任意 tag 都误报"发现新版"
+	info.HasUpdate = rel.TagName != "" && info.AssetURL != "" && versionLess(CurrentVersion(), rel.TagName)
 	return info, nil
+}
+
+// versionLess: a < b (语义化逐段比较; v 前缀剥离, 缺段补 0, 非数字段按 0)。
+func versionLess(a, b string) bool {
+	pa, pb := parseVer(a), parseVer(b)
+	for i := 0; i < 3; i++ {
+		if pa[i] != pb[i] {
+			return pa[i] < pb[i]
+		}
+	}
+	return false
+}
+
+func parseVer(v string) [3]int {
+	v = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(v), "v"), "V")
+	var out [3]int
+	for i, seg := range strings.SplitN(v, ".", 3) {
+		if i >= 3 {
+			break
+		}
+		n := 0
+		for _, r := range seg {
+			if r < '0' || r > '9' {
+				break // 忽略后缀 (-rc1 / beta)
+			}
+			n = n*10 + int(r-'0')
+		}
+		out[i] = n
+	}
+	return out
 }
 
 // DownloadUpdate: 下载新版 exe 到程序目录 (afd-client.exe.new)。
@@ -96,7 +128,12 @@ func DownloadUpdate(assetURL string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, err = io.Copy(f, resp.Body)
+	n, err := io.Copy(f, resp.Body)
+	if resp.ContentLength > 0 && n != resp.ContentLength {
+		f.Close()
+		os.Remove(tmp)
+		return "", fmt.Errorf("下载不完整: %d/%d 字节 (连接被截断?)", n, resp.ContentLength)
+	}
 	cerr := f.Close()
 	if err != nil {
 		os.Remove(tmp)

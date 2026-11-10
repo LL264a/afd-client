@@ -63,6 +63,10 @@ func ftpDialLogin(ftpURL string) (*ftpSession, error) {
 	if err != nil {
 		return nil, fmt.Errorf("FTP 连接: %w", err)
 	}
+	// v0.30.3: 控制连接 30s 绝对 deadline (半死服务器: 接受 TCP 不回包 →
+	// 旧版 banner/USER/PASS/QUIT 全部永久挂死, 任务永远卡 probing)。
+	// RETR 数据流不走控制连接, 不受影响。
+	conn.SetDeadline(time.Now().Add(30 * time.Second))
 	tp := textproto.NewConn(conn)
 	s := &ftpSession{tp: tp, conn: conn}
 	s.send = func(format string, args ...interface{}) (int, string, error) {

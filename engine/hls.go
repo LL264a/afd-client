@@ -47,6 +47,11 @@ func parseHLS(body string, base string) (*hlsPlaylist, error) {
 	if !strings.Contains(body, "#EXTM3U") {
 		return nil, errors.New("不是 m3u8 播放列表")
 	}
+	// v0.30.3: live 直播流检测 (无 #EXT-X-ENDLIST = 播放列表还会增长) ——
+	// 旧版静默当 VOD 下载, 用户得到一个只有当前窗口的截断文件还标"已完成"。
+	if !strings.Contains(body, "#EXT-X-ENDLIST") && strings.Contains(body, "#EXT-X-TARGETDURATION") {
+		return nil, errors.New("直播流 (live) 暂不支持 — 播放列表无 #EXT-X-ENDLIST, 下载只会得到截断片段")
+	}
 	pl := &hlsPlaylist{}
 	var key string
 	var iv string
@@ -352,7 +357,18 @@ func (c *Client) fetchHLSSegment(ctx context.Context, seg hlsSegment, seq int64)
 	if l := c.limiter.Load(); l != nil {
 		body = &rateReader{r: resp.Body, l: l, ctx: ctx}
 	}
+	// v0.30.3: 与 Content-Length (若有) 交叉校验 —— 旧版 64MB LimitReader
+	// 静默截断超长段, 产出播放到中段花屏的损坏文件且任务标"已完成"
+	if resp.ContentLength > 64<<20 {
+		return nil, fmt.Errorf("HLS 段超过 64MB 上限 (%d 字节), 拒绝下载", resp.ContentLength)
+	}
+	if resp.ContentLength > 0 {
+		body = io.LimitReader(body, resp.ContentLength) // 超出声明长度的尾部视为 junk
+	}
 	data, err := io.ReadAll(io.LimitReader(body, 64<<20))
+	if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
+		return nil, fmt.Errorf("HLS 段短读 %d/%d", len(data), resp.ContentLength)
+	}
 	if err != nil {
 		return nil, err
 	}

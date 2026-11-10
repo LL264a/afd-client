@@ -251,6 +251,9 @@ type task struct {
 	// fetchCancels (t.mu): 在途段请求的 cancel 注册表 —— Pause 时统一取消,
 	// 实现 IDM 的"暂停即断流" (v0.29.1 大段后一个 16MB 在途请求能多跑几十秒)。
 	fetchCancels []*pauseHandle
+	// hlsWorkers (atomic): 存活的 HLS 抓取 worker 数 —— 写入者据此判断
+	// "还没到货是因为在飞" 还是 "worker 全死光 (失败) 该收尾了"。
+	hlsWorkers atomic.Int64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -507,7 +510,13 @@ func (t *task) scheduleAutoRetry(maxN int) {
 		t.mu.Unlock()
 		return
 	}
-	t.retryAt = time.Now().Add(autoRetryBackoff[t.retryN])
+	// v0.30.3: 索引钳制 —— SetAutoRetryMax 允许 1-20, 退避表只有 3 档;
+	// 超出后停在最后一档 (15 分钟), 不钳制 = index out of range 进程崩溃。
+	i := t.retryN
+	if i >= len(autoRetryBackoff) {
+		i = len(autoRetryBackoff) - 1
+	}
+	t.retryAt = time.Now().Add(autoRetryBackoff[i])
 	t.retryN++
 	t.mu.Unlock()
 }
@@ -1448,11 +1457,20 @@ func (t *task) hlsWriterLoop(m *Manager, cl *Client, gen int) {
 		// v0.25.4: 暂停也唤醒退出 (Pause/Remove 里 Broadcast) —— 旧版写入者
 		// 在 cond.Wait 上只能被"新段到货"叫醒, 移除一个没新段的 HLS 任务
 		// 会让写入者永远挂着, wg.Wait 不归、槽位不还、文件句柄不关。
-		for t.hlsSeq < total && t.hlsBuf[t.hlsSeq] == nil && !t.removed && !t.paused {
+		// v0.30.3: 谓词加 worker 存活 —— 全部 worker 失败退出后写入者不再
+		// 永远卡死 (任务假死 "down", retryLoop 无法重启)。
+		for t.hlsSeq < total && t.hlsBuf[t.hlsSeq] == nil && !t.removed && !t.paused && t.hlsWorkers.Load() > 0 {
 			t.hlsCond.Wait()
 		}
 		if t.removed || t.paused || t.hlsSeq >= total {
 			t.mu.Unlock()
+			return
+		}
+		if t.hlsBuf[t.hlsSeq] == nil && t.hlsWorkers.Load() == 0 {
+			// worker 全部失败退出, 当前段永远到不了货 → 收尾进重试
+			t.errStr = "HLS 段下载失败 (worker 已退出)"
+			t.mu.Unlock()
+			t.scheduleAutoRetry(m.AutoRetryMax())
 			return
 		}
 		data := t.hlsBuf[t.hlsSeq]
@@ -1466,6 +1484,9 @@ func (t *task) hlsWriterLoop(m *Manager, cl *Client, gen int) {
 			t.errStr = fmt.Sprintf("HLS 写盘失败: %v", err)
 			t.mu.Unlock()
 			t.scheduleAutoRetry(m.AutoRetryMax())
+			if t.hlsCond != nil {
+				t.hlsCond.Broadcast() // v0.30.3: 唤醒 (errStr 已置, worker 循环顶自退)
+			}
 			return
 		}
 		if _, werr := f.WriteAt(data, t.hlsWrittenBytes()); werr != nil {
@@ -1473,6 +1494,9 @@ func (t *task) hlsWriterLoop(m *Manager, cl *Client, gen int) {
 			t.errStr = fmt.Sprintf("HLS 写盘失败: %v", werr)
 			t.mu.Unlock()
 			t.scheduleAutoRetry(m.AutoRetryMax())
+			if t.hlsCond != nil {
+				t.hlsCond.Broadcast() // v0.30.3: 唤醒
+			}
 			return
 		}
 		t.mu.Lock()

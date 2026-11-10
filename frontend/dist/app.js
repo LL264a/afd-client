@@ -1184,6 +1184,11 @@ document.addEventListener("keydown", (e) => {
     if (!$("#confirm-dlg").hidden) { $("#confirm-dlg").hidden = true; confirmCtx = null; return; }
     if (!$("#del-dlg").hidden) { $("#del-dlg").hidden = true; delCb = null; return; }
     if (!$("#new-dlg").hidden) { $("#new-dlg").hidden = true; return; }
+    // v0.30.3: Esc 覆盖其余对话框 (属性/调度/ZIP/关闭询问)
+    for (const id of ["prop-dlg", "sched-dlg", "zip-dlg", "close-dlg"]) {
+      const d = document.getElementById(id);
+      if (d && !d.hidden) { d.hidden = true; return; }
+    }
     if (curView === "batch") showView("dl"); // 批量整页: Esc = 返回下载页
   }
 });
@@ -2100,7 +2105,7 @@ function renderCluster(status, nodes, cards) {
   $("#srv-cards").innerHTML = cards.length ? cards.map(c => {
     const display = c.nickname || c.username || "—";
     const avatar = c.avatar_url
-      ? `<img class="srv-ava" src="${esc(c.avatar_url)}" alt="" onerror="this.outerHTML='<div class=&quot;srv-ava srv-ava-fallback&quot;>${esc(display.charAt(0).toUpperCase())}</div>'">`
+      ? `<img class="srv-ava" src="${esc(c.avatar_url)}" alt="" onerror="this.style.display='none'">`
       : `<div class="srv-ava srv-ava-fallback">${esc(display.charAt(0).toUpperCase())}</div>`;
     return `<div class="srv-card">${avatar}
       <div class="srv-info">
@@ -2114,8 +2119,8 @@ function renderCluster(status, nodes, cards) {
     const online = n.status === "online";
     const cls = online ? "" : " node-offline";
     const disk = (n.disk_total > 0)
-      ? `<div class="diskbar"><div class="fill ${n.disk_pct > 90 ? "hot" : n.disk_pct > 75 ? "warn" : ""}" style="width:${Math.min(100, n.disk_pct).toFixed(0)}%"></div></div>
-         <div class="node-kv"><span>磁盘 ${fmtSize(n.disk_used)} / ${fmtSize(n.disk_total)} (${n.disk_pct.toFixed(0)}%)</span></div>`
+      ? `<div class="diskbar"><div class="fill ${n.disk_pct > 90 ? "hot" : n.disk_pct > 75 ? "warn" : ""}" style="width:${Math.min(100, n.disk_pct || 0).toFixed(0)}%"></div></div>
+         <div class="node-kv"><span>磁盘 ${fmtSize(n.disk_used)} / ${fmtSize(n.disk_total)} (${(n.disk_pct || 0).toFixed(0)}%)</span></div>`
       : "";
     const ping = n.ping_ms > 0 ? n.ping_ms + " ms" : "—";
     const tags = [n.is_local ? "本机" : "", n.region || "", n.mode && n.mode !== "both" ? (n.mode === "upload_only" ? "仅上传" : n.mode === "download_only" ? "仅下载" : n.mode) : ""]

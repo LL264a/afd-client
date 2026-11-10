@@ -65,7 +65,7 @@ type SourceHealthView struct {
 	Segs  int64   `json:"segs"`
 	Fails int64   `json:"fails"`      // 连续失败次数
 	Down  bool    `json:"down"`       // 已被停用 (连续失败超限)
-	Speed float64 `json:"speed_mb_s"` // 实测吞吐 EWMA (MB/s; 0 = 尚无样本)
+	Speed float64 `json:"speed"` // 实测吞吐 EWMA (MB/s; 0 = 尚无样本)
 }
 
 // TaskView: 任务快照 (UI 数据源)。
@@ -1211,6 +1211,11 @@ func (t *task) launch(m *Manager) {
 
 	cl := m.client()
 	var wg sync.WaitGroup
+	if len(t.hls) > 0 {
+		// v0.30.3: HLS worker 数记账 —— 写入者据此判断"还有没有在飞 worker",
+		// 全部 worker 失败退出时写入者不再永远卡在 cond.Wait (死锁修复)
+		t.hlsWorkers.Store(int64(conns))
+	}
 	for w := 0; w < conns; w++ {
 		wg.Add(1)
 		go func() {
@@ -1677,6 +1682,10 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 		policy = "auto-rename" // ask 只在确认框里落地为显式选择
 	}
 	outPath, name = m.resolveConflict(outPath, name, policy)
+	if outPath == "" {
+		// v0.30.3: 重名候选耗尽 → 明确报错 (旧版静默覆盖既有文件)
+		return "", fmt.Errorf("无法生成不重名的目标文件: %s 已存在及其全部候选被占用", name)
+	}
 
 	chunkSize := m.chunkSize()
 	id := fmt.Sprintf("m%03d", m.counter.Add(1))
@@ -1762,7 +1771,9 @@ func (m *Manager) resolveConflict(outPath, name, policy string) (string, string)
 			}
 		}
 	}
-	return outPath, name // 改不动 (极端) → 原名
+	// v0.30.3: 999 个候选全占用 (可脚本构造) → 返回空路径 (调用方报错),
+	// 不再回落原名覆盖既有文件 (auto-rename = 永不让开也绝不覆盖)
+	return "", name
 }
 
 // StartMultiTask: 多源分段下载 —— 一个任务带多个源, 客户端把分段摊给各源并发拉。
@@ -1910,6 +1921,11 @@ func (m *Manager) finalizeProbing(t *task, sources []Source, relPath string) {
 	if len(final) > 0 {
 		validator = final[0].val
 	}
+	// v0.30.3 真修: PinEntry 拿 m.mu, 必须在 t.mu.Lock 之前快照 ——
+	// v0.30.1 只加了注释、调用仍留在 t.mu 临界区内 (锁序反转 ABBA 死锁
+	// 实际未修, 本轮审计复查抓出)。任务已入列, 轮询持 m.mu 走到它的
+	// t.mu 就与此处互等 = 全 Manager 冻结。
+	pinEntry := m.PinEntry()
 	t.mu.Lock()
 	if stream {
 		t.stream = true
@@ -1949,10 +1965,8 @@ func (m *Manager) finalizeProbing(t *task, sources []Source, relPath string) {
 		states = append(states, &sourceState{src: s, size: size})
 	}
 	t.sources = states
-	// 锁定入口节点按最终首源重算 (原首源可能已被剔除)。
-	// v0.30.1: PinEntry 拿 m.mu —— 必须在 t.mu 释放后调用 (锁序反转 = ABBA
-	// 死锁: 任何持 m.mu 走到该任务 t.mu 的轮询都会与此处互等, 全 Manager 冻结)。
-	if m.PinEntry() && len(finalSources) > 0 {
+	// 锁定入口节点按最终首源重算 (原首源可能已被剔除) — 用锁外快照
+	if pinEntry && len(finalSources) > 0 {
 		t.pinHost = sourceHost(finalSources[0])
 	}
 	t.expectSHA256 = expectSHA
@@ -1996,13 +2010,13 @@ func (m *Manager) fetchExpectSHA(relPath string, sources []Source) string {
 		}
 		srv := m.serverForSource(s)
 		if srv.URL == "" {
-			return ""
+			continue // v0.30.3: 这台没会话 → 试下一台 AFD 源 (不再整体放弃)
 		}
 		var resp struct {
 			SHA256 string `json:"sha256"`
 		}
 		if err := m.cl.panelGetWith(srv, "/api/files/sha256?path="+url.QueryEscape(relPath), &resp); err != nil {
-			return ""
+			continue // v0.30.3: 单台瞬时失败 → 试下一台 (全部失败才返回空)
 		}
 		return resp.SHA256
 	}

@@ -184,11 +184,13 @@ func repairInvalidEscapes(b []byte) []byte {
 }
 
 func (c *Config) save() error {
-	b, _ := json.MarshalIndent(c, "", "  ")
 	// 配置可能被登录 / 断开 / 改设置并发写 —— 串行化 + 原子改名,
 	// 半截的配置 = 会话丢失 = 用户被登出。
+	// v0.30.2: 序列化挪进锁内 —— 旧代码锁外取快照, 两个 setter 并发时
+	// 后落盘的会覆盖先落盘的 (丢更新), 且与 m.mu 下的字段变更构成 data race。
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	b, _ := json.MarshalIndent(c, "", "  ")
 	return writeFileAtomic(ConfigPath(), b)
 }
 
