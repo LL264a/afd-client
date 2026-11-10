@@ -541,6 +541,20 @@ export namespace engine {
 	        this.speed_mb_s = source["speed_mb_s"];
 	    }
 	}
+	export class TaskActiveView {
+	    active: boolean;
+	    name: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new TaskActiveView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.active = source["active"];
+	        this.name = source["name"];
+	    }
+	}
 	export class TaskView {
 	    id: string;
 	    name: string;
