@@ -126,17 +126,27 @@
         </div>
         <div id="batch-input-zone" style="flex:1;display:flex;flex-direction:column;min-height:0">
           <div class="flabel"><span>粘贴含链接的文本 (自动提取全部 http/https 链接, 不必每行一条)</span><span class="pill" id="batch-count">0 条</span></div>
-          <textarea class="tarea" id="batch-urls" style="flex:1;min-height:200px" placeholder="直接粘贴链接或整段文本 — 提取到的链接会自动变成勾选列表&#10;https://example.com/file1.zip&#10;https://example.com/file2.mp4"></textarea>
+          <textarea class="tarea" id="batch-urls" style="flex:1;min-height:200px" placeholder="直接粘贴链接或整段文本 — 提取到的链接会自动变成勾选列表 (Ctrl+Enter 立即解析)&#10;https://example.com/file1.zip&#10;https://example.com/file2.mp4"></textarea>
           <div style="margin-top:6px;text-align:right"><button class="btn" id="btn-scrape-open" type="button" style="padding:1px 8px;font-size:10.5px;color:var(--muted)">或从网页抓取链接 →</button></div>
         </div>
         <div id="batch-list-zone" style="flex:1;display:flex;flex-direction:column;min-height:0" hidden>
-          <div class="flabel"><span>勾选要下载的文件 (大小探测中会陆续填上) — 列表随窗口缩放, 拖选/点击行均可勾选</span></div>
+          <div class="flabel"><span>勾选要下载的文件 — 拖选/点击行均可勾选, 列头可排序, 支持按文件名搜索</span></div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
             <button class="btn" id="batch-all" type="button" style="padding:2px 10px;font-size:11px">全选</button>
             <button class="btn" id="batch-none" type="button" style="padding:2px 10px;font-size:11px">全不选</button>
+            <button class="btn" id="batch-invert" type="button" title="勾选状态取反" style="padding:2px 10px;font-size:11px">反选</button>
+            <button class="btn" id="batch-remove" type="button" title="从列表移除勾选的条目 (重新粘贴可恢复)" style="padding:2px 10px;font-size:11px">移除所选</button>
             <span id="batch-filters" style="display:flex;gap:5px;flex-wrap:wrap"></span>
             <span style="flex:1"></span>
+            <span class="pill" id="batch-probe" hidden>探测中 0/0</span>
+            <input class="tinput" id="batch-search" placeholder="搜索文件名…" style="width:150px;height:28px;font-size:12px" spellcheck="false">
             <button class="btn" id="batch-reparse" type="button" hidden>重新粘贴</button>
+          </div>
+          <div id="batch-cols">
+            <span style="width:15px;flex:none"></span>
+            <span class="bsort" data-bsort="name" style="flex:1">文件名<span class="bind"></span></span>
+            <span class="bsort" data-bsort="size" style="width:90px;text-align:right">大小<span class="bind"></span></span>
+            <span class="bsort" data-bsort="ext" style="width:56px;text-align:center">类型<span class="bind"></span></span>
           </div>
           <div id="batch-list" style="flex:1;min-height:120px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--r-md);padding:4px"></div>
         </div>

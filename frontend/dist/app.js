@@ -799,6 +799,13 @@ document.addEventListener("keydown", (e) => {
     applyTaskSelection();
     return;
   }
+  // 批量整页: Ctrl+A = 全选 (与「全选」按钮同语义)
+  if (curView === "batch") {
+    e.preventDefault();
+    batchItems.forEach(it => it.checked = true);
+    renderBatchList();
+    return;
+  }
   if (curView !== "lib") return;
   const body = libFocusLayer === "loc" ? $("#lib-local-body") : $("#lib-body");
   if (!body || !body.querySelectorAll) return;
@@ -1152,7 +1159,12 @@ function updateDlBatchUI() {
 
 function hideCtxMenu() { const m = $("#ctx-menu"); if (m) m.hidden = true; }
 document.addEventListener("click", (e) => { if (!e.target.closest("#ctx-menu")) hideCtxMenu(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideCtxMenu(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    hideCtxMenu();
+    if (curView === "batch") showView("dl"); // 批量整页: Esc = 返回下载页
+  }
+});
 if (typeof window.addEventListener === "function") window.addEventListener("blur", hideCtxMenu);
 
 // 多选过滤后的可见列表 (Shift 范围选择按可见顺序)
@@ -1556,6 +1568,10 @@ async function resolveClose(action) {
 // batchFilter: 当前类型过滤 (null = 全部); 探测完成后聚合出扩展名 chips
 let schedQueuesCache = [];
 let batchItems = [], batchFilter = null, batchProbeSeq = 0;
+// v0.26.3 打磨: 列头排序 / 文件名搜索 / Shift 范围选择锚点 (IDM 批量窗口同款)
+let batchSort = { key: null, dir: 1 }; // key ∈ null|"name"|"size"|"ext"; null = 导入原序
+let batchQuery = "";
+let batchAnchor = null;
 
 // extractURLs: 从任意文本提取 http(s) 链接 —— 段落/聊天记录/文档整段
 // 粘贴也行; 断点按常见边界字符 (引号/尖括号/中文标点/空白) 截断。
@@ -1593,12 +1609,15 @@ function extOf(u) {
 function openBatch(prefill) {
   if ($("#batch-scrape-zone")) $("#batch-scrape-zone").hidden = true; // 抓取是次级入口, 点链接才展开
   batchItems = []; batchFilter = null; batchProbeSeq++;
+  batchSort = { key: null, dir: 1 }; batchQuery = ""; batchAnchor = null;
   $("#batch-title").textContent = prefill ? "检测到剪贴板链接" : "批量导入下载";
   $("#batch-urls").value = prefill ? prefill.join("\n") : "";
   $("#batch-input-zone").hidden = false;
   $("#batch-list-zone").hidden = true;
   $("#batch-reparse").hidden = true;
   $("#batch-picked").hidden = true; // 输入模式没有"已选"概念
+  const bs = $("#batch-search");
+  if (bs) bs.value = "";
   $("#batch-ok").textContent = "批量下载";
   updateBatchCount();
   // v0.26.2: 弹窗改独立整页 (IDM 同款) —— 窗口最大化列表就最大化
@@ -1649,6 +1668,14 @@ $("#batch-reparse").addEventListener("click", () => {
   $("#batch-picked").hidden = true;
   $("#batch-ok").textContent = "批量下载";
   batchItems = []; batchFilter = null;
+  batchSort = { key: null, dir: 1 }; batchQuery = ""; batchAnchor = null;
+  const bs = $("#batch-search");
+  if (bs) bs.value = "";
+});
+
+// Ctrl+Enter 立即解析 (粘贴完不用等防抖)
+$("#batch-urls").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); batchParse(); }
 });
 
 // startBatchProbe: 并发 4 路逐条探测大小 (ProbeURL), 完成一条刷新一条
@@ -1692,35 +1719,121 @@ function renderBatchFilters() {
     ).join("");
 }
 
-// visibleBatch: 过滤只收窄显示, 勾选状态独立保留
+// batchCmp: 列头排序比较 (size=0/未探测 = 未知, 恒排尾不随升降序变)
+function batchCmp(a, b, key, dir) {
+  if (key === "size") {
+    const av = a.size > 0 ? a.size : -1, bv = b.size > 0 ? b.size : -1;
+    if (av < 0 || bv < 0) {
+      if (av === bv) return 0;
+      return av < 0 ? 1 : -1;
+    }
+    return (av - bv) * dir;
+  }
+  const av = String(a[key] || "").toLowerCase(), bv = String(b[key] || "").toLowerCase();
+  if (av === bv) return 0;
+  return (av < bv ? -1 : 1) * dir;
+}
+
+// visibleBatch: 过滤 (类型 chips + 文件名搜索) 只收窄显示, 排序只改展示序;
+// 勾选状态始终挂在 batchItems 上, 不受影响
 function visibleBatch() {
-  return batchFilter === null ? batchItems : batchItems.filter(it => (it.ext || "其它") === batchFilter);
+  let rows = batchFilter === null
+    ? batchItems.slice()
+    : batchItems.filter(it => (it.ext || "其它") === batchFilter);
+  if (batchQuery) rows = rows.filter(it => (it.name || "").toLowerCase().includes(batchQuery));
+  if (batchSort.key) rows.sort((x, y) => batchCmp(x, y, batchSort.key, batchSort.dir));
+  return rows;
+}
+
+// renderBatchSortInd: 列头 ▲▼ 指示 (三态循环: 无 → 升 → 降 → 无, 同文件库表头)
+function renderBatchSortInd() {
+  $$("#batch-cols .bsort").forEach(el => {
+    const on = batchSort.key === el.dataset.bsort;
+    el.querySelector(".bind").textContent = on ? (batchSort.dir > 0 ? "▲" : "▼") : "";
+    el.style.color = on ? "var(--brand)" : "";
+  });
 }
 
 function renderBatchList() {
   renderBatchFilters();
-  const picked = batchItems.filter(it => it.checked).length;
-  $("#batch-picked").textContent = `已选 ${picked}/${batchItems.length}`;
+  renderBatchSortInd();
+  const checked = batchItems.filter(it => it.checked);
+  const psum = checked.reduce((s, it) => s + (it.size > 0 ? it.size : 0), 0);
+  // 页头已选计数 + 勾选项聚合大小 (IDM: 选了什么/多大一目了然)
+  $("#batch-picked").textContent = `已选 ${checked.length}/${batchItems.length}` +
+    (psum > 0 ? ` · 共 ${fmtSize(psum)}` : "");
+  // 探测进度 (全部完成自动隐藏)
+  const probing = batchItems.filter(it => it.probing).length;
+  const probeEl = $("#batch-probe");
+  if (probeEl) {
+    probeEl.hidden = probing === 0;
+    probeEl.textContent = `探测中 ${batchItems.length - probing}/${batchItems.length}`;
+  }
   $("#batch-list").innerHTML = visibleBatch().map(it => `
     <div class="brow${it.checked ? " sel" : ""}" data-bkey="${esc(it.url)}">
       <input type="checkbox" data-burl="${esc(it.url)}" ${it.checked ? "checked" : ""} style="accent-color:var(--brand);flex:none">
-      <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.name)}</span>
-      ${it.probing ? '<span style="color:var(--muted);font-size:11px;flex:none">探测中…</span>'
-        : it.size > 0 ? `<span style="color:var(--muted);font-size:11px;flex:none">${fmtSize(it.size)}</span>`
-        : '<span style="color:var(--muted);font-size:11px;flex:none">大小未知</span>'}
-      ${it.ext ? `<span class="pill" style="flex:none">${esc(it.ext)}</span>` : ""}
-    </div>`).join("") || '<div style="padding:14px;text-align:center;color:var(--muted);font-size:12px">当前过滤下没有文件</div>';
+      <span class="bname" title="${esc(it.url)}">${esc(it.name)}</span>
+      ${it.probing ? '<span class="bsz">探测中…</span>'
+        : it.size > 0 ? `<span class="bsz">${fmtSize(it.size)}</span>`
+        : '<span class="bsz">大小未知</span>'}
+      ${it.ext ? `<span class="pill bext">${esc(it.ext)}</span>` : '<span class="bext"></span>'}
+    </div>`).join("") || '<div style="padding:14px;text-align:center;color:var(--muted);font-size:12px">' +
+      (batchItems.length ? "没有匹配的条目 (换个搜索词或清除类型过滤)" : "列表为空 — 点「← 返回」重新粘贴") + '</div>';
 }
 
 // 行点击 = 切换勾选 (v0.26.2 行从 label 改 div 以支持框选; label 的整行点击语义在这里补回)
+// v0.26.3: Shift+点击 = 从锚点行到点击行范围勾选 (IDM 同款); 普通/Ctrl+点击记锚点
 $("#batch-list").addEventListener("click", (e) => {
   if (e.target.closest("input")) return; // 勾选框自己吃掉点击 (change 事件处理)
   const row = e.target.closest(".brow");
   if (!row) return;
-  const cb = row.querySelector("input[data-burl]");
-  if (!cb) return;
-  cb.checked = !cb.checked;
-  cb.dispatchEvent(new Event("change", { bubbles: true }));
+  const url = row.dataset.bkey;
+  const vis = visibleBatch();
+  const idx = vis.findIndex(it => it.url === url);
+  if (e.shiftKey && batchAnchor) {
+    const ai = vis.findIndex(it => it.url === batchAnchor);
+    if (ai >= 0 && idx >= 0) {
+      const lo = Math.min(ai, idx), hi = Math.max(ai, idx);
+      for (let i = lo; i <= hi; i++) vis[i].checked = true;
+    }
+  } else {
+    const it = batchItems.find(x => x.url === url);
+    if (it) it.checked = !it.checked;
+    batchAnchor = url;
+  }
+  renderBatchList();
+});
+
+// 列头点击排序 (三态循环: 无 → 升 → 降 → 无)
+$("#batch-cols").addEventListener("click", (e) => {
+  const th = e.target.closest("[data-bsort]");
+  if (!th) return;
+  const key = th.dataset.bsort;
+  if (batchSort.key !== key) batchSort = { key: key, dir: 1 };
+  else if (batchSort.dir === 1) batchSort = { key: key, dir: -1 };
+  else batchSort = { key: null, dir: 1 };
+  renderBatchList();
+});
+
+// 文件名搜索 (纯展示过滤)
+$("#batch-search").addEventListener("input", function () {
+  batchQuery = (this.value || "").trim().toLowerCase();
+  renderBatchList();
+});
+
+// 反选 / 移除所选 (IDM 批量窗口同款: 从列表剔除不要的条目)
+$("#batch-invert").addEventListener("click", () => {
+  batchItems.forEach(it => it.checked = !it.checked);
+  renderBatchList();
+});
+$("#batch-remove").addEventListener("click", () => {
+  const n = batchItems.filter(it => it.checked).length;
+  if (!n) { toast("先勾选要移除的条目"); return; }
+  batchItems = batchItems.filter(it => !it.checked);
+  // 当前类型过滤可能已无对应条目 → 复位, 免得列表"看起来空了"
+  if (batchFilter && !batchItems.some(it => (it.ext || "其它") === batchFilter)) batchFilter = null;
+  renderBatchList();
+  toast(`已从列表移除 ${n} 条 (重新粘贴可恢复)`);
 });
 
 $("#batch-list").addEventListener("change", (e) => {

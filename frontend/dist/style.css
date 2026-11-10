@@ -265,6 +265,19 @@ svg.ic { width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-width
 #view-batch .brow { display: flex; gap: 8px; align-items: center; padding: 5px 8px; border-radius: var(--r-sm); cursor: pointer; }
 #view-batch .brow:hover { background: var(--surface-2); }
 #view-batch .brow.sel { background: color-mix(in srgb, var(--brand) 10%, var(--surface)); }
+/* 列对齐 (v0.26.3 打磨): 名字省略, 大小等宽数字右对齐, 类型定宽居中 —— 行与列头同宽同 gap */
+#view-batch .bname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#view-batch .bsz { width: 90px; flex: none; text-align: right; font-variant-numeric: tabular-nums; font-size: 11px; color: var(--muted); }
+#view-batch .bext { width: 56px; flex: none; display: inline-flex; justify-content: center; }
+/* 列头 (IDM 同款可点排序) */
+#batch-cols {
+  display: flex; gap: 8px; align-items: center; padding: 4px 8px 6px;
+  border-bottom: 1px solid var(--border); color: var(--muted); font-size: 11px;
+  user-select: none; margin: 0 4px 4px;
+}
+#batch-cols .bsort { cursor: pointer; }
+#batch-cols .bsort:hover { color: var(--text); }
+#batch-cols .bind { display: inline-block; width: 11px; margin-left: 2px; font-size: 9px; }
 /* 状态列 (IDM 词汇, v0.13.2) */
 .st { font-size: 11px; font-weight: 500; white-space: nowrap; }
 .st-done { color: var(--ok); }

@@ -495,6 +495,19 @@ setTimeout(() => {
     check(appjs.includes("dataset.bkey"), "框选行键覆盖批量列表 (data-bkey)");
     check(appjs.includes('attachRubberBand($("#batch-list")'), "批量列表挂了橡皮筋框选");
 
+    // --- 批量页打磨 (v0.26.3): 列头排序/搜索/反选/移除所选/聚合/键盘 ---
+    check(html.includes('id="batch-cols"') && html.includes("data-bsort"), "批量列表有列头 (文件名/大小/类型可点排序)");
+    check(appjs.includes("renderBatchSortInd") && appjs.includes("batchCmp"), "列头三态排序 + 未知大小恒排尾");
+    check(html.includes('id="batch-search"') && appjs.includes("batchQuery"), "批量列表有文件名搜索");
+    check(html.includes('id="batch-invert"') && appjs.includes('$("#batch-invert")'), "有「反选」按钮");
+    check(html.includes('id="batch-remove"') && appjs.includes('$("#batch-remove")'), "有「移除所选」按钮 (从列表剔除条目)");
+    check(html.includes('id="batch-probe"') && appjs.includes("batch-probe"), "有探测进度指示 (完成自动隐藏)");
+    check(appjs.includes("共 ${fmtSize(psum)}"), "已选计数带勾选项聚合大小");
+    check(appjs.includes("batchAnchor"), "Shift+点击范围选择 (锚点)");
+    check(appjs.includes('curView === "batch") showView("dl"'), "Esc 在批量页 = 返回下载页");
+    check(appjs.includes("Ctrl+Enter 立即解析"), "粘贴区支持 Ctrl+Enter 立即解析");
+    check(css.includes("#batch-cols") && css.includes(".bsz"), "列头与大小列有对齐样式 (tabular-nums 右对齐)");
+
     // --- 调度面板一级入口 (v0.22.0, IDM Scheduler 同级) ---
     check(html.includes("btn-sched") && html.includes("sched-cnt"), "工具栏有调度按钮与徽章 (一级入口)");
     check(html.includes("sched-dlg") && html.includes("sched-tasks"), "调度面板含定时任务列表");
