@@ -544,6 +544,7 @@ export namespace engine {
 	export class TaskActiveView {
 	    active: boolean;
 	    name: string;
+	    id?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new TaskActiveView(source);
@@ -553,6 +554,7 @@ export namespace engine {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.active = source["active"];
 	        this.name = source["name"];
+	        this.id = source["id"];
 	    }
 	}
 	export class TaskView {

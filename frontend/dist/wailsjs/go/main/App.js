@@ -166,8 +166,8 @@ export function RemoveSiteAuth(arg1) {
   return window['go']['main']['App']['RemoveSiteAuth'](arg1);
 }
 
-export function RemoveTask(arg1) {
-  return window['go']['main']['App']['RemoveTask'](arg1);
+export function RemoveTask(arg1, arg2) {
+  return window['go']['main']['App']['RemoveTask'](arg1, arg2);
 }
 
 export function RenameLocalFile(arg1, arg2) {

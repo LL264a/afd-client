@@ -84,7 +84,7 @@ export function RemoveQueue(arg1:string):Promise<void>;
 
 export function RemoveSiteAuth(arg1:string):Promise<void>;
 
-export function RemoveTask(arg1:string):Promise<void>;
+export function RemoveTask(arg1:string,arg2:boolean):Promise<void>;
 
 export function RenameLocalFile(arg1:string,arg2:string):Promise<void>;
 
