@@ -1352,7 +1352,8 @@ function renderDetail() {
     $("#dt-ov").innerHTML = `<div class="card">
       <div class="pbar-lg${pct < 25 ? " pct-low" : ""}">
         <div class="pfill-lg" style="width:${pct.toFixed(1)}%"></div>
-        <div class="pbar-text">${d.status === "down" ? `${d.speed.toFixed(1)} <small>MB/s</small> · ` : ""}${pct.toFixed(1)}%${d.status !== "down" && d.status !== "queued" ? " · " + (STATUS_LABEL[d.status] || "") : ""}</div>
+        <div class="pbar-text">${d.status === "down" ? `${d.speed.toFixed(1)} <small>MB/s</small>` : (d.status === "queued" ? "" : (STATUS_LABEL[d.status] || ""))}</div>
+        <div class="pbar-text pbar-pct">${pct.toFixed(1)}%</div>
       </div>
       ${stRow ? `<div class="strow">${stRow}</div>` : ""}
       <div class="srcrows" style="margin-top:10px">${srcRows}</div>

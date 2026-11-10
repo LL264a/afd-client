@@ -543,6 +543,9 @@ setTimeout(() => {
     check(appjs.includes('$("#dt-status").textContent = d.status === "down" ? "下载中"'),
       "详情页头部状态胶囊只报状态不带速度");
     check(!appjs.includes('下载中 · ${d.speed.toFixed(1)} MB/s'), "头部胶囊的重复速度已移除");
+    // --- 大进度条: 速度居中, 百分比靠右 (v0.29.2) ---
+    check(appjs.includes('class="pbar-text pbar-pct"'), "进度条百分比是独立的右端元素");
+    check(css.includes(".pbar-text.pbar-pct { justify-content: flex-end"), "百分比右对齐样式");
     check(css.includes("#batch-cols") && css.includes(".bsz"), "列头与大小列有对齐样式 (tabular-nums 右对齐)");
 
     // --- 调度面板一级入口 (v0.22.0, IDM Scheduler 同级) ---
