@@ -16,36 +16,11 @@ func startClipboardWatcher(a *App, onURLs func([]string)) {
 	startClipboardWatcherImpl(a, onURLs)
 }
 
-// handleClipboardURLs: 链接处理策略 —— 自动添加模式直接建任务,
-// 否则把链接抛给前端弹确认框 (批量导入对话框)。
+// handleClipboardURLs: 剪贴板检测到链接的处理 (v0.29.0, IDM 同款语义)。
 //
-// v0.27.0: 同一链接只允许一个进行中任务 —— 已在下载的链接跳过不重复建
-// (用户怒点: 复制 → 自动下载了 → 手动再加一遍又建一份 "xxx (1).zip")。
-// 跳过也必须出声: 沉默 = 用户以为没反应, 接着手动操作又来一遍。
+// 一律把链接抛给前端弹「添加下载任务」框 —— 单链接弹确认框 (预填文件名/
+// 大小, 点「开始下载」才创建), 多链接弹批量勾选列表。**没有静默自动下载**:
+// 复制 ≠ 下载, 不点开始一个字节都不跑 (用户流量场景红线)。
 func handleClipboardURLs(a *App, urls []string) {
-	if a.manager.ClipboardAuto() {
-		added, skipped, failed := 0, 0, 0
-		skipID := ""
-		for _, u := range urls {
-			if at := a.manager.ActiveTaskByURL(u); at.Active {
-				skipped++
-				if skipID == "" {
-					skipID = at.ID // v0.28.0: 纯跳过时前端可跳转定位该任务
-				}
-				continue
-			}
-			if _, err := a.manager.StartURL(u, "", 8); err != nil {
-				failed++
-				continue
-			}
-			added++
-		}
-		if added > 0 || skipped > 0 {
-			wailsEventsEmitData("clipboard:auto-added", map[string]interface{}{
-				"added": added, "skipped": skipped, "total": len(urls), "skipId": skipID,
-			})
-		}
-		return
-	}
 	wailsEventsEmitData("clipboard:urls", urls)
 }

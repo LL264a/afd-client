@@ -64,8 +64,6 @@ type Config struct {
 	CloseAction string `json:"close_action,omitempty"`
 	// ClipboardMonitor: 监视剪贴板中的下载链接。
 	ClipboardMonitor bool `json:"clipboard_monitor,omitempty"`
-	// ClipboardAuto: 检测到链接后免确认直接建任务 (配合 ClipboardMonitor)。
-	ClipboardAuto bool `json:"clipboard_auto,omitempty"`
 	// AfterDone: 全部任务完成后的动作: ""(无) | exit 退出客户端 | shutdown 关机。
 	AfterDone string `json:"after_done,omitempty"`
 	// SkipConfirm: 跳过下载前确认对话框 (默认 false = 先探测确认, IDM 惯例)。

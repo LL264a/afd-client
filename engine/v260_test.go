@@ -200,42 +200,31 @@ func TestV260_ActiveTaskByURL(t *testing.T) {
 	}
 }
 
-// --- 剪贴板开关联动 (v0.26.4): auto 与 monitor 不得脱节 -------------------
+// --- v0.29.0: 静默自动添加废除, 旧配置迁移 ---------------------------------
 
-// TestV260_ClipboardSwitchCoupling: auto=true 隐含开监视; 监视关 = auto 一并停。
-// 脱节的后果: auto=true 但监视线程空转, 复制链接毫无反应 ("无法直接创建")。
-func TestV260_ClipboardSwitchCoupling(t *testing.T) {
+// TestV260_ClipboardAutoMigration: 旧配置 clipboard_auto=true 升级后自动迁移为
+// "弹添加框"模式 (monitor 置真, auto 字段不再存在) —— 静默下载废除但检测保留。
+func TestV260_ClipboardAutoMigration(t *testing.T) {
 	useTempConfig(t)
-	m, _ := NewManager()
-
-	// 开 auto → monitor 被一起打开 (检测动作必须存在)
-	if err := m.SetClipboardAuto(true); err != nil {
+	// 伪造一份 v0.28.x 的旧配置: auto=true
+	if err := os.WriteFile(ConfigPath(), []byte(`{"clipboard_auto":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !m.ClipboardAuto() || !m.ClipboardMonitor() {
-		t.Fatalf("开 auto 应联动开 monitor: auto=%v monitor=%v", m.ClipboardAuto(), m.ClipboardMonitor())
-	}
-
-	// 关 auto → monitor 保持 (用户可能想退回"弹确认框"模式, 监视还在用)
-	if err := m.SetClipboardAuto(false); err != nil {
+	m, err := NewManager()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if m.ClipboardAuto() || !m.ClipboardMonitor() {
-		t.Fatalf("关 auto 不应动 monitor: auto=%v monitor=%v", m.ClipboardAuto(), m.ClipboardMonitor())
+	// monitor 已被迁移置真 (检测动作保留 → 复制链接会弹添加框)
+	if !m.ClipboardMonitor() {
+		t.Fatal("旧 auto=true 应迁移为 monitor=true (弹添加框模式)")
 	}
-
-	// 关 monitor → auto 一并停 (监视关 = 剪贴板整条链路停, 不留哑状态)
-	if err := m.SetClipboardMonitor(false); err != nil {
+	// 落盘配置里 clipboard_auto 已消失
+	b, err := os.ReadFile(ConfigPath())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if m.ClipboardMonitor() || m.ClipboardAuto() {
-		t.Fatalf("关 monitor 应联动关 auto: auto=%v monitor=%v", m.ClipboardAuto(), m.ClipboardMonitor())
-	}
-
-	// 持久化验证: 落盘的两个字段一致
-	v := m.Settings()
-	if v.ClipboardMonitor || v.ClipboardAuto {
-		t.Fatalf("设置视图应与内存一致: monitor=%v auto=%v", v.ClipboardMonitor, v.ClipboardAuto)
+	if strings.Contains(string(b), "clipboard_auto") {
+		t.Fatalf("迁移后配置不应残留 clipboard_auto: %s", b)
 	}
 }
 

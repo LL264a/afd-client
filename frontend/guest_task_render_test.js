@@ -516,14 +516,17 @@ setTimeout(() => {
     // --- 同链接去重 + "不再询问"落地 (v0.27.0) ---
     check(appjs.includes("ActiveTaskForURL"), "app.js 接线活动任务查询 (三处入口去重)");
     check(appjs.includes("该链接正在下载中 · 已为你定位任务"), "新建对话框: 已在下载 → 认领跳转而非拒绝");
-    check(appjs.includes("App.ClipboardAuto()"), "新建对话框: 剪贴板不再询问开启时跳过确认框");
-    check(appjs.includes("已有正在进行的任务"), "确认框: 已在下载警示 (允许强制)");
+    check(appjs.includes("点「开始下载」将直接定位该任务, 不会重复创建"), "确认框: 已在下载 → 认领语义 (点开始=定位, 不重复创建)");
+    // --- 剪贴板对齐 IDM: 复制弹添加框, 点开始才下载 (v0.29.0) ---
+    check(appjs.includes('EventsOn?.("clipboard:urls"') && appjs.includes("openConfirm(urls)"), "剪贴板单链接 → 自动弹添加框");
+    check(!appjs.includes("clipboard:auto-added"), "静默自动添加事件已废除");
+    check(!appjs.includes("SetClipboardAuto"), "SetClipboardAuto 调用已废除");
+    check(appjs.includes('添加下载任务'), "确认框标题改为「添加下载任务」(IDM Add URL 同名)");
+    check(!html.includes("batch-auto"), "批量页「以后直接添加」勾选框已移除");
     check(appjs.includes("条正在下载中已跳过"), "批量提交: 活动链接跳过计数提示");
-    check(appjs.includes("链接正在下载中, 未重复添加"), "剪贴板 auto: 纯跳过时也出声 (不再沉默)");
     check(css.includes(".brow.sel"), "批量行选中态样式");
 
     // --- 自动建任务后关对话框 + 粘贴时当场提示 (v0.27.1) ---
-    check(/clipboard:auto-added[\s\S]{0,1200}new-dlg/.test(appjs), "剪贴板自动建任务后关闭还开着的新建对话框");
     check(appjs.includes("关闭本窗口即可, 无需重复添加"), "对话框粘贴链接当场提示'已在下载中' (不用点下载才发现)");
     check(appjs.includes("dlgActiveQuery"), "对话框活动查询有去重缓存 (不每键一查)");
 
@@ -535,7 +538,6 @@ setTimeout(() => {
     check(appjs.includes("已删除任务及文件"), "勾选删除文件的 toast");
     check(appjs.includes("已移除任务记录 (文件保留)"), "不勾选的 toast (文件保留)");
     check(appjs.includes("已为你定位任务"), "点下载遇到进行中任务 → 跳转定位 (不再只是拒绝)");
-    check(appjs.includes("openDetail(info.skipId)"), "剪贴板纯跳过也跳转定位");
 
     // --- 详情页状态胶囊不再带速度 (v0.28.1: 大进度条里已有, 头部重复) ---
     check(appjs.includes('$("#dt-status").textContent = d.status === "down" ? "下载中"'),

@@ -150,11 +150,6 @@
           </div>
           <div id="batch-list" style="flex:1;min-height:120px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--r-md);padding:4px"></div>
         </div>
-        <div style="display:flex;gap:10px;align-items:center;padding-top:10px">
-          <label style="display:flex;gap:7px;align-items:center;font-size:12px;color:var(--fg,#cfd6e4);cursor:pointer">
-            <input type="checkbox" id="batch-auto" style="accent-color:var(--brand)">以后检测到剪贴板链接直接添加, 不再询问
-          </label>
-        </div>
       </div>
 
       <div id="view-cluster" hidden>
@@ -322,9 +317,9 @@
               <option value="tray">最小化到托盘</option>
               <option value="exit">直接退出</option>
             </select></div>
-          <div class="setrow"><div><div class="lab">监视剪贴板</div><div class="desc">后台检测复制的下载链接, 弹出添加提示</div></div>
+          <div class="setrow"><div><div class="lab">监视剪贴板</div><div class="desc">复制链接时自动弹出「添加下载任务」框 (IDM 同款) — 点开始才创建并下载, 没点不跑流量</div></div>
             <label class="switch"><input type="checkbox" id="set-clipboard"><span class="slider"></span></label></div>
-          <div class="setrow"><div><div class="lab">下载前确认</div><div class="desc">新建任务先探测文件名/大小, 确认后再开始 (批量导入与剪贴板自动添加不受影响)</div></div>
+          <div class="setrow"><div><div class="lab">下载前确认</div><div class="desc">新建任务先探测文件名/大小, 确认后再开始 (批量导入不受影响; 剪贴板检测到链接总是弹出添加框)</div></div>
             <label class="switch"><input type="checkbox" id="set-confirm" checked><span class="slider"></span></label></div>
           <div class="setrow"><div><div class="lab">重名文件</div><div class="desc">目标已存在同名文件时的处理方式 (断点续传不受影响)</div></div>
             <select class="tselect" id="set-conflict" style="width:190px;height:32px">
@@ -453,7 +448,7 @@
   </div>
   <div class="overlay" id="confirm-dlg" hidden>
     <div class="dialog">
-      <div class="dhead"><svg class="ic"><use href="#i-download"/></svg>确认下载</div>
+      <div class="dhead"><svg class="ic"><use href="#i-download"/></svg>添加下载任务</div>
       <div class="dbody">
         <div class="flabel"><span>文件</span><span class="pill" id="cf-size">—</span></div>
         <input class="tinput" id="cf-name" placeholder="文件名" spellcheck="false">

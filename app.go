@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.28.2"
+const appVersion = "v0.29.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -193,10 +193,6 @@ func (a *App) ActiveTaskForURL(url string) engine.TaskActiveView {
 	return a.manager.ActiveTaskByURL(url)
 }
 
-// ClipboardAuto v0.27.0: 剪贴板"不再询问直接添加"是否开启 —— 开启时新建
-// 对话框也跳过确认框 (勾选框承诺的就是这个语义)。
-func (a *App) ClipboardAuto() bool { return a.manager.ClipboardAuto() }
-
 // ClusterNodes: 集群节点列表 (富状态: 在线/磁盘/延迟/负载, 仅登录态)。
 func (a *App) ClusterNodes() ([]engine.NodeView, error) { return a.manager.ClusterNodes() }
 
@@ -279,9 +275,6 @@ func (a *App) SetCloseAction(s string) error { return a.manager.SetCloseAction(s
 
 // SetClipboardMonitor: 剪贴板监视开关。
 func (a *App) SetClipboardMonitor(on bool) error { return a.manager.SetClipboardMonitor(on) }
-
-// SetClipboardAuto: 检测到链接免确认直接建任务。
-func (a *App) SetClipboardAuto(on bool) error { return a.manager.SetClipboardAuto(on) }
 
 // SetAfterDone: 下载完成后动作 ("" 无 | "exit" 退出客户端 | "shutdown" 关机)。
 func (a *App) SetAfterDone(s string) error { return a.manager.SetAfterDone(s) }

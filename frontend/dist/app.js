@@ -1491,10 +1491,9 @@ $("#dlg-ok").addEventListener("click", async () => {
   // v0.20.0 高级选项: 站点认证请求头 + 定时开始 (仅单条链接生效)
   const adv = dlgAdvOpts();
   try {
-    // 下载前确认 (v0.12): 先探测文件名/大小, 确认后再开始 (设置可关);
-    // v0.27.0: 剪贴板"不再询问"开启时同样跳过 —— 勾选框承诺的语义就是别再问
-    const noAsk = await App.ClipboardAuto();
-    if (await App.ConfirmDownload() && !noAsk) {
+    // 下载前确认 (v0.12): 先探测文件名/大小, 确认后再开始 (设置可关)。
+    // v0.29.0: 剪贴板"不再询问"模式已废除 —— 手动新建始终尊重「下载前确认」
+    if (await App.ConfirmDownload()) {
       $("#new-dlg").hidden = true;
       await openConfirm(usable, adv);
       return;
@@ -1558,15 +1557,17 @@ async function openConfirm(lines, adv) {
   $("#cf-name").value = "";
   $("#cf-dir").textContent = saveDir || defaultDir || "—";
   $("#confirm-dlg").hidden = false;
-  // v0.27.0: 该链接已有进行中任务 → 警示 (仍允许, 用户可能有意再下一份)。
+  // v0.27.0: 该链接已有进行中任务 → 警示 (v0.29.0 语义对齐: 点「开始下载」
+  // 将直接定位该任务, 不重复创建 —— 与新建对话框行为一致)。
   // 注意必须并入探测回调统一计算 —— 探测回填会重写 cf-warn, 各写各的会互相覆盖。
   let activeName = "";
+  let activeId = "";
   try {
     const at = await App.ActiveTaskForURL(lines[0]);
-    if (at && at.active) activeName = at.name;
+    if (at && at.active) { activeName = at.name; activeId = at.id; }
   } catch (e) {}
   if (!confirmCtx || confirmCtx.seq !== seq) return;
-  const activeWarn = activeName ? `该链接已有正在进行的任务「${activeName}」— 继续将另建一份副本` : "";
+  const activeWarn = activeName ? `该链接正在下载中 (「${activeName}」) — 点「开始下载」将直接定位该任务, 不会重复创建` : "";
   if (activeWarn) $("#cf-warn").textContent = activeWarn;
   try {
     const p = await App.ProbeURL(lines[0]);
@@ -1603,6 +1604,17 @@ $("#cf-ok").addEventListener("click", async () => {
   const adv = confirmCtx.adv || { headers: "", startAt: "" };
   confirmCtx = null;
   try {
+    // v0.29.0: 链接已在下载 → 认领而非重复创建 (IDM 语义: 点开始看到的就是
+    // 那个正在进行的任务); 警示文案在打开时已说明这一点
+    const at = await App.ActiveTaskForURL(url);
+    if (at && at.active) {
+      $("#confirm-dlg").hidden = true;
+      showView("dl");
+      await pollTasks();
+      if (at.id) openDetail(at.id);
+      toast("该链接正在下载中 · 已为你定位任务");
+      return;
+    }
     if (lines.length > 1) {
       const sources = lines.map(u => {
         let host = u;
@@ -1987,9 +1999,6 @@ $("#batch-ok").addEventListener("click", async () => {
     // v0.25.5: 失败要给原因 (重名已在列表/磁盘不足), 别让用户对着空列表猜
     const reason = fail.length ? " · " + (fail[0].err || "").slice(0, 60) + (fail.length > 1 ? ` 等 ${fail.length} 条` : "") : "";
     toast("已创建 " + (results.length - fail.length) + " / " + results.length + " 个任务" + reason);
-    if ($("#batch-auto").checked) {
-      try { App.SetClipboardAuto(true); } catch (e) {}
-    }
     pollTasks();
   }).catch(err => { toast("批量导入失败: " + err); });
   await pollTasks();
@@ -1999,37 +2008,13 @@ function batchURLs() {
   return $("#batch-urls").value.split(/\n/).map(s => s.trim()).filter(s => /^https?:\/\//.test(s));
 }
 
-// 剪贴板监视: 后端检测到新链接 → 单条走确认框 (开确认时), 多条走批量
+// 剪贴板监视 (v0.29.0, IDM 同款): 后端检测到链接 → 自动弹出「添加下载任务」框
+// (预填文件名/大小) —— 点「开始下载」才创建任务开始下载; 没点 → 列表不出现,
+// 一个字节都不跑。单链接走确认框, 多链接走批量勾选列表。
 window.runtime?.EventsOn?.("clipboard:urls", async (urls) => {
   if (!Array.isArray(urls) || !urls.length) return;
-  if (urls.length === 1) {
-    try {
-      if (await App.ConfirmDownload()) { await openConfirm(urls); return; }
-    } catch (e) {}
-  }
+  if (urls.length === 1) { await openConfirm(urls); return; }
   openBatch(urls);
-});
-window.runtime?.EventsOn?.("clipboard:auto-added", async (info) => {
-  // v0.27.0: 带计数 —— 已在下载的链接跳过不重复建, 且必须出声
-  const added = info && info.added != null ? info.added : 0;
-  const skipped = info && info.skipped != null ? info.skipped : 0;
-  // v0.28.0: 复制的链接已经在下 → 不只是提示, 直接跳到那个任务 (IDM 语义:
-  // 点/复制下载看到的都是同一个正在进行的任务)
-  if (added === 0 && skipped > 0 && info.skipId) {
-    toast("链接正在下载中 · 已为你定位任务");
-    showView("dl");
-    await pollTasks();
-    openDetail(info.skipId);
-    return;
-  }
-  if (added > 0 && skipped > 0) toast(`已自动添加 ${added} 个任务 · ${skipped} 条正在下载中已跳过`);
-  else if (added > 0) toast(`已自动添加 ${added} 个任务`);
-  else if (skipped > 0) toast("链接正在下载中, 未重复添加");
-  // v0.27.1: 任务已被自动创建 —— 还开着的新建对话框当场关掉。
-  // 不关的话用户对着一个已经下着的任务, 窗口还在等他说"下载", 纯属逗他。
-  const nd = document.getElementById("new-dlg");
-  if (nd && !nd.hidden) nd.hidden = true;
-  pollTasks();
 });
 // 全部完成 + 设置了关机 → 提示 60 秒缓冲
 window.runtime?.EventsOn?.("all-done:shutdown", () => {

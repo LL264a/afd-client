@@ -131,7 +131,6 @@ type SettingsView struct {
 	SpeedNow         int         `json:"speed_now"`         // 当前生效限速 (计划接管时 = 规则值)
 	CloseAction      string      `json:"close_action"`      // 点窗口 X: ""(=ask 询问) | tray | exit
 	ClipboardMonitor bool        `json:"clipboard_monitor"` // 监视剪贴板链接
-	ClipboardAuto    bool        `json:"clipboard_auto"`    // 检测到链接免确认直接建任务
 	AfterDone        string      `json:"after_done"`        // 全部完成后: ""(无) | exit | shutdown
 	Theme            string      `json:"theme"`             // default | light | black | custom
 	ThemeRGB         string      `json:"theme_rgb"`         // custom 背景色 "R,G,B"
@@ -218,6 +217,19 @@ func NewManager() (*Manager, error) {
 	conf, err := LoadConfig()
 	if err != nil {
 		return nil, err
+	}
+	// v0.29.0 迁移: 静默自动添加模式已废除 (复制 ≠ 下载, 不点开始不跑流量)。
+	// 旧配置 clipboard_auto=true 的用户升级后自动变成"弹添加框"模式 —— 检测
+	// 动作保留 (monitor 置真), 行为变为点「开始下载」才创建任务。字段已从
+	// Config 删除, 这里直接读原始 JSON 判断。
+	if raw, rerr := os.ReadFile(ConfigPath()); rerr == nil {
+		var legacy struct {
+			ClipboardAuto bool `json:"clipboard_auto"`
+		}
+		if json.Unmarshal(raw, &legacy) == nil && legacy.ClipboardAuto {
+			conf.ClipboardMonitor = true
+			_ = conf.save()
+		}
 	}
 	m := &Manager{
 		conf: conf, cl: NewClient(), tasks: map[string]*task{},
@@ -316,7 +328,6 @@ func (m *Manager) Settings() SettingsView {
 		SpeedSchedule:    m.conf.SpeedSchedule,
 		CloseAction:      m.conf.CloseAction,
 		ClipboardMonitor: m.conf.ClipboardMonitor,
-		ClipboardAuto:    m.conf.ClipboardAuto,
 		AfterDone:        m.conf.AfterDone,
 		Theme:            m.conf.Theme,
 		ThemeRGB:         m.conf.ThemeRGB,
@@ -452,32 +463,6 @@ func (m *Manager) ClipboardMonitor() bool {
 func (m *Manager) SetClipboardMonitor(on bool) error {
 	m.mu.Lock()
 	m.conf.ClipboardMonitor = on
-	// v0.26.4: 不变式 —— 监视关 = 剪贴板整条链路停 (auto 只是"检测到之后
-	// 怎么处理"的策略, 没有监视就没有检测)。防止两开关脱节后复制链接
-	// 毫无反应的哑状态。
-	if !on {
-		m.conf.ClipboardAuto = false
-	}
-	m.mu.Unlock()
-	return m.conf.save()
-}
-
-// ClipboardAuto / SetClipboardAuto: 检测到链接是否免确认直接建任务。
-func (m *Manager) ClipboardAuto() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.conf.ClipboardAuto
-}
-
-func (m *Manager) SetClipboardAuto(on bool) error {
-	m.mu.Lock()
-	m.conf.ClipboardAuto = on
-	// v0.26.4: auto 隐含监视 —— 批量页/确认框的"以后直接添加"勾选只写
-	// auto 不开 monitor, 曾导致 auto=true 但监视线程空转, 复制链接毫无
-	// 反应 (用户视角 = "无法直接创建")。开 auto 必须把检测动作一起打开。
-	if on {
-		m.conf.ClipboardMonitor = true
-	}
 	m.mu.Unlock()
 	return m.conf.save()
 }
