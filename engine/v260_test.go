@@ -410,3 +410,53 @@ func TestV260_RenameLocalFile(t *testing.T) {
 		t.Fatal("改名逃出了下载目录")
 	}
 }
+
+// --- v0.30.0: done 任务跨重启保留在列表 (IDM 同款) -------------------------
+
+// TestV260_DoneTaskSurvivesRestart: 完成的任务重启后仍在列表 (「全部」/「完成」
+// 可见, done 态不重下) —— 旧设计重启即摘出清单, 用户去"全部/完成"找不到。
+func TestV260_DoneTaskSurvivesRestart(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 2<<20)
+	srv := httptest.NewServer(&multiRangeServer{payload: payload})
+	defer srv.Close()
+
+	// 第一段生命周期: 下载 → 完成
+	m1, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := tmpDir(t)
+	_ = m1.SetDownloadDir(dir)
+	id, err := m1.StartURL(srv.URL+"/f.bin", dir, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitTask(t, m1, id, 30*time.Second)
+	if m1.task(id).status() != "done" {
+		t.Fatal("任务应已完成")
+	}
+	// 模拟重启: 丢弃 m1 (清单已落盘), 新开一个 Manager
+	m1 = nil
+
+	m2, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 重启后: done 任务仍应出现在列表且 status=done (不重下)
+	var found *TaskView
+	for _, s := range m2.States() {
+		if s.ID == id {
+			found = &s
+		}
+	}
+	if found == nil {
+		t.Fatal("重启后 done 任务应保留在列表 (IDM 同款), 实际消失")
+	}
+	if found.Status != "done" {
+		t.Fatalf("恢复的 done 任务状态 = %q, 期望 done (不重下)", found.Status)
+	}
+	if found.Done != 2<<20 {
+		t.Fatalf("done 任务 done 字节 = %d, 期望 %d", found.Done, 2<<20)
+	}
+}

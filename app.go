@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.29.2"
+const appVersion = "v0.30.0"
 
 // App: 前端可调用的方法集。
 type App struct {

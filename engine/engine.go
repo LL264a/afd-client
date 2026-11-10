@@ -210,6 +210,11 @@ type manifestEntry struct {
 	StartAt      time.Time         `json:"start_at,omitempty"`      // 定时开始 (v0.20.0)
 	Queue        string            `json:"queue,omitempty"`         // 所在队列 (v0.23.0, main 省略)
 	ExpectSHA    string            `json:"expect_sha,omitempty"`    // 预期指纹 (v0.25.4: 重启后继续比对 ✓/✗)
+	// v0.30.0: done 任务跨重启保留在列表 (IDM 同款 —— 完成的任务不因重启消失)。
+	// 断点状态文件完成时已清, 故 size/sha 单独记录; 恢复为全段 done 态, 不重下。
+	Done bool   `json:"done,omitempty"`
+	Size int64  `json:"size,omitempty"`
+	SHA  string `json:"sha,omitempty"`
 }
 
 // NewManager: 创建任务管理器 (加载配置 + 恢复任务清单)。
@@ -860,6 +865,10 @@ func (m *Manager) SetOnUnauthorized(fn func()) {
 
 // --- 任务清单 ---------------------------------------------------------------
 
+// manifestDoneKeep: 清单里保留的 done 任务上限 (FIFO, 最老的先淘汰)。
+// done 任务跨重启保留在列表 (IDM 同款), 但不能无限增长。
+const manifestDoneKeep = 50
+
 func (m *Manager) saveManifest() {
 	// 清单可能被多线程写 (建任务 / 任务完成 / 移除) —— 串行化 + 原子改名,
 	// 否则重启后任务清单整个丢掉。取快照与写盘在同一把锁里 (同 saveState)。
@@ -867,21 +876,31 @@ func (m *Manager) saveManifest() {
 	defer m.manifestMu.Unlock()
 
 	m.mu.Lock()
-	var out []manifestEntry
+	type mo struct {
+		e    manifestEntry
+		done bool
+	}
+	var all []mo
 	for _, id := range m.order {
 		t, ok := m.tasks[id]
 		if !ok {
 			continue
 		}
-		if t.status() == "done" {
-			continue // 已完成的不再登记 (断点状态文件也已清掉)
-		}
+		// v0.30.0: done 任务也登记 (断点状态文件已清, size/sha 单独带上)。
+		// status() 必须在 t.mu.Lock 之前调用 —— status 内部拿 t.mu, 锁内
+		// 再调 = 不可重入自死锁 (v0.29.1→0.30.0 开发中踩过)。
+		isDone := t.status() == "done"
 		t.mu.Lock()
 		e := manifestEntry{
 			ID: t.id, Name: t.name, RelPath: t.relPath,
 			OutDir: filepath.Dir(t.outPath), Conns: t.conns, Stream: t.stream,
 			ChunkSize: t.chunkSize, StartAt: t.startAt,
 			Queue: t.queue, ExpectSHA: t.expectSHA256,
+		}
+		if isDone {
+			e.Done = true
+			e.Size = t.size
+			e.SHA = t.sha256Hex
 		}
 		t.mu.Unlock()
 		for _, s := range t.sources {
@@ -900,9 +919,26 @@ func (m *Manager) saveManifest() {
 		}
 		t.statMu.Unlock()
 		sort.Slice(e.PerNode, func(i, j int) bool { return e.PerNode[i].Label < e.PerNode[j].Label })
-		out = append(out, e)
+		all = append(all, mo{e: e, done: isDone})
 	}
 	m.mu.Unlock()
+
+	// done FIFO: 只保留最近 manifestDoneKeep 个 (超出的自然退到历史页)
+	kept := 0
+	var out []manifestEntry
+	for i := len(all) - 1; i >= 0; i-- {
+		if all[i].done {
+			kept++
+			if kept > manifestDoneKeep {
+				continue
+			}
+		}
+		out = append(out, all[i].e)
+	}
+	// 反转回 order 顺序
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
 
 	b, _ := json.MarshalIndent(out, "", "  ")
 	_ = writeFileAtomic(m.manifestPath, b)
@@ -928,6 +964,52 @@ func (m *Manager) loadManifest() {
 			rel = e.Name
 		}
 		outPath := filepath.Join(e.OutDir, filepath.FromSlash(rel))
+		id := e.ID
+		if id == "" {
+			id = fmt.Sprintf("r%03d", m.counter.Add(1))
+		}
+		m.mu.Lock()
+		if _, dup := m.tasks[id]; dup {
+			// v0.25.4: 同 ID 已在内存 (导入清单重复执行/清单与内存双写) →
+			// 跳过, 别让 m.order 出现重复条目。
+			m.mu.Unlock()
+			continue
+		}
+		m.mu.Unlock()
+
+		// v0.30.0: done 任务恢复 —— 全段 done 态, 不重下 (断点状态文件完成
+		// 时已清, size/sha 从清单带出)。paused 置真无碍: status() 的 done
+		// 判定在 paused 之前; Resume 对 done 任务有守卫, 不会被误重跑。
+		if e.Done && e.Size > 0 {
+			chs := buildChunks(e.Size, e.ChunkSize)
+			if len(chs) == 0 {
+				chs = buildChunks(e.Size, 8<<20)
+			}
+			for i := range chs {
+				chs[i].done = true
+			}
+			t := m.newTask(id, e.Name, rel, outPath, e.Conns, m.reattachSources(e.Sources), e.Size, chs)
+			t.chunkSize = e.ChunkSize
+			t.nameMap = e.NameMap
+			t.sha256Hex = e.SHA
+			t.doneBytes.Store(e.Size)
+			t.paused = true
+			t.launchedOnce = true
+			for _, pn := range e.PerNode {
+				if pn.Label == "" {
+					continue
+				}
+				stt := t.statFor(pn.Label, pn.Host)
+				stt.bytes.Store(pn.Bytes)
+				stt.segs.Store(pn.Segs)
+			}
+			m.mu.Lock()
+			m.tasks[id] = t
+			m.order = append(m.order, id)
+			m.mu.Unlock()
+			continue
+		}
+
 		st := loadState(outPath)
 		var size int64
 		var done int64
@@ -947,18 +1029,6 @@ func (m *Manager) loadManifest() {
 		if size == 0 && !e.Stream {
 			e.Stream = true
 		}
-		id := e.ID
-		if id == "" {
-			id = fmt.Sprintf("r%03d", m.counter.Add(1))
-		}
-		m.mu.Lock()
-		if _, dup := m.tasks[id]; dup {
-			// v0.25.4: 同 ID 已在内存 (导入清单重复执行/清单与内存双写) →
-			// 跳过, 别让 m.order 出现重复条目。
-			m.mu.Unlock()
-			continue
-		}
-		m.mu.Unlock()
 		t := m.newTask(id, e.Name, rel, outPath, e.Conns, m.reattachSources(e.Sources), size, engineChunks(st))
 		t.stream = e.Stream
 		t.chunkSize = e.ChunkSize
