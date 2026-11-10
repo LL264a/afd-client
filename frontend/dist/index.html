@@ -488,6 +488,10 @@
       <div class="dhead"><svg class="ic"><use href="#i-alert"/></svg>确认删除</div>
       <div class="dbody">
         <div id="del-msg" style="font-size:12.5px;line-height:1.8"></div>
+        <label id="del-file-row" style="display:flex;gap:8px;align-items:center;margin-top:12px;font-size:12.5px;cursor:pointer" hidden>
+          <input type="checkbox" id="del-file-chk" checked style="accent-color:var(--brand);width:15px;height:15px;flex:none">
+          <span><b>同时删除磁盘上的文件</b><span style="color:var(--muted)"> — 未完成的半截文件 / 已下载的成品一起清</span></span>
+        </label>
         <div class="closewarn" id="del-warn" style="margin-top:12px">⚠ 此操作不可恢复 — 删除的是文件本体，不只是列表记录</div>
       </div>
       <div class="dfoot">

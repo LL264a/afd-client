@@ -527,11 +527,13 @@ setTimeout(() => {
     check(appjs.includes("关闭本窗口即可, 无需重复添加"), "对话框粘贴链接当场提示'已在下载中' (不用点下载才发现)");
     check(appjs.includes("dlgActiveQuery"), "对话框活动查询有去重缓存 (不每键一查)");
 
-    // --- IDM 取消语义 + 点下载认领任务 (v0.28.0) ---
-    check(appjs.includes('data-status="${d.status}"'), "任务卡移除按钮带状态 (区分未完成/已完成)");
-    check(appjs.includes('RemoveTask(t.id, t.status !== "done")'), "右键移除: 未完成连半截文件删, 已完成保文件");
-    check(appjs.includes('App.RemoveTask(id, !!t && t.status !== "done")'), "批量删除按各任务状态传参");
-    check(appjs.includes("半截文件已清理"), "取消未完成任务的 toast 说明");
+    // --- IDM 取消语义 + 点下载认领任务 (v0.28.0; v0.28.2 改用户勾选决定) ---
+    check(html.includes('id="del-file-row"') && html.includes('id="del-file-chk"'), "删除确认框有「同时删除文件」勾选");
+    check(appjs.includes("withFileChk"), "askDeleteConfirm 支持删除文件勾选 (第 4 参)");
+    check(appjs.includes('$("#del-file-chk").checked = true'), "勾选框每次弹出重置为勾选 (清理意图居多)");
+    check(appjs.includes('$("#del-file-chk") ? $("#del-file-chk").checked : false'), "确认时把勾选状态传给回调");
+    check(appjs.includes("已删除任务及文件"), "勾选删除文件的 toast");
+    check(appjs.includes("已移除任务记录 (文件保留)"), "不勾选的 toast (文件保留)");
     check(appjs.includes("已为你定位任务"), "点下载遇到进行中任务 → 跳转定位 (不再只是拒绝)");
     check(appjs.includes("openDetail(info.skipId)"), "剪贴板纯跳过也跳转定位");
 

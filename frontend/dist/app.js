@@ -848,14 +848,29 @@ function renderCrumbs(p) {
 // 确认弹窗 (服务器删除用): 提示连同集群所有节点一并删除。
 // warnText: 底部警告行文案 (可选; 默认 = 文件删除语义, 任务删除传自己的)。
 let delCb = null;
-function askDeleteConfirm(msg, cb, warnText) {
+// askDeleteConfirm: 通用删除确认框。
+// v0.28.2: withFileChk=true 时显示"同时删除磁盘上的文件"勾选 (默认勾上,
+// IDM 删除任务同款), 用户点确认时把勾选状态作为 cb 第一个参数传入 ——
+// 删不删文件由用户当场决定, 不再由程序按任务状态替他做主。
+function askDeleteConfirm(msg, cb, warnText, withFileChk) {
   $("#del-msg").textContent = msg;
   $("#del-warn").textContent = warnText || "⚠ 此操作不可恢复 — 删除的是文件本体，不只是列表记录";
+  const row = $("#del-file-row");
+  if (row) {
+    row.hidden = !withFileChk;
+    if (withFileChk) $("#del-file-chk").checked = true; // 每次弹出重置为勾选
+  }
   delCb = cb;
   $("#del-dlg").hidden = false;
 }
 $("#del-cancel").addEventListener("click", () => { $("#del-dlg").hidden = true; delCb = null; });
-$("#del-ok").addEventListener("click", () => { $("#del-dlg").hidden = true; const cb = delCb; delCb = null; if (cb) cb(); });
+$("#del-ok").addEventListener("click", () => {
+  $("#del-dlg").hidden = true;
+  const cb = delCb;
+  const delFile = $("#del-file-chk") ? $("#del-file-chk").checked : false;
+  delCb = null;
+  if (cb) cb(delFile);
+});
 
 // 勾选: 行复选框 / 全选框 (委托 change 事件)
 document.body.addEventListener("change", (e) => {
@@ -904,29 +919,23 @@ document.body.addEventListener("change", (e) => {
   }
 });
 
-// 下载页批量删除所选: 弹窗确认 (v0.28.0 IDM"取消任务"语义:
-// 未完成任务 = 提前做的缓存 → 任务连同半截文件一起清; 已完成任务保文件)
+// 下载页批量删除所选: 统一确认框 + "同时删除文件"勾选 (v0.28.2 ——
+// 删不删文件由用户勾选决定, 不再按任务状态硬编码)
 $("#dl-delbatch").addEventListener("click", () => {
   if (!selectedIds.size) return;
   const ids = Array.from(selectedIds);
-  const activeN = ids.filter(id => { const t = tasks.find(x => x.id === id); return t && t.status !== "done"; }).length;
-  const doneN = ids.length - activeN;
   askDeleteConfirm(
-    `将移除所选的 ${ids.length} 个任务。` +
-    (activeN ? `其中 ${activeN} 个未完成的任务会连同未下载完的文件一并删除；` : "") +
-    (doneN ? `${doneN} 个已完成任务的文件会保留。` : "已下载到电脑上的文件会保留。"),
-    async () => {
-      ids.forEach(id => {
-        const t = tasks.find(x => x.id === id);
-        App.RemoveTask(id, !!t && t.status !== "done");
-      });
+    `将移除所选的 ${ids.length} 个任务。勾选「同时删除磁盘上的文件」时文件一并删除；不勾选则只移除任务记录，文件保留。`,
+    (delFile) => {
+      ids.forEach(id => App.RemoveTask(id, delFile));
       selectedIds.clear();
       selAnchor = null;
       applyTaskSelection();
-      await pollTasks();
-      toast(`已移除 ${ids.length} 个任务` + (activeN ? ` · ${activeN} 个未完成的文件已清理` : " · 文件保留"));
+      pollTasks();
+      toast(delFile ? `已删除 ${ids.length} 个任务及文件` : `已移除 ${ids.length} 个任务记录 (文件保留)`);
     },
-    "⚠ 此操作不可恢复 — 未完成任务连同半截文件一起删除 (重新下载将从零开始)");
+    "⚠ 此操作不可恢复 — 移除后任务的下载进度/断点将丢失",
+    true);
 });
 
 // 本地批量删除: 即点即删 (管理本机文件, 无需弹窗)
@@ -1199,7 +1208,17 @@ function buildCtxMenu(sel) {
     if (first.sha256) items.push({ ico: "copy", label: "复制 SHA-256", act: () => copyText(first.sha256) });
   }
   items.push({ sep: true });
-  items.push({ ico: "trash", label: sel.length > 1 ? `移除 (${sel.length})` : "移除任务", danger: true, act: () => { sts.forEach(t => App.RemoveTask(t.id, t.status !== "done")); toast(sel.length > 1 ? `已移除 ${sel.length} 个任务` : "已移除任务"); } });
+  items.push({ ico: "trash", label: sel.length > 1 ? `移除 (${sel.length})` : "移除任务", danger: true, act: () => {
+    // v0.28.2: 统一确认框 + "同时删除文件"勾选 (作用于所选全部任务)
+    askDeleteConfirm(
+      `将移除所选的 ${sel.length} 个任务。`,
+      (delFile) => {
+        sts.forEach(t => App.RemoveTask(t.id, delFile));
+        toast(delFile ? `已删除 ${sel.length} 个任务及文件` : `已移除 ${sel.length} 个任务记录 (文件保留)`);
+      },
+      "⚠ 此操作不可恢复 — 移除后任务的下载进度/断点将丢失",
+      true);
+  } });
   return items;
 }
 
@@ -2566,11 +2585,19 @@ document.body.addEventListener("click", async (e) => {
     if (b.dataset.act === "pause") { App.PauseTask(id); }
     if (b.dataset.act === "resume") { App.ResumeTask(id); }
     if (b.dataset.act === "remove") {
-      // v0.28.0 IDM"取消任务"语义: 未完成的任务连同半截文件一起清 (缓存即弃),
-      // 已完成的只移记录保文件
-      const delFile = b.dataset.status !== "done";
-      App.RemoveTask(id, delFile);
-      toast(delFile ? "已取消任务 · 半截文件已清理" : "已移除记录 · 文件保留");
+      // v0.28.2: 统一确认框 + "同时删除文件"勾选 (默认勾上) —— 删不删文件
+      // 由用户勾选决定, 不再按任务状态硬编码
+      const t = tasks.find(x => x.id === id);
+      const name = t ? t.name : "";
+      askDeleteConfirm(
+        `将移除任务${name ? `「${name}」` : ""}。`,
+        (delFile) => {
+          App.RemoveTask(id, delFile);
+          toast(delFile ? "已删除任务及文件" : "已移除任务记录 (文件保留)");
+          pollTasks();
+        },
+        "⚠ 此操作不可恢复 — 移除后任务的下载进度/断点将丢失",
+        true);
     }
     if (b.dataset.act === "up") { App.MoveTask(id, -1); setTimeout(pollTasks, 60); }
     if (b.dataset.act === "down") { App.MoveTask(id, +1); setTimeout(pollTasks, 60); }
