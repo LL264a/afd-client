@@ -506,6 +506,12 @@ setTimeout(() => {
     check(appjs.includes("batchAnchor"), "Shift+点击范围选择 (锚点)");
     check(appjs.includes('curView === "batch") showView("dl"'), "Esc 在批量页 = 返回下载页");
     check(appjs.includes("Ctrl+Enter 立即解析"), "粘贴区支持 Ctrl+Enter 立即解析");
+
+    // --- 确认框 adv 空指针修复 (v0.26.5, v0.20.0 起单链接确认下载必炸) ---
+    check(/const adv = confirmCtx\.adv[\s\S]{0,40}confirmCtx = null/.test(appjs) ||
+          (appjs.indexOf("const adv = confirmCtx.adv") < appjs.indexOf("confirmCtx = null\n") && appjs.includes("const adv = confirmCtx.adv")),
+      "cf-ok 先快照 adv 再置空 confirmCtx (置空后读取 = null.adv 必炸)");
+    check(!/confirmCtx = null;[\s\S]{0,400}confirmCtx\.adv/.test(appjs), "置空 confirmCtx 后不得再读其字段");
     check(css.includes("#batch-cols") && css.includes(".bsz"), "列头与大小列有对齐样式 (tabular-nums 右对齐)");
 
     // --- 调度面板一级入口 (v0.22.0, IDM Scheduler 同级) ---

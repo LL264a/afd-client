@@ -1521,8 +1521,12 @@ $("#cf-ok").addEventListener("click", async () => {
   const name = $("#cf-name").value.trim();
   const conns = parseInt($("#cf-conns").value, 10) || 8;
   const policy = $("#cf-policy").value;
+  // v0.26.5: 先把要用的字段全部取快照再置空 —— v0.20.0 起这里在置空之后
+  // 才读上下文的 adv 字段, 单链接点「开始下载」必抛 TypeError (任务永远
+  // 创建不出来), 用户看到的就是 "创建失败: Cannot read properties of null"
   const lines = confirmCtx.lines;
   const url = confirmCtx.url;
+  const adv = confirmCtx.adv || { headers: "", startAt: "" };
   confirmCtx = null;
   try {
     if (lines.length > 1) {
@@ -1534,7 +1538,7 @@ $("#cf-ok").addEventListener("click", async () => {
       await App.StartMultiTask(name || "多源任务", sources, saveDir, conns);
       toast("任务已创建 · " + sources.length + " 源并发下载");
     } else {
-      await App.StartURLAsAdvanced(url, name, saveDir, conns, policy, confirmCtx.adv.headers, confirmCtx.adv.startAt);
+      await App.StartURLAsAdvanced(url, name, saveDir, conns, policy, adv.headers, adv.startAt);
       toast("任务已创建 · 分段下载已开始");
     }
     $("#confirm-dlg").hidden = true;
