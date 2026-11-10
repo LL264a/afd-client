@@ -63,7 +63,10 @@ func startClipboardWatcherImpl(a *App, onURLs func([]string)) {
 	go func() {
 		for {
 			time.Sleep(900 * time.Millisecond)
-			if appCtx == nil || !a.manager.ClipboardMonitor() {
+			// v0.26.4: monitor || auto 任一开启都要监视 —— 兼容升级前已处于
+			// "auto=true 但 monitor=false" 脱节状态的存量配置 (勾过"以后直接
+			// 添加"但总开关没开), 不做配置迁移也能直接恢复工作
+			if appCtx == nil || !(a.manager.ClipboardMonitor() || a.manager.ClipboardAuto()) {
 				continue
 			}
 			t, ok := readClipboardOnce()

@@ -95,6 +95,45 @@ func TestV260_IsInternalStateFile(t *testing.T) {
 	}
 }
 
+// --- 剪贴板开关联动 (v0.26.4): auto 与 monitor 不得脱节 -------------------
+
+// TestV260_ClipboardSwitchCoupling: auto=true 隐含开监视; 监视关 = auto 一并停。
+// 脱节的后果: auto=true 但监视线程空转, 复制链接毫无反应 ("无法直接创建")。
+func TestV260_ClipboardSwitchCoupling(t *testing.T) {
+	useTempConfig(t)
+	m, _ := NewManager()
+
+	// 开 auto → monitor 被一起打开 (检测动作必须存在)
+	if err := m.SetClipboardAuto(true); err != nil {
+		t.Fatal(err)
+	}
+	if !m.ClipboardAuto() || !m.ClipboardMonitor() {
+		t.Fatalf("开 auto 应联动开 monitor: auto=%v monitor=%v", m.ClipboardAuto(), m.ClipboardMonitor())
+	}
+
+	// 关 auto → monitor 保持 (用户可能想退回"弹确认框"模式, 监视还在用)
+	if err := m.SetClipboardAuto(false); err != nil {
+		t.Fatal(err)
+	}
+	if m.ClipboardAuto() || !m.ClipboardMonitor() {
+		t.Fatalf("关 auto 不应动 monitor: auto=%v monitor=%v", m.ClipboardAuto(), m.ClipboardMonitor())
+	}
+
+	// 关 monitor → auto 一并停 (监视关 = 剪贴板整条链路停, 不留哑状态)
+	if err := m.SetClipboardMonitor(false); err != nil {
+		t.Fatal(err)
+	}
+	if m.ClipboardMonitor() || m.ClipboardAuto() {
+		t.Fatalf("关 monitor 应联动关 auto: auto=%v monitor=%v", m.ClipboardAuto(), m.ClipboardMonitor())
+	}
+
+	// 持久化验证: 落盘的两个字段一致
+	v := m.Settings()
+	if v.ClipboardMonitor || v.ClipboardAuto {
+		t.Fatalf("设置视图应与内存一致: monitor=%v auto=%v", v.ClipboardMonitor, v.ClipboardAuto)
+	}
+}
+
 // --- T6: 行内按钮显隐 + 双击动作设置 ---------------------------------------
 
 // TestV260_LibSettings: 设置的存取、非法值拒绝、归一化与设置视图回显。
