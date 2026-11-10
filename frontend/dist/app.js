@@ -1282,7 +1282,9 @@ function renderDetail() {
   const pct = d.size > 0 ? (d.done / d.size) * 100 : 0;
   $("#dt-name").textContent = d.name;
   $("#dt-name").title = d.name;
-  $("#dt-status").textContent = d.status === "down" ? `下载中 · ${d.speed.toFixed(1)} MB/s`
+  // v0.28.1: 状态胶囊只报状态, 不再带速度 —— 大进度条里已有完整的一份
+  // (0.9 MB/s · 59.7%), 头部再报一遍纯属重复 (用户点名去掉了)
+  $("#dt-status").textContent = d.status === "down" ? "下载中"
     : d.status === "paused" ? "已暂停"
     : d.status === "queued" ? "排队中"
     : d.status === "error" ? "失败" : "完成";

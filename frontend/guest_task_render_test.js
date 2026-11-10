@@ -534,6 +534,11 @@ setTimeout(() => {
     check(appjs.includes("半截文件已清理"), "取消未完成任务的 toast 说明");
     check(appjs.includes("已为你定位任务"), "点下载遇到进行中任务 → 跳转定位 (不再只是拒绝)");
     check(appjs.includes("openDetail(info.skipId)"), "剪贴板纯跳过也跳转定位");
+
+    // --- 详情页状态胶囊不再带速度 (v0.28.1: 大进度条里已有, 头部重复) ---
+    check(appjs.includes('$("#dt-status").textContent = d.status === "down" ? "下载中"'),
+      "详情页头部状态胶囊只报状态不带速度");
+    check(!appjs.includes('下载中 · ${d.speed.toFixed(1)} MB/s'), "头部胶囊的重复速度已移除");
     check(css.includes("#batch-cols") && css.includes(".bsz"), "列头与大小列有对齐样式 (tabular-nums 右对齐)");
 
     // --- 调度面板一级入口 (v0.22.0, IDM Scheduler 同级) ---
