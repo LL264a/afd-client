@@ -902,11 +902,13 @@ func (m *Manager) saveManifest() {
 			e.Size = t.size
 			e.SHA = t.sha256Hex
 		}
-		t.mu.Unlock()
+		// v0.30.1: sources/nameMap 快照进锁内 —— t.sources 是 finalizeProbing
+		// 在 t.mu 下整体替换的切片, 锁外读 = slice 头撕裂读 (可越界)
 		for _, s := range t.sources {
 			e.Sources = append(e.Sources, s.src.stripCredentials())
 		}
 		e.NameMap = t.nameMap
+		t.mu.Unlock()
 		t.mu.Lock()
 		for h := range t.blocked {
 			e.BlockedHosts = append(e.BlockedHosts, h)
@@ -980,10 +982,17 @@ func (m *Manager) loadManifest() {
 		// v0.30.0: done 任务恢复 —— 全段 done 态, 不重下 (断点状态文件完成
 		// 时已清, size/sha 从清单带出)。paused 置真无碍: status() 的 done
 		// 判定在 paused 之前; Resume 对 done 任务有守卫, 不会被误重跑。
-		if e.Done && e.Size > 0 {
+		// v0.30.1: Size==0 (HLS 任务总大小未知 / 0 字节文件) 也按 done 恢复
+		// —— 旧守卫 Size>0 把它们漏进普通恢复路径, 降级成单流任务后点继续
+		// 会用 m3u8 文本覆盖已完成的成品 (数据丢失)。
+		if e.Done {
 			chs := buildChunks(e.Size, e.ChunkSize)
-			if len(chs) == 0 {
+			if e.Size > 0 && len(chs) == 0 {
 				chs = buildChunks(e.Size, 8<<20)
+			}
+			if len(chs) == 0 {
+				// Size==0: 单占位段撑起 allDone 判定 (status() → done)
+				chs = []chunk{{start: 0, end: 0, done: true}}
 			}
 			for i := range chs {
 				chs[i].done = true
@@ -992,6 +1001,9 @@ func (m *Manager) loadManifest() {
 			t.chunkSize = e.ChunkSize
 			t.nameMap = e.NameMap
 			t.sha256Hex = e.SHA
+			t.expectSHA256 = e.ExpectSHA // v0.30.1: ✓/✗ 校验徽标重启不丢
+			t.stream = e.Stream          // v0.30.1: 类型标签不失真
+			t.restoredDone = true        // v0.30.1: status() 显式 done (HLS/0 字节判定兜底)
 			t.doneBytes.Store(e.Size)
 			t.paused = true
 			t.launchedOnce = true
@@ -1110,6 +1122,11 @@ func (m *Manager) newTask(id, name, relPath, outPath string, conns int, sources 
 func (t *task) status() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	// v0.30.1: 清单恢复的 done 任务 (HLS/0 字节文件的 done 判定对 size=0
+	// 不成立) —— 显式标志, 且恢复任务永不被误重跑。
+	if t.restoredDone {
+		return "done"
+	}
 	if t.errStr != "" {
 		return "error"
 	}
@@ -1248,10 +1265,17 @@ func (t *task) launch(m *Manager) {
 			// claimChunk allDone 分支 —— 收尾时所有空闲 worker 都会同时
 			// 看见 allDone, 8 连接的任务把历史/清单/哈希各记 8 遍。
 			t.cleanupStateIfDone()
-			t.startHashing(m)
-			m.saveManifest()   // 任务完成 → 从清单里摘掉
-			m.recordHistory(t) // v0.20.0: 下载历史归档
-			m.maybeAfterDone()
+			// v0.30.1: 移除与完成竞态守卫 —— 用户刚删掉的任务不再入账历史/
+			// 起哈希/触发"完成后关机" (记录会指向已删/删不掉的文件)。
+			t.mu.Lock()
+			removed := t.removed
+			t.mu.Unlock()
+			if !removed {
+				t.startHashing(m)
+				m.saveManifest()   // 任务完成 → 登记 (v0.30.0: done 也进清单)
+				m.recordHistory(t) // v0.20.0: 下载历史归档
+				m.maybeAfterDone()
+			}
 			t.finished.Store(true) // v0.25.4: 收尾完成信号 (历史/哈希可观测)
 		}
 		if resume {
@@ -1430,6 +1454,12 @@ func (m *Manager) pump() {
 			m.qActive = map[string]int{}
 		}
 		m.qActive[t.queueName()]++
+		// v0.30.1: 槽位授予与 running 置位同一临界区 —— 否则 pump 占槽后、
+		// launch 前的窗口里 requestStart 读到 running=false 也走 launch,
+		// 两代 worker 并存 (槽位错账 + 历史可重复入账)。
+		t.mu.Lock()
+		t.running = true
+		t.mu.Unlock()
 		m.mu.Unlock()
 
 		t.mu.Lock()
@@ -1593,7 +1623,7 @@ func (m *Manager) requestStart(t *task) {
 // expectSHA: 预期指纹 (空 = 无比对; 多源 AFD 任务从 /api/files/sha256 拉取)。
 // startAt: 定时开始 (v0.20.0; 零值 = 立即, 未来时刻 = scheduled 状态等巡回)。
 // validator: 远端文件变更校验串 (v0.25.4; ETag/Last-Modified, 续传比对用)。
-func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy, expectSHA string, startAt time.Time, hls []hlsSegment, validator string) (string, error) {
+func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy, expectSHA string, startAt time.Time, hls []hlsSegment, validator string, deferStart bool) (string, error) {
 	if conns < 1 {
 		conns = 1
 	}
@@ -1680,7 +1710,12 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 	m.mu.Unlock()
 	m.saveManifest()
 	t.saveState()
-	m.requestStart(t)
+	// v0.30.1: deferStart = 调用方 (startMulti) 要先置 probing 再请求启动。
+	// 旧顺序里 requestStart 在 probing 置位前跑, 0 段任务空 launch 一轮
+	// (launchedOnce 被污染 → 首次真实启动多付 8s 续传校验 + 重复日志)。
+	if !deferStart {
+		m.requestStart(t)
+	}
 	return id, nil
 }
 
@@ -1775,7 +1810,7 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 		conns = 1
 	}
 	// 任务先行: size/模式未知, 以占位形态入列 (probing 态挡住启动)。
-	id, err := m.createTask(name, relPath, sources, outDir, conns, 0, false, policy, "", startAt, nil, "")
+	id, err := m.createTask(name, relPath, sources, outDir, conns, 0, false, policy, "", startAt, nil, "", true)
 	if err != nil {
 		return "", err
 	}
@@ -1786,6 +1821,9 @@ func (m *Manager) startMulti(relPath, name string, sources []Source, outDir stri
 	t.mu.Lock()
 	t.probing = true
 	t.mu.Unlock()
+	// v0.30.1: probing 先置位再请求启动 —— createTask 尾部的 requestStart
+	// 提前到 probing 之后 (旧顺序空 launch 一轮 0 段任务)
+	m.requestStart(t)
 	t.logf("已创建, 正在探测 %d 个源…", len(sources))
 	go m.finalizeProbing(t, sources, relPath)
 	return id, nil
@@ -1911,7 +1949,9 @@ func (m *Manager) finalizeProbing(t *task, sources []Source, relPath string) {
 		states = append(states, &sourceState{src: s, size: size})
 	}
 	t.sources = states
-	// 锁定入口节点按最终首源重算 (原首源可能已被剔除)
+	// 锁定入口节点按最终首源重算 (原首源可能已被剔除)。
+	// v0.30.1: PinEntry 拿 m.mu —— 必须在 t.mu 释放后调用 (锁序反转 = ABBA
+	// 死锁: 任何持 m.mu 走到该任务 t.mu 的轮询都会与此处互等, 全 Manager 冻结)。
 	if m.PinEntry() && len(finalSources) > 0 {
 		t.pinHost = sourceHost(finalSources[0])
 	}
@@ -2047,7 +2087,7 @@ func (m *Manager) StartURLBatch(urls []string, outDir string, conns int) []Batch
 		sem <- struct{}{}
 		go func(i int, u string) {
 			defer wg.Done()
-			<-sem
+			defer func() { <-sem }() // v0.30.1: 工作做完才归还 (旧代码一启动就还, 8 路限流形同虚设)
 			r := BatchResult{URL: u}
 			id, err := m.StartURL(u, outDir, conns)
 			if err != nil {
@@ -2235,7 +2275,14 @@ func (m *Manager) Pause(id string) {
 	if t.hlsCond != nil {
 		t.hlsCond.Broadcast() // v0.25.4: 唤醒按序写入者退出 (否则挂着等下一段)
 	}
+	// v0.30.1: 暂停即断流 (IDM 语义) —— 取消全部在途段请求。旧版只置
+	// paused 标志, 在途 16MB 请求要跑完才停 (慢链路几十秒的"假暂停流量")。
+	cancels := t.fetchCancels
+	t.fetchCancels = nil
 	t.mu.Unlock()
+	for _, c := range cancels {
+		c.cancel() // ctx.Canceled → runChunk 走 pausedByUser 分支, 不算失败
+	}
 	// v0.17.0: 暂停即强制落盘断点状态 —— 防抖尾部定时器可能还没到点,
 	// 进程这时退出会丢最后一两个段的进度 (幂等可重下, 但没必要)。
 	t.saveState()
@@ -2298,6 +2345,8 @@ func (m *Manager) Remove(id string) {
 	_ = os.Remove(t.outPath + stateSuffix)
 	m.mu.Lock()
 	delete(m.tasks, id)
+	// v0.30.1: 顺手清排队残留 (Pause 同款) —— 否则 pump 空转一轮
+	m.pending = removeID(m.pending, id)
 	m.mu.Unlock()
 	m.saveManifest()
 }
@@ -2307,7 +2356,7 @@ func (m *Manager) Remove(id string) {
 // 未完成的下载对用户而言只是"提前做的缓存" —— 取消就任务连同半截文件一起
 // 清 (IDM 同款); done 任务一律保文件 (成品有价值, 删记录即可)。
 // deleteFile 由调用方按任务状态决定, 引擎只执行。
-func (m *Manager) RemoveEx(id string, deleteFile bool) {
+func (m *Manager) RemoveEx(id string, deleteFile bool) error {
 	outPath := ""
 	if t := m.task(id); t != nil {
 		t.mu.Lock()
@@ -2316,8 +2365,18 @@ func (m *Manager) RemoveEx(id string, deleteFile bool) {
 	}
 	m.Remove(id)
 	if deleteFile && outPath != "" {
-		_ = os.Remove(outPath) // 半截文件/成品按调用方语义处理; 不存在则忽略
+		// v0.30.1: 哈希协程可能还持着文件句柄 (Windows 共享冲突) → 重试
+		// 三次; 仍失败把错误带回前端 (不再静默吞掉"删了但文件还在")
+		for i := 0; i < 3; i++ {
+			err := os.Remove(outPath)
+			if err == nil || os.IsNotExist(err) {
+				return nil
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		return fmt.Errorf("文件删除失败 (可能被其它程序占用): %s", outPath)
 	}
+	return nil
 }
 
 // States: 全部任务快照。
@@ -2355,7 +2414,10 @@ func (m *Manager) ActiveTaskByURL(rawURL string) TaskActiveView {
 			continue
 		}
 		// status() 自己拿 t.mu —— 必须在释放后再调 (Mutex 不可重入)
-		if t.status() != "done" {
+		// v0.30.1: 活动态收敛 —— error/paused 放行重建 (失败链接重新添加
+		// 不再被"已在下载中"挡住并指到一个红色失败任务)
+		switch t.status() {
+		case "down", "queued", "probing", "scheduled":
 			return TaskActiveView{Active: true, Name: name, ID: tid}
 		}
 	}
@@ -2437,7 +2499,11 @@ func (m *Manager) States() []TaskView {
 		qpos := queuePos[t.id]
 		var srcList []string
 		var srcURLs []string
-		for _, s := range t.sources {
+		// v0.30.1: sources/size 快照在锁内取 (slice 头) —— finalizeProbing/
+		// streamWorker 在 t.mu 下整体替换, 锁外读 = 撕裂读
+		srcs := t.sources
+		tsize := t.size
+		for _, s := range srcs {
 			lbl := s.src.Label
 			if lbl == "" {
 				lbl = s.src.URL
@@ -2467,9 +2533,9 @@ func (m *Manager) States() []TaskView {
 		t.statMu.Unlock()
 		sort.Slice(per, func(i, j int) bool { return per[i].Label < per[j].Label })
 
-		// 各源健康度 (UI 显示"降级中/已停用" + 实测吞吐)
+		// 各源健康度 (UI 显示"降级中/已停用" + 实测吞吐) — 遍历锁内快照
 		var health []SourceHealthView
-		for _, s := range t.sources {
+		for _, s := range srcs {
 			lbl := s.src.Label
 			if lbl == "" {
 				lbl = s.src.URL
@@ -2488,7 +2554,7 @@ func (m *Manager) States() []TaskView {
 		out = append(out, TaskView{
 			ID: t.id, Name: t.name, Proto: proto, Source: src, Path: outPath,
 			Created: created.Format("01-02 15:04"), Status: st, Error: errStr,
-			Size: t.size, Done: done, Speed: speed, Conns: conns,
+			Size: tsize, Done: done, Speed: speed, Conns: conns,
 			PerNode: per, Chunks: chunks, Sources: srcList, Health: health,
 			SHA256: shaHex, Hashing: hashing, Verify: verify, SourceURLs: srcURLs,
 			ElapsedSec: elapsedSec, AvgSpeed: avgSpeed, QueuePos: qpos,
@@ -2898,7 +2964,7 @@ func (m *Manager) StartHLS(rawURL, name, outDir string, conns int, policy string
 	if name == "" {
 		name = hlsNameFrom(u)
 	}
-	return m.createTask(name, "", []Source{{URL: u, Label: sourceHostOf(u), Kind: "url"}}, outDir, conns, 0, false, policy, "", time.Time{}, pl.Segments, "")
+	return m.createTask(name, "", []Source{{URL: u, Label: sourceHostOf(u), Kind: "url"}}, outDir, conns, 0, false, policy, "", time.Time{}, pl.Segments, "", false)
 }
 
 // hlsNameFrom: 从 URL/主列表推断输出名 (.ts 容器)。

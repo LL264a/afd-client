@@ -244,9 +244,21 @@ type task struct {
 	// 竞态时, 写回检查此标志 + all-done, 避免重建孤儿状态文件。
 	stateGone bool
 
+	// restoredDone (t.mu): v0.30.1 清单恢复的 done 任务 —— HLS/0 字节任务
+	// 的 done 判定 (size>0 && done>=size) 对 size=0 不成立, 用显式标志兜底。
+	restoredDone bool
+
+	// fetchCancels (t.mu): 在途段请求的 cancel 注册表 —— Pause 时统一取消,
+	// 实现 IDM 的"暂停即断流" (v0.29.1 大段后一个 16MB 在途请求能多跑几十秒)。
+	fetchCancels []*pauseHandle
+
 	ctx    context.Context
 	cancel context.CancelFunc
 }
+
+// pauseHandle: 在途 fetch 的取消句柄 (指针身份用于注销)。
+type pauseHandle struct{ cancel context.CancelFunc }
+
 
 // awaitRecon: 冷启动侦察门。返回 true = 我是侦察兵 (放行); false = 侦察
 // 已完成/超时/取消, 直接按避让规则走。
@@ -762,14 +774,34 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		amScout := t.awaitRecon()
 		fetchStart := time.Now()
 		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout)
+		ph := &pauseHandle{cancel: cancel}
+		t.mu.Lock()
+		t.fetchCancels = append(t.fetchCancels, ph)
+		t.mu.Unlock()
 		data, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end, t.pinHost, t.blockedSnapshot())
 		cancel()
+		t.mu.Lock()
+		for i, c := range t.fetchCancels {
+			if c == ph {
+				t.fetchCancels = append(t.fetchCancels[:i], t.fetchCancels[i+1:]...)
+				break
+			}
+		}
+		t.mu.Unlock()
 		fetchElapsed := time.Since(fetchStart)
 		// 侦察结算: 数据来自入口自身 = 有效基线, 开门; 被调度指去别的
 		// 节点 = 样本无效, 换人再来 (那个段已完成落盘, 不浪费)。
 		t.endRecon(amScout, err == nil && (host == "" || host == sourceHost(ss.src)))
 
 		if err == nil {
+			// v0.30.1: RemoveEx 已删文件/正在删 → 丢弃数据, 不落盘
+			// (writeChunk 的 O_CREATE 会把"已删除的半截文件"复活出来)
+			t.mu.Lock()
+			gone := t.removed
+			t.mu.Unlock()
+			if gone {
+				return false
+			}
 			if oerr := t.writeChunk(ch.start, data); oerr != nil {
 				lastErr = oerr
 			} else {
@@ -784,6 +816,23 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			}
 		} else {
 			lastErr = err
+			// v0.30.1: 暂停取消的在途请求 → 直接走暂停收尾, 不记源失败
+			// (否则反复暂停/继续会把源误停用)
+			if errors.Is(err, context.Canceled) {
+				t.mu.Lock()
+				paused := t.paused
+				removed := t.removed
+				t.mu.Unlock()
+				if removed {
+					t.releaseChunk(idx)
+					return false
+				}
+				if paused {
+					lastErr = errors.New("已暂停")
+					pausedByUser = true
+					break
+				}
+			}
 			if errors.Is(err, errRangeUnsupported) {
 				// 服务器忽略 Range —— 分段方案在这条源上不成立。
 				lastErr = fmt.Errorf("%v (该地址不支持分段下载, 已改用单源)", err)
@@ -1104,7 +1153,33 @@ func (t *task) startHashing(m *Manager) {
 		if f, err := os.Open(t.outPath); err != nil {
 			herr = err
 		} else {
-			_, herr = io.Copy(h, f)
+			// v0.30.1: 边读边检查 removed —— 任务被移除时立即释放句柄,
+			// 否则 Windows 下 RemoveEx 的 os.Remove 因共享冲突静默失败,
+			// 用户明确要删的文件留在磁盘上。
+			buf := make([]byte, 1<<20)
+			for {
+				t.mu.Lock()
+				removed := t.removed
+				t.mu.Unlock()
+				if removed {
+					_ = f.Close()
+					t.mu.Lock()
+					t.hashState = ""
+					t.mu.Unlock()
+					return
+				}
+				n, rerr := f.Read(buf)
+				if n > 0 {
+					h.Write(buf[:n])
+				}
+				if rerr == io.EOF {
+					break
+				}
+				if rerr != nil {
+					herr = rerr
+					break
+				}
+			}
 			_ = f.Close()
 		}
 		t.mu.Lock()
@@ -1118,6 +1193,11 @@ func (t *task) startHashing(m *Manager) {
 		t.mu.Unlock()
 		// v0.20.0: 指纹算完回填历史 (recordHistory 入账时指纹还在后台算)
 		m.historyBackfill(t.id, t.sha256Hex, t.expectSHA256)
+		// v0.30.1: 指纹回写清单 —— done 任务已在清单里, 哈希算完不回写的话
+		// 重启后 ✓/✗ 校验徽标永久丢失 (finisher 先于哈希完成落清单, SHA 为空)
+		if !t.removed {
+			m.saveManifest()
+		}
 	}()
 }
 

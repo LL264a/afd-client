@@ -23,7 +23,9 @@ let pollBusy = false;             // 任务轮询互斥 (v0.23.0 误删 → 任�
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
-const esc = (s) => { const d = document.createElement("div"); d.textContent = s == null ? "" : String(s); return d.innerHTML; };
+// v0.30.1: 补引号转义 —— textContent→innerHTML 只转义 & < >, 属性插值
+// (title="..." data-x="...") 可被双引号逃逸 (URL/文件名/服务器昵称可控)
+const esc = (s) => { const d = document.createElement("div"); d.textContent = s == null ? "" : String(s); return d.innerHTML.replace(/"/g, "&quot;").replace(/'/g, "&#39;"); };
 // ico: 动态行内嵌 SVG 图标 (sprite 见 index.html)
 const ico = (name) => `<svg class="ic"><use href="#i-${name}"/></svg>`;
 // parentDir: 取路径的父目录 (Windows \ 与 POSIX / 都认)。
@@ -1178,6 +1180,10 @@ document.addEventListener("click", (e) => { if (!e.target.closest("#ctx-menu")) 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     hideCtxMenu();
+    // v0.30.1: Esc 先关最上层的对话框, 没有对话框才切整页
+    if (!$("#confirm-dlg").hidden) { $("#confirm-dlg").hidden = true; confirmCtx = null; return; }
+    if (!$("#del-dlg").hidden) { $("#del-dlg").hidden = true; delCb = null; return; }
+    if (!$("#new-dlg").hidden) { $("#new-dlg").hidden = true; return; }
     if (curView === "batch") showView("dl"); // 批量整页: Esc = 返回下载页
   }
 });
@@ -1255,6 +1261,11 @@ const EMPTY_ART = '<svg class="emptyart" viewBox="0 0 130 100" fill="none" strok
 function renderList() {
   const el = $("#dl-list");
   const shown = visibleTasks();
+  // v0.30.1: 勾选集按可见集剪枝 —— 「全部」下勾 5 个 → 切「完成」筛选 →
+  // 旧逻辑「删除所选」会把看不见的任务连文件一起删掉 (数据事故级)
+  for (const id of Array.from(selectedIds)) {
+    if (!shown.some(x => x.id === id)) selectedIds.delete(id);
+  }
   if (!tasks.length) {
     el.innerHTML = '<div class="card"><div class="emptywrap">' + EMPTY_ART +
       '<div class="emptytitle">还没有下载任务</div><div class="emptyhint">' +
@@ -1266,7 +1277,8 @@ function renderList() {
   applyTaskSelection(); // 选中态同步 (.sel 高亮 + 勾选框 + 批量按钮)
   $("#nav-dl-cnt").textContent = tasks.filter(t => t.status !== "done").length;
   updateSchedBadge();
-  if (App.Queues) App.Queues().then(qs => { schedQueuesCache = qs || []; }).catch(() => {}); // (stub 测试无此绑定)
+  // v0.30.1: 队列缓存只在详情页需要时刷新 (旧版每个 600ms 轮询空转一次 IPC)
+  if (App.Queues && curView === "detail") App.Queues().then(qs => { schedQueuesCache = qs || []; }).catch(() => {});
   const dq = $("#dt-queue");
   if (dq && !dq.dataset.bound) {
     dq.dataset.bound = "1";
@@ -1297,7 +1309,7 @@ $$(".dtab").forEach(t => t.addEventListener("click", () => { curTab = t.dataset.
 
 function renderDetail() {
   const d = tasks.find(t => t.id === curTaskId);
-  if (!d) { $("#view-detail").hidden = true; $("#view-dl").hidden = false; return; }
+  if (!d) { $("#view-detail").hidden = true; $("#view-dl").hidden = false; curView = "dl"; return; }
   const pct = d.size > 0 ? (d.done / d.size) * 100 : 0;
   $("#dt-name").textContent = d.name;
   $("#dt-name").title = d.name;
@@ -1306,6 +1318,8 @@ function renderDetail() {
   $("#dt-status").textContent = d.status === "down" ? "下载中"
     : d.status === "paused" ? "已暂停"
     : d.status === "queued" ? "排队中"
+    : d.status === "probing" ? "探测中"
+    : d.status === "scheduled" ? "定时中"
     : d.status === "error" ? "失败" : "完成";
   $$(".dtab").forEach(t => {
     t.classList.toggle("active", t.dataset.dt === curTab);
@@ -1496,6 +1510,7 @@ $("#dlg-ok").addEventListener("click", async () => {
     // v0.29.0: 剪贴板"不再询问"模式已废除 —— 手动新建始终尊重「下载前确认」
     if (await App.ConfirmDownload()) {
       $("#new-dlg").hidden = true;
+      if (dup.length) toast(`已跳过 ${dup.length} 条正在下载中的链接`);
       await openConfirm(usable, adv);
       return;
     }
@@ -1631,7 +1646,11 @@ $("#cf-ok").addEventListener("click", async () => {
     $("#confirm-dlg").hidden = true;
     showView("dl");
     await pollTasks();
-  } catch (err) { toast("创建失败: " + err); }
+  } catch (err) {
+    // v0.30.1: 失败也收掉对话框 —— confirmCtx 已置空, 留在屏上就是死按钮
+    $("#confirm-dlg").hidden = true;
+    toast("创建失败: " + err);
+  }
 });
 $("#cf-chgdir").addEventListener("click", pickDir);
 
@@ -1773,10 +1792,12 @@ $("#batch-urls").addEventListener("keydown", (e) => {
 async function startBatchProbe(seq) {
   const CONC = 4;
   let cursor = 0;
+  const list = batchItems; // v0.30.1: 启动时快照 —— 移除所选重建数组后,
+                           // 共享游标不再错位 (剩余条目不会卡"探测中")
   const worker = async () => {
-    while (cursor < batchItems.length) {
+    while (cursor < list.length) {
       if (seq !== batchProbeSeq) return; // 对话框重开/重解析 → 作废
-      const it = batchItems[cursor++];
+      const it = list[cursor++];
       try {
         const p = await App.ProbeURL(it.url);
         it.size = p.size > 0 ? p.size : 0;
@@ -1932,6 +1953,9 @@ $("#batch-list").addEventListener("change", (e) => {
   if (!cb) return;
   const it = batchItems.find(x => x.url === cb.dataset.burl);
   if (it) it.checked = cb.checked;
+  // v0.30.1: 行高亮与勾选态同步 (框选/渲染一致)
+  const row = cb.closest(".brow");
+  if (row) row.classList.toggle("sel", cb.checked);
   const picked = batchItems.filter(x => x.checked).length;
   $("#batch-picked").textContent = `已选 ${picked}/${batchItems.length}`;
 });

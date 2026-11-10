@@ -40,6 +40,55 @@
 面板 `/api/files` 目前不返回 sha256 (`/api/adopt` 有返回), 等服务端在文件
 列表/详情 API 里暴露指纹后, 客户端 `task.expectSHA256` 字段一接即通。
 
+## 二·二十二、v0.30.1 —— 全盘 bug 扫描修复 (三路子代理审计, 24 项)
+
+按模块三路子代理并行审计 (下载核心 / 清单与生命周期 / 前端交互流) + 人工
+复核去重, 确认 24 项真缺陷, 全部修复:
+
+**P1 (数据丢失/死锁级)**
+1. ABBA 死锁: finalizeProbing 持 t.mu 调 m.PinEntry() (拿 m.mu) — 任何
+   持 m.mu 的轮询走到该任务即全 Manager 冻结。PinEntry 挪出锁外。
+2. HLS/0 字节完成任务重启后"复活"为单流任务, 点继续用 m3u8 文本覆盖
+   已完成成品 (数据丢失)。done 恢复不再要求 Size>0, 加 restoredDone
+   显式标志 + 单占位段, 恢复即 done 永不重跑。
+3. 「删除所选」会删掉当前看不见的任务 (筛选/搜索后 selectedIds 不剪枝,
+   且带 deleteFile=true) — renderList 按可见集剪枝。
+
+**P2 (错误行为/竞态)**
+4. 暂停即断流 (IDM 语义): Pause 统一取消在途段请求 (fetchCancels 注册
+   表); 16MB 大段下旧版按暂停后流量还能跑几十秒。取消不记源失败。
+5. RemoveEx 删文件后, 在途 worker 用 O_CREATE 把半截文件"复活" —
+   runChunk 成功分支加 removed 检查。
+6. 哈希协程持句柄 → Windows 删除静默失败: 哈希每 MB 检查 removed 可中止;
+   RemoveEx 重试 3 次并返回错误 (前端 toast), Remove 清排队残留。
+7. finisher 不查 removed: 移除与完成竞态 → 刚删的任务入历史/触发关机。
+8. pump/requestStart 双 launch 竞态: 槽位授予与 running 置位同临界区。
+9. t.sources/t.size 锁外撕裂读 (saveManifest/States): 快照进锁内。
+10. startMulti probing 时序: createTask 尾部 requestStart 抢在 probing
+    置位前 → 0 段空 launch, launchedOnce 污染 → 每个新任务首启多付 8s
+    续传校验。deferStart 参数修正时序。
+11. StartURLBatch 信号量在 goroutine 启动时即归还 — 8 路限流形同虚设。
+12. 哈希完成回写 manifest (✓/✗ 徽标重启不再丢); done 恢复补
+    expectSHA256/stream 字段; 恢复 done 任务不再起哈希。
+13. config.save 在锁外取快照 — 并发设置互相丢更新。
+14. esc() 补引号转义 — 历史链接/文件路径/服务器昵称可控的属性注入 (XSS)。
+
+**P3 (体验/边缘)**
+15. ActiveTaskByURL 活动态收敛: error/paused 放行重建 (失败链接重新添加
+    不再被"已在下载中"挡住)。
+16. 详情页状态胶囊 probing/scheduled 不再显示"完成"。
+17. index.html 重复 id btn-update-check (第二个检查更新按钮死亡)。
+18. cf-ok 失败后确认框留在屏上变死按钮 → 失败即收掉。
+19. Esc 优先级: 对话框优先于整页切换。
+20. 批量勾选框 change 同步行 .sel 高亮。
+21. 批量探测用启动时快照 (移除所选后剩余条目不再卡"探测中")。
+22. renderDetail 早退把 curView 归位 (Ctrl+A 不再静默失效)。
+23. App.Queues 只在详情页轮询 (600ms IPC 空转)。
+24. Remove 清排队残留 (pump 不再空转)。
+
+**回归**: 引擎全量 ok (128s) + 契约测试全绿; TestV170 的暂停竞速断言
+分支化 (最后一段已在内存时任务合法完成)。
+
 ## 二·二十一、v0.30.0 —— 完成的任务跨重启保留 (不再"下载完就蒸发")
 
 **用户怒点**: 下载完成任务在「全部」/「完成」筛选里都找不到。排查: 引擎/前端

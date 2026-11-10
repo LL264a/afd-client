@@ -296,7 +296,14 @@ func TestV170_SaveStateDebounce(t *testing.T) {
 	t.Fatalf("10s 内下载进度未过 512KB, 状态序列: %v", seq)
 paused:
 	m.Pause(id2)
-	st2 := waitStatus(t, m, id2, "paused")
+	// v0.30.1: Pause 与"最后一段已在内存"存在合法竞速 —— 段落盘后任务直接
+	// done (数据已到, 落盘无损)。此时断点文件已被清理, 断言分支化。
+	st2 := waitStatus(t, m, id2, "paused", "done")
+	if st2.Status == "done" {
+		t.Log("暂停时任务恰好完成 (最后一段已在途) — done 分支, 跳过断点断言")
+		m.Remove(id2)
+		return
+	}
 	b, err := os.ReadFile(st2.Path + stateSuffix)
 	if err != nil {
 		t.Fatalf("暂停后状态文件应同步落盘: %v", err)
