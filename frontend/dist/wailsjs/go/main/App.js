@@ -254,6 +254,10 @@ export function SetProxyURL(arg1) {
   return window['go']['main']['App']['SetProxyURL'](arg1);
 }
 
+export function SetQueueLimit(arg1, arg2) {
+  return window['go']['main']['App']['SetQueueLimit'](arg1, arg2);
+}
+
 export function SetSiteAuth(arg1, arg2) {
   return window['go']['main']['App']['SetSiteAuth'](arg1, arg2);
 }

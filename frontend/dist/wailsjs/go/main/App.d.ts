@@ -128,6 +128,8 @@ export function SetPinEntry(arg1:boolean):Promise<void>;
 
 export function SetProxyURL(arg1:string):Promise<void>;
 
+export function SetQueueLimit(arg1:string,arg2:number):Promise<void>;
+
 export function SetSiteAuth(arg1:string,arg2:string):Promise<void>;
 
 export function SetSpeedLimitMBps(arg1:number):Promise<void>;

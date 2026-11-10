@@ -523,7 +523,7 @@ export namespace engine {
 	    segs: number;
 	    fails: number;
 	    down: boolean;
-	    speed_mb_s: number;
+	    speed: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new SourceHealthView(source);
@@ -536,7 +536,7 @@ export namespace engine {
 	        this.segs = source["segs"];
 	        this.fails = source["fails"];
 	        this.down = source["down"];
-	        this.speed_mb_s = source["speed_mb_s"];
+	        this.speed = source["speed"];
 	    }
 	}
 	export class TaskActiveView {
