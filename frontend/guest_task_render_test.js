@@ -515,7 +515,7 @@ setTimeout(() => {
 
     // --- 同链接去重 + "不再询问"落地 (v0.27.0) ---
     check(appjs.includes("ActiveTaskForURL"), "app.js 接线活动任务查询 (三处入口去重)");
-    check(appjs.includes("该链接已在下载中, 未重复添加"), "新建对话框: 已在下载 → 跳过并提示");
+    check(appjs.includes("该链接正在下载中 · 已为你定位任务"), "新建对话框: 已在下载 → 认领跳转而非拒绝");
     check(appjs.includes("App.ClipboardAuto()"), "新建对话框: 剪贴板不再询问开启时跳过确认框");
     check(appjs.includes("已有正在进行的任务"), "确认框: 已在下载警示 (允许强制)");
     check(appjs.includes("条正在下载中已跳过"), "批量提交: 活动链接跳过计数提示");
@@ -523,9 +523,17 @@ setTimeout(() => {
     check(css.includes(".brow.sel"), "批量行选中态样式");
 
     // --- 自动建任务后关对话框 + 粘贴时当场提示 (v0.27.1) ---
-    check(/clipboard:auto-added[\s\S]{0,600}new-dlg/.test(appjs), "剪贴板自动建任务后关闭还开着的新建对话框");
+    check(/clipboard:auto-added[\s\S]{0,1200}new-dlg/.test(appjs), "剪贴板自动建任务后关闭还开着的新建对话框");
     check(appjs.includes("关闭本窗口即可, 无需重复添加"), "对话框粘贴链接当场提示'已在下载中' (不用点下载才发现)");
     check(appjs.includes("dlgActiveQuery"), "对话框活动查询有去重缓存 (不每键一查)");
+
+    // --- IDM 取消语义 + 点下载认领任务 (v0.28.0) ---
+    check(appjs.includes('data-status="${d.status}"'), "任务卡移除按钮带状态 (区分未完成/已完成)");
+    check(appjs.includes('RemoveTask(t.id, t.status !== "done")'), "右键移除: 未完成连半截文件删, 已完成保文件");
+    check(appjs.includes('App.RemoveTask(id, !!t && t.status !== "done")'), "批量删除按各任务状态传参");
+    check(appjs.includes("半截文件已清理"), "取消未完成任务的 toast 说明");
+    check(appjs.includes("已为你定位任务"), "点下载遇到进行中任务 → 跳转定位 (不再只是拒绝)");
+    check(appjs.includes("openDetail(info.skipId)"), "剪贴板纯跳过也跳转定位");
     check(css.includes("#batch-cols") && css.includes(".bsz"), "列头与大小列有对齐样式 (tabular-nums 右对齐)");
 
     // --- 调度面板一级入口 (v0.22.0, IDM Scheduler 同级) ---

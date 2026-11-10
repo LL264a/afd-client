@@ -2230,11 +2230,31 @@ func (m *Manager) Remove(id string) {
 	m.saveManifest()
 }
 
+// RemoveEx: 移除任务 + 可选删除磁盘文件 (v0.28.0, IDM 的"取消任务"语义)。
+//
+// 未完成的下载对用户而言只是"提前做的缓存" —— 取消就任务连同半截文件一起
+// 清 (IDM 同款); done 任务一律保文件 (成品有价值, 删记录即可)。
+// deleteFile 由调用方按任务状态决定, 引擎只执行。
+func (m *Manager) RemoveEx(id string, deleteFile bool) {
+	outPath := ""
+	if t := m.task(id); t != nil {
+		t.mu.Lock()
+		outPath = t.outPath
+		t.mu.Unlock()
+	}
+	m.Remove(id)
+	if deleteFile && outPath != "" {
+		_ = os.Remove(outPath) // 半截文件/成品按调用方语义处理; 不存在则忽略
+	}
+}
+
 // States: 全部任务快照。
 // TaskActiveView: 某链接的活动任务查询结果 (剪贴板去重/确认框警示用)。
+// ID 供前端"点下载 = 认领正在进行的任务"跳转定位 (v0.28.0)。
 type TaskActiveView struct {
-	Active bool   `json:"active"` // 是否存在进行中 (非 done) 的同源任务
-	Name   string `json:"name"`   // 该任务名 (提示用)
+	Active bool   `json:"active"`
+	Name   string `json:"name"`
+	ID     string `json:"id,omitempty"`
 }
 
 // ActiveTaskByURL: 在非 done 任务里找同源 URL 的任务 —— 一个链接同时只允许
@@ -2257,14 +2277,14 @@ func (m *Manager) ActiveTaskByURL(rawURL string) TaskActiveView {
 				break
 			}
 		}
-		name := t.name
+		name, tid := t.name, t.id
 		t.mu.Unlock()
 		if !found {
 			continue
 		}
 		// status() 自己拿 t.mu —— 必须在释放后再调 (Mutex 不可重入)
 		if t.status() != "done" {
-			return TaskActiveView{Active: true, Name: name}
+			return TaskActiveView{Active: true, Name: name, ID: tid}
 		}
 	}
 	return TaskActiveView{}

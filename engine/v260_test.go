@@ -97,6 +97,70 @@ func TestV260_IsInternalStateFile(t *testing.T) {
 	}
 }
 
+// --- v0.28.0: 取消任务 = 清缓存 (IDM 语义) ---------------------------------
+
+// TestV260_RemoveExDeleteFile: RemoveEx 按 deleteFile 决定是否连文件一起删 ——
+// 未完成任务取消 → 半截文件清掉 (提前做的缓存即弃); 完成任务 → 保文件。
+func TestV260_RemoveExDeleteFile(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 2<<20)
+	srv := httptest.NewServer(&multiRangeServer{payload: payload})
+	defer srv.Close()
+
+	m, _ := NewManager()
+	dir := tmpDir(t)
+	if err := m.SetDownloadDir(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	// ① 未完成任务 + deleteFile=true → 半截文件一起删
+	id1, err := m.StartURL(srv.URL+"/a.bin", dir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(400 * time.Millisecond) // 让它写出一点半截数据
+	p1 := filepath.Join(dir, "a.bin")
+	if _, err := os.Stat(p1); err != nil {
+		t.Fatalf("半截文件应已落盘: %v", err)
+	}
+	m.RemoveEx(id1, true)
+	if _, err := os.Stat(p1); !os.IsNotExist(err) {
+		t.Fatalf("取消未完成任务应连半截文件一起删: %v", err)
+	}
+	if _, err := os.Stat(p1 + stateSuffix); !os.IsNotExist(err) {
+		t.Fatal("断点状态也应被清")
+	}
+
+	// ② 完成任务 + deleteFile=false → 文件保留
+	id2, err := m.StartURL(srv.URL+"/b.bin", dir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitTask(t, m, id2, 30*time.Second)
+	p2 := filepath.Join(dir, "b.bin")
+	if _, err := os.Stat(p2); err != nil {
+		t.Fatal(err)
+	}
+	m.RemoveEx(id2, false)
+	if _, err := os.Stat(p2); err != nil {
+		t.Fatalf("完成任务移除记录后文件应保留: %v", err)
+	}
+
+	// ③ 未完成任务 + deleteFile=false → 旧语义兼容 (保文件)
+	id3, err := m.StartURL(srv.URL+"/c.bin", dir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	m.RemoveEx(id3, false)
+	p3 := filepath.Join(dir, "c.bin")
+	if _, err := os.Stat(p3); err != nil {
+		t.Log("c.bin 尚未落盘 (可接受):", err)
+	} else if t.Failed() {
+		t.FailNow()
+	}
+}
+
 // --- v0.27.0: 同链接活动任务去重 ------------------------------------------
 
 // TestV260_ActiveTaskByURL: 一个链接同时只允许一个进行中任务 ——

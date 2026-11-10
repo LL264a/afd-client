@@ -25,9 +25,13 @@ func startClipboardWatcher(a *App, onURLs func([]string)) {
 func handleClipboardURLs(a *App, urls []string) {
 	if a.manager.ClipboardAuto() {
 		added, skipped, failed := 0, 0, 0
+		skipID := ""
 		for _, u := range urls {
 			if at := a.manager.ActiveTaskByURL(u); at.Active {
 				skipped++
+				if skipID == "" {
+					skipID = at.ID // v0.28.0: 纯跳过时前端可跳转定位该任务
+				}
 				continue
 			}
 			if _, err := a.manager.StartURL(u, "", 8); err != nil {
@@ -37,8 +41,8 @@ func handleClipboardURLs(a *App, urls []string) {
 			added++
 		}
 		if added > 0 || skipped > 0 {
-			wailsEventsEmitData("clipboard:auto-added", map[string]int{
-				"added": added, "skipped": skipped, "total": len(urls),
+			wailsEventsEmitData("clipboard:auto-added", map[string]interface{}{
+				"added": added, "skipped": skipped, "total": len(urls), "skipId": skipID,
 			})
 		}
 		return

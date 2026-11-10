@@ -904,22 +904,29 @@ document.body.addEventListener("change", (e) => {
   }
 });
 
-// 下载页批量删除所选: 弹窗确认 (只移除任务记录, 磁盘文件保留 —— 与单个 ✕ 一致)
+// 下载页批量删除所选: 弹窗确认 (v0.28.0 IDM"取消任务"语义:
+// 未完成任务 = 提前做的缓存 → 任务连同半截文件一起清; 已完成任务保文件)
 $("#dl-delbatch").addEventListener("click", () => {
   if (!selectedIds.size) return;
   const ids = Array.from(selectedIds);
+  const activeN = ids.filter(id => { const t = tasks.find(x => x.id === id); return t && t.status !== "done"; }).length;
+  const doneN = ids.length - activeN;
   askDeleteConfirm(
     `将移除所选的 ${ids.length} 个任务。` +
-    `只移除任务列表与断点记录，已下载到电脑上的文件会保留；下载中的任务会被停止。`,
+    (activeN ? `其中 ${activeN} 个未完成的任务会连同未下载完的文件一并删除；` : "") +
+    (doneN ? `${doneN} 个已完成任务的文件会保留。` : "已下载到电脑上的文件会保留。"),
     async () => {
-      ids.forEach(id => App.RemoveTask(id));
+      ids.forEach(id => {
+        const t = tasks.find(x => x.id === id);
+        App.RemoveTask(id, !!t && t.status !== "done");
+      });
       selectedIds.clear();
       selAnchor = null;
       applyTaskSelection();
       await pollTasks();
-      toast(`已移除 ${ids.length} 个任务 (文件保留)`);
+      toast(`已移除 ${ids.length} 个任务` + (activeN ? ` · ${activeN} 个未完成的文件已清理` : " · 文件保留"));
     },
-    "⚠ 此操作不可恢复 — 任务的下载进度/断点将丢失 (文件本体不受影响)");
+    "⚠ 此操作不可恢复 — 未完成任务连同半截文件一起删除 (重新下载将从零开始)");
 });
 
 // 本地批量删除: 即点即删 (管理本机文件, 无需弹窗)
@@ -1106,7 +1113,7 @@ function taskRow(d) {
     <div class="top"><input type="checkbox" class="dl-chk" data-id="${d.id}"${selectedIds.has(d.id) ? " checked" : ""} title="选中此任务 (可框选/全选后批量删除)"><span class="proto">${esc(d.proto)}</span>
     <span class="fname" title="${esc(d.name)}">${esc(d.name)}</span>
     <span class="size">${stat}</span>
-    <div class="rowbtns">${orderBtns}${btns}<button class="ibtn" data-act="remove" data-id="${d.id}" title="移除">${ico("x")}</button></div></div>
+    <div class="rowbtns">${orderBtns}${btns}<button class="ibtn" data-act="remove" data-id="${d.id}" data-status="${d.status}" title="移除">${ico("x")}</button></div></div>
     <div class="bar">${bar}</div>
     <div class="contrib">${contrib}<span style="margin-left:auto;color:var(--brand)">详情 ›</span></div>${errLine}</div>`;
 }
@@ -1192,7 +1199,7 @@ function buildCtxMenu(sel) {
     if (first.sha256) items.push({ ico: "copy", label: "复制 SHA-256", act: () => copyText(first.sha256) });
   }
   items.push({ sep: true });
-  items.push({ ico: "trash", label: sel.length > 1 ? `移除 (${sel.length})` : "移除任务", danger: true, act: () => { sts.forEach(t => App.RemoveTask(t.id)); toast("已移除任务"); } });
+  items.push({ ico: "trash", label: sel.length > 1 ? `移除 (${sel.length})` : "移除任务", danger: true, act: () => { sts.forEach(t => App.RemoveTask(t.id, t.status !== "done")); toast(sel.length > 1 ? `已移除 ${sel.length} 个任务` : "已移除任务"); } });
   return items;
 }
 
@@ -1443,15 +1450,23 @@ $("#dlg-ok").addEventListener("click", async () => {
   const bad = lines.filter(u => !u.startsWith("http"));
   if (bad.length) { toast("仅支持 http(s) 链接 (BT/FTP 规划中)"); return; }
   // v0.27.0: 同一链接只允许一个进行中任务 —— 已在下载的行跳过并提示
+  // v0.28.0: 全部都在下载 → 不再只是拒绝, 而是**认领**正在进行的任务:
+  // 跳到下载页打开它的详情 (IDM 语义: 点下载看到的就是那个正在下的任务)
   const dup = [];
+  let activeId = "";
   for (const u of lines) {
     try {
       const at = await App.ActiveTaskForURL(u);
-      if (at && at.active) dup.push(u);
+      if (at && at.active) { dup.push(u); if (!activeId) activeId = at.id; }
     } catch (e) {}
   }
   const usable = lines.filter(u => !dup.includes(u));
-  if (!usable.length) { toast("该链接已在下载中, 未重复添加"); return; }
+  if (!usable.length) {
+    showView("dl");
+    if (activeId) openDetail(activeId);
+    toast("该链接正在下载中 · 已为你定位任务");
+    return;
+  }
   // v0.20.0 高级选项: 站点认证请求头 + 定时开始 (仅单条链接生效)
   const adv = dlgAdvOpts();
   try {
@@ -1464,6 +1479,7 @@ $("#dlg-ok").addEventListener("click", async () => {
       return;
     }
     await startFromDlg(usable, adv);
+    if (dup.length) toast(`已创建 ${usable.length} 个任务 · ${dup.length} 条已在下载中已跳过`);
   } catch (err) { toast("创建失败: " + err); }
 });
 
@@ -1972,10 +1988,19 @@ window.runtime?.EventsOn?.("clipboard:urls", async (urls) => {
   }
   openBatch(urls);
 });
-window.runtime?.EventsOn?.("clipboard:auto-added", (info) => {
+window.runtime?.EventsOn?.("clipboard:auto-added", async (info) => {
   // v0.27.0: 带计数 —— 已在下载的链接跳过不重复建, 且必须出声
   const added = info && info.added != null ? info.added : 0;
   const skipped = info && info.skipped != null ? info.skipped : 0;
+  // v0.28.0: 复制的链接已经在下 → 不只是提示, 直接跳到那个任务 (IDM 语义:
+  // 点/复制下载看到的都是同一个正在进行的任务)
+  if (added === 0 && skipped > 0 && info.skipId) {
+    toast("链接正在下载中 · 已为你定位任务");
+    showView("dl");
+    await pollTasks();
+    openDetail(info.skipId);
+    return;
+  }
   if (added > 0 && skipped > 0) toast(`已自动添加 ${added} 个任务 · ${skipped} 条正在下载中已跳过`);
   else if (added > 0) toast(`已自动添加 ${added} 个任务`);
   else if (skipped > 0) toast("链接正在下载中, 未重复添加");
@@ -2538,7 +2563,13 @@ document.body.addEventListener("click", async (e) => {
     const id = b.dataset.id;
     if (b.dataset.act === "pause") { App.PauseTask(id); }
     if (b.dataset.act === "resume") { App.ResumeTask(id); }
-    if (b.dataset.act === "remove") { App.RemoveTask(id); toast("已移除任务"); }
+    if (b.dataset.act === "remove") {
+      // v0.28.0 IDM"取消任务"语义: 未完成的任务连同半截文件一起清 (缓存即弃),
+      // 已完成的只移记录保文件
+      const delFile = b.dataset.status !== "done";
+      App.RemoveTask(id, delFile);
+      toast(delFile ? "已取消任务 · 半截文件已清理" : "已移除记录 · 文件保留");
+    }
     if (b.dataset.act === "up") { App.MoveTask(id, -1); setTimeout(pollTasks, 60); }
     if (b.dataset.act === "down") { App.MoveTask(id, +1); setTimeout(pollTasks, 60); }
       if (b.dataset.act === "zipview") {

@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.27.1"
+const appVersion = "v0.28.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -172,8 +172,9 @@ func (a *App) PauseTask(id string) { a.manager.Pause(id) }
 // ResumeTask: 继续任务 (error 态清错重启)。
 func (a *App) ResumeTask(id string) { a.manager.Resume(id) }
 
-// RemoveTask: 移除任务 (保留磁盘文件)。
-func (a *App) RemoveTask(id string) { a.manager.Remove(id) }
+// RemoveTask: 移除任务。deleteFile=true 连同磁盘文件一起删 (IDM"取消任务"
+// 语义: 未完成的下载 = 提前做的缓存, 取消即清; done 任务传 false 保文件)。
+func (a *App) RemoveTask(id string, deleteFile bool) { a.manager.RemoveEx(id, deleteFile) }
 
 // PauseAllTasks / ResumeAllTasks: 托盘同款的全局暂停/继续 (前端工具栏用)。
 func (a *App) PauseAllTasks() { a.manager.PauseAll() }
