@@ -1498,6 +1498,9 @@ $("#dlg-ok").addEventListener("click", async () => {
   }
   const usable = lines.filter(u => !dup.includes(u));
   if (!usable.length) {
+    // v0.30.2: 认领路径也要收掉新建对话框 —— 旧代码切视图+开详情却把
+    // 对话框留在屏上, 用户只能点取消才能"进"应用
+    $("#new-dlg").hidden = true;
     showView("dl");
     if (activeId) openDetail(activeId);
     toast("该链接正在下载中 · 已为你定位任务");

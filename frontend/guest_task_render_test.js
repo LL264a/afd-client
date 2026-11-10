@@ -517,6 +517,13 @@ setTimeout(() => {
     check(appjs.includes("ActiveTaskForURL"), "app.js 接线活动任务查询 (三处入口去重)");
     check(appjs.includes("该链接正在下载中 · 已为你定位任务"), "新建对话框: 已在下载 → 认领跳转而非拒绝");
     check(appjs.includes("点「开始下载」将直接定位该任务, 不会重复创建"), "确认框: 已在下载 → 认领语义 (点开始=定位, 不重复创建)");
+    // v0.30.2: 认领路径收掉新建对话框 (不留在屏上挡应用)
+    {
+      const i1 = appjs.indexOf('if (!usable.length) {');
+      const i2 = appjs.indexOf('$("#new-dlg").hidden = true;', i1);
+      const i3 = appjs.indexOf('showView("dl");', i2);
+      check(i1 >= 0 && i2 > i1 && i3 > i2, "新建对话框认领路径先收对话框再切视图");
+    }
     // --- 剪贴板对齐 IDM: 复制弹添加框, 点开始才下载 (v0.29.0) ---
     check(appjs.includes('EventsOn?.("clipboard:urls"') && appjs.includes("openConfirm(urls)"), "剪贴板单链接 → 自动弹添加框");
     check(!appjs.includes("clipboard:auto-added"), "静默自动添加事件已废除");
