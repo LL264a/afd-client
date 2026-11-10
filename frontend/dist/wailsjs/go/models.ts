@@ -430,7 +430,6 @@ export namespace engine {
 	    speed_now: number;
 	    close_action: string;
 	    clipboard_monitor: boolean;
-	    clipboard_auto: boolean;
 	    after_done: string;
 	    theme: string;
 	    theme_rgb: string;
@@ -461,7 +460,6 @@ export namespace engine {
 	        this.speed_now = source["speed_now"];
 	        this.close_action = source["close_action"];
 	        this.clipboard_monitor = source["clipboard_monitor"];
-	        this.clipboard_auto = source["clipboard_auto"];
 	        this.after_done = source["after_done"];
 	        this.theme = source["theme"];
 	        this.theme_rgb = source["theme_rgb"];

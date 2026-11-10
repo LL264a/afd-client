@@ -38,10 +38,6 @@ export function ClearHistory() {
   return window['go']['main']['App']['ClearHistory']();
 }
 
-export function ClipboardAuto() {
-  return window['go']['main']['App']['ClipboardAuto']();
-}
-
 export function ClusterNodes() {
   return window['go']['main']['App']['ClusterNodes']();
 }
@@ -216,10 +212,6 @@ export function SetBGDim(arg1) {
 
 export function SetChunkMB(arg1) {
   return window['go']['main']['App']['SetChunkMB'](arg1);
-}
-
-export function SetClipboardAuto(arg1) {
-  return window['go']['main']['App']['SetClipboardAuto'](arg1);
 }
 
 export function SetClipboardMonitor(arg1) {

@@ -20,8 +20,6 @@ export function ClearBGImage():Promise<void>;
 
 export function ClearHistory():Promise<void>;
 
-export function ClipboardAuto():Promise<boolean>;
-
 export function ClusterNodes():Promise<Array<engine.NodeView>>;
 
 export function ClusterStatus():Promise<engine.ClusterStatusView>;
@@ -109,8 +107,6 @@ export function SetAutoRetryMax(arg1:number):Promise<void>;
 export function SetBGDim(arg1:number):Promise<void>;
 
 export function SetChunkMB(arg1:number):Promise<void>;
-
-export function SetClipboardAuto(arg1:boolean):Promise<void>;
 
 export function SetClipboardMonitor(arg1:boolean):Promise<void>;
 
