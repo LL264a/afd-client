@@ -7,10 +7,12 @@ package engine
 //   T4: RenameLocalFile —— 改名 + 断点状态跟随 + 越界/重名/非法名校验
 
 import (
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // --- T1: 隐藏内部状态文件 --------------------------------------------------
@@ -92,6 +94,45 @@ func TestV260_IsInternalStateFile(t *testing.T) {
 		if got := isInternalStateFile(name); got != want {
 			t.Errorf("isInternalStateFile(%q)=%v, 期望 %v", name, got, want)
 		}
+	}
+}
+
+// --- v0.27.0: 同链接活动任务去重 ------------------------------------------
+
+// TestV260_ActiveTaskByURL: 一个链接同时只允许一个进行中任务 ——
+// 活动中能找到, 完成后不再算活动 (允许重下)。
+func TestV260_ActiveTaskByURL(t *testing.T) {
+	useTempConfig(t)
+	payload := make([]byte, 1<<20)
+	srv := httptest.NewServer(&multiRangeServer{payload: payload})
+	defer srv.Close()
+
+	m, _ := NewManager()
+	dir := tmpDir(t)
+	if err := m.SetDownloadDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	u := srv.URL + "/f.bin"
+
+	// 无任务 → 不活动
+	if at := m.ActiveTaskByURL(u); at.Active {
+		t.Fatalf("无任务时不应报活动: %+v", at)
+	}
+
+	// 创建任务 (任务先行, probing 态也算活动)
+	id, err := m.StartURL(u, dir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := m.ActiveTaskByURL(u)
+	if !at.Active || at.Name == "" {
+		t.Fatalf("进行中任务应被找到: %+v", at)
+	}
+
+	// 等完成 → 不再活动 (重下合法)
+	waitTask(t, m, id, 30*time.Second)
+	if at := m.ActiveTaskByURL(u); at.Active {
+		t.Fatalf("完成后不应再算活动: %+v", at)
 	}
 }
 

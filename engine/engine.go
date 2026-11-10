@@ -2231,6 +2231,45 @@ func (m *Manager) Remove(id string) {
 }
 
 // States: 全部任务快照。
+// TaskActiveView: 某链接的活动任务查询结果 (剪贴板去重/确认框警示用)。
+type TaskActiveView struct {
+	Active bool   `json:"active"` // 是否存在进行中 (非 done) 的同源任务
+	Name   string `json:"name"`   // 该任务名 (提示用)
+}
+
+// ActiveTaskByURL: 在非 done 任务里找同源 URL 的任务 —— 一个链接同时只允许
+// 一个进行中任务 (v0.27.0): 剪贴板自动添加/新建对话框/批量提交据此跳过
+// 已在下载的链接, 不再重复建出 "xxx (1).zip" 式的副本任务。
+func (m *Manager) ActiveTaskByURL(rawURL string) TaskActiveView {
+	m.mu.Lock()
+	ids := append([]string(nil), m.order...)
+	m.mu.Unlock()
+	for _, id := range ids {
+		t := m.task(id)
+		if t == nil {
+			continue
+		}
+		t.mu.Lock()
+		found := false
+		for _, s := range t.sources {
+			if s.src.URL == rawURL {
+				found = true
+				break
+			}
+		}
+		name := t.name
+		t.mu.Unlock()
+		if !found {
+			continue
+		}
+		// status() 自己拿 t.mu —— 必须在释放后再调 (Mutex 不可重入)
+		if t.status() != "done" {
+			return TaskActiveView{Active: true, Name: name}
+		}
+	}
+	return TaskActiveView{}
+}
+
 func (m *Manager) States() []TaskView {
 	m.mu.Lock()
 	ids := append([]string(nil), m.order...)

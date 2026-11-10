@@ -512,6 +512,15 @@ setTimeout(() => {
           (appjs.indexOf("const adv = confirmCtx.adv") < appjs.indexOf("confirmCtx = null\n") && appjs.includes("const adv = confirmCtx.adv")),
       "cf-ok 先快照 adv 再置空 confirmCtx (置空后读取 = null.adv 必炸)");
     check(!/confirmCtx = null;[\s\S]{0,400}confirmCtx\.adv/.test(appjs), "置空 confirmCtx 后不得再读其字段");
+
+    // --- 同链接去重 + "不再询问"落地 (v0.27.0) ---
+    check(appjs.includes("ActiveTaskForURL"), "app.js 接线活动任务查询 (三处入口去重)");
+    check(appjs.includes("该链接已在下载中, 未重复添加"), "新建对话框: 已在下载 → 跳过并提示");
+    check(appjs.includes("App.ClipboardAuto()"), "新建对话框: 剪贴板不再询问开启时跳过确认框");
+    check(appjs.includes("已有正在进行的任务"), "确认框: 已在下载警示 (允许强制)");
+    check(appjs.includes("条正在下载中已跳过"), "批量提交: 活动链接跳过计数提示");
+    check(appjs.includes("链接正在下载中, 未重复添加"), "剪贴板 auto: 纯跳过时也出声 (不再沉默)");
+    check(css.includes(".brow.sel"), "批量行选中态样式");
     check(css.includes("#batch-cols") && css.includes(".bsz"), "列头与大小列有对齐样式 (tabular-nums 右对齐)");
 
     // --- 调度面板一级入口 (v0.22.0, IDM Scheduler 同级) ---

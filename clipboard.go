@@ -18,19 +18,28 @@ func startClipboardWatcher(a *App, onURLs func([]string)) {
 
 // handleClipboardURLs: 链接处理策略 —— 自动添加模式直接建任务,
 // 否则把链接抛给前端弹确认框 (批量导入对话框)。
+//
+// v0.27.0: 同一链接只允许一个进行中任务 —— 已在下载的链接跳过不重复建
+// (用户怒点: 复制 → 自动下载了 → 手动再加一遍又建一份 "xxx (1).zip")。
+// 跳过也必须出声: 沉默 = 用户以为没反应, 接着手动操作又来一遍。
 func handleClipboardURLs(a *App, urls []string) {
 	if a.manager.ClipboardAuto() {
-		added, failed := 0, 0
+		added, skipped, failed := 0, 0, 0
 		for _, u := range urls {
+			if at := a.manager.ActiveTaskByURL(u); at.Active {
+				skipped++
+				continue
+			}
 			if _, err := a.manager.StartURL(u, "", 8); err != nil {
 				failed++
 				continue
 			}
 			added++
 		}
-		if added > 0 {
-			wailsEventsEmitData("clipboard:auto-added", urls)
-			_ = failed
+		if added > 0 || skipped > 0 {
+			wailsEventsEmitData("clipboard:auto-added", map[string]int{
+				"added": added, "skipped": skipped, "total": len(urls),
+			})
 		}
 		return
 	}

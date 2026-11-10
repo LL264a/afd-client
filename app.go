@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.26.5"
+const appVersion = "v0.27.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -186,6 +186,15 @@ func (a *App) MoveTask(id string, dir int) { a.manager.MoveTask(id, dir) }
 func (a *App) StartURLBatch(urls []string, outDir string, conns int) []engine.BatchResult {
 	return a.manager.StartURLBatch(urls, outDir, conns)
 }
+
+// ActiveTaskForURL v0.27.0: 该链接是否已有进行中任务 (剪贴板去重/确认框警示)。
+func (a *App) ActiveTaskForURL(url string) engine.TaskActiveView {
+	return a.manager.ActiveTaskByURL(url)
+}
+
+// ClipboardAuto v0.27.0: 剪贴板"不再询问直接添加"是否开启 —— 开启时新建
+// 对话框也跳过确认框 (勾选框承诺的就是这个语义)。
+func (a *App) ClipboardAuto() bool { return a.manager.ClipboardAuto() }
 
 // ClusterNodes: 集群节点列表 (富状态: 在线/磁盘/延迟/负载, 仅登录态)。
 func (a *App) ClusterNodes() ([]engine.NodeView, error) { return a.manager.ClusterNodes() }

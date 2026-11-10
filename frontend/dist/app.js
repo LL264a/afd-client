@@ -1429,16 +1429,28 @@ $("#dlg-ok").addEventListener("click", async () => {
   if (!lines.length) { toast("请先粘贴下载链接"); return; }
   const bad = lines.filter(u => !u.startsWith("http"));
   if (bad.length) { toast("仅支持 http(s) 链接 (BT/FTP 规划中)"); return; }
+  // v0.27.0: 同一链接只允许一个进行中任务 —— 已在下载的行跳过并提示
+  const dup = [];
+  for (const u of lines) {
+    try {
+      const at = await App.ActiveTaskForURL(u);
+      if (at && at.active) dup.push(u);
+    } catch (e) {}
+  }
+  const usable = lines.filter(u => !dup.includes(u));
+  if (!usable.length) { toast("该链接已在下载中, 未重复添加"); return; }
   // v0.20.0 高级选项: 站点认证请求头 + 定时开始 (仅单条链接生效)
   const adv = dlgAdvOpts();
   try {
-    // 下载前确认 (v0.12): 先探测文件名/大小, 确认后再开始 (设置可关)
-    if (await App.ConfirmDownload()) {
+    // 下载前确认 (v0.12): 先探测文件名/大小, 确认后再开始 (设置可关);
+    // v0.27.0: 剪贴板"不再询问"开启时同样跳过 —— 勾选框承诺的语义就是别再问
+    const noAsk = await App.ClipboardAuto();
+    if (await App.ConfirmDownload() && !noAsk) {
       $("#new-dlg").hidden = true;
-      await openConfirm(lines, adv);
+      await openConfirm(usable, adv);
       return;
     }
-    await startFromDlg(lines, adv);
+    await startFromDlg(usable, adv);
   } catch (err) { toast("创建失败: " + err); }
 });
 
@@ -1496,6 +1508,16 @@ async function openConfirm(lines, adv) {
   $("#cf-name").value = "";
   $("#cf-dir").textContent = saveDir || defaultDir || "—";
   $("#confirm-dlg").hidden = false;
+  // v0.27.0: 该链接已有进行中任务 → 警示 (仍允许, 用户可能有意再下一份)。
+  // 注意必须并入探测回调统一计算 —— 探测回填会重写 cf-warn, 各写各的会互相覆盖。
+  let activeName = "";
+  try {
+    const at = await App.ActiveTaskForURL(lines[0]);
+    if (at && at.active) activeName = at.name;
+  } catch (e) {}
+  if (!confirmCtx || confirmCtx.seq !== seq) return;
+  const activeWarn = activeName ? `该链接已有正在进行的任务「${activeName}」— 继续将另建一份副本` : "";
+  if (activeWarn) $("#cf-warn").textContent = activeWarn;
   try {
     const p = await App.ProbeURL(lines[0]);
     if (!confirmCtx || confirmCtx.seq !== seq) return; // 已取消/已被新复制取代
@@ -1505,13 +1527,15 @@ async function openConfirm(lines, adv) {
     let warn = "";
     if (p.size > 0 && p.free >= 0 && p.free < p.size) {
       warn = `磁盘空间不足: 需要 ${fmtSize(p.size)}, 目标盘仅剩 ${fmtSize(p.free)}`;
+    } else if (activeName) {
+      warn = activeWarn;
     }
     $("#cf-warn").textContent = warn;
-    $("#cf-ok").disabled = warn !== "";
+    $("#cf-ok").disabled = warn !== "" && warn.startsWith("磁盘"); // 只有磁盘不足拦按钮, 警示不拦
   } catch (err) {
     if (!confirmCtx || confirmCtx.seq !== seq) return;
     $("#cf-size").textContent = "探测失败";
-    $("#cf-warn").textContent = String(err).replace(/^错误: /, "") + " — 仍可尝试开始";
+    $("#cf-warn").textContent = String(err).replace(/^错误: /, "") + " — 仍可尝试开始" + (activeWarn ? " · " + activeWarn : "");
     $("#cf-ok").disabled = false;
   }
 }
@@ -1891,10 +1915,22 @@ $("#batch-ok").addEventListener("click", async () => {
     urls = batchURLs();
     if (!urls.length) { toast("请先粘贴下载链接 (http/https)"); return; }
   }
+  // v0.27.0: 已在下载中的链接跳过不重复建
+  const active = [];
+  for (const u of urls) {
+    try {
+      const at = await App.ActiveTaskForURL(u);
+      if (at && at.active) active.push(u);
+    } catch (e) {}
+  }
+  if (active.length) {
+    urls = urls.filter(u => !active.includes(u));
+    if (!urls.length) { toast("所选链接都在下载中, 未重复添加"); return; }
+  }
   const n = urls.length;
   showView("dl"); // v0.26.2 起批量是整页, 提交即回下载页
   // v0.25.5: 任务先行 —— 后端立即建任务入列 (探测转后台), 列表马上有行
-  toast("正在创建 " + n + " 个任务…");
+  toast("正在创建 " + n + " 个任务…" + (active.length ? ` (${active.length} 条正在下载中已跳过)` : ""));
   batchProbeSeq++;
   App.StartURLBatch(urls, saveDir, 8).then(results => {
     const fail = results.filter(r => r.err);
@@ -1923,8 +1959,13 @@ window.runtime?.EventsOn?.("clipboard:urls", async (urls) => {
   }
   openBatch(urls);
 });
-window.runtime?.EventsOn?.("clipboard:auto-added", (urls) => {
-  toast("已从剪贴板添加 " + (Array.isArray(urls) ? urls.length : 1) + " 个任务");
+window.runtime?.EventsOn?.("clipboard:auto-added", (info) => {
+  // v0.27.0: 带计数 —— 已在下载的链接跳过不重复建, 且必须出声
+  const added = info && info.added != null ? info.added : 0;
+  const skipped = info && info.skipped != null ? info.skipped : 0;
+  if (added > 0 && skipped > 0) toast(`已自动添加 ${added} 个任务 · ${skipped} 条正在下载中已跳过`);
+  else if (added > 0) toast(`已自动添加 ${added} 个任务`);
+  else if (skipped > 0) toast("链接正在下载中, 未重复添加");
   pollTasks();
 });
 // 全部完成 + 设置了关机 → 提示 60 秒缓冲
