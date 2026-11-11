@@ -40,6 +40,60 @@
 面板 `/api/files` 目前不返回 sha256 (`/api/adopt` 有返回), 等服务端在文件
 列表/详情 API 里暴露指纹后, 客户端 `task.expectSHA256` 字段一接即通。
 
+## 二·二十九、v0.32.0 → v0.33.1 —— 遗留清单清偿: 流式改造 + 清尾 + 盲区 (v0.33.1)
+
+**v0.32.0 fetchRange 边拉边写流式改造** (遗留清单头号项, 根治 #1/#12 同根):
+
+- fetchRange 整段缓冲 `[]byte` → `io.Writer` 逐块交付 (1MB 循环, nr 钳制
+  段尾防 200 整份溢写)。8 连接内存峰值 128MB → 8MB。
+- chunkWriter 流式落盘: WriteAt 逐块 + doneBytes **写入时**推进 (旧版段
+  完成才跳变 —— 64MB 大段传输中速度采样会显示 0)。
+- 传输中断/暂停取消: 已写盘 n 字节切成**完成前段** (done) + 待续尾段并
+  持久化 —— chunkTimeout/短读不再丢 16MB 部分进度, 暂停不丢已拉字节
+  (IDM 同款)。本 claim 到此终结 (重试循环用旧范围会把前缀整段重拉)。
+- writeErr/errTaskRemoved 错误分诊: 落盘失败不拆段不罚源不保留部分
+  (盘的问题不是源的问题); 移除中止不复活已删文件。
+- 大文件自适应段上限 16MB → 64MB (每请求 1~3s 固定开销占比趋零)。
+- FTP 路径保持整段缓冲 (ftpFetchRange 流式化仍属遗留, 同根 #1)。
+
+**v0.33.0 清尾一批** (遗留清单 P2/P3):
+
+1. ServerCards 并发化 (SpeedTestAll 同款) — 一台黑洞不再拖死卡片列表。
+2. speed_schedule 边缘: `10:10-10:10` 不再判跨午夜全天生效 (无效行跳过);
+   浮点速率四舍五入 (`2.5` 不再被 Sscanf 截成 2); parseHHMM 严格解析。
+3. ExtractURLs IPv6 方括号 host 完整保留 (`http://[2001:db8::1]:8080/f`
+   旧版断在 `]` 上); 前端批量解析同款 100 条上限 + 截断提示。
+4. renderDetail 交互守卫: 队列下拉聚焦时跳过 600ms 全量重建 (选到一半消失)。
+5. srcSpeedOf 死代码删除; FTP 明文/凭据边界备案 (凭据在 URL 内随清单
+   落盘 —— stripCredentials 只剥 afd cookie/token, 剥掉则无法续传重登)。
+6. FTP 数据连接 deadline 确认 v0.25.4 已修 (idleConn 60s 空闲超时) ——
+   遗留清单过时项, 注销。
+
+**v0.33.1 测试基建竞态修复 + 盲区旅程** (全量 race 从"时序性炸"回到 exit 0):
+
+- 节奏注入点 (chunkRetryBackoff/retryTick/chunkRetryGap) 与 autoRetryBackoff
+  裸包级变量 → 原子 —— speedup() 改写与上轮测试泄漏 goroutine 的读取
+  构成数据竞争, 4 个测试时序性炸。
+- E2E ⑦ 步前等 finisher: done ≠ 清单已回写, race 模式下重启抢先读旧清单。
+- **RenameLocalFile 死锁 (盲区测试 ⑤ 首跑抓出, v0.31.0 引入)**: 持
+  other.mu 调 other.status() (内部 t.mu, 不可重入) —— 任何改名调用即
+  永久挂死 UI。先取状态再进锁; 已全量 grep 复查同类。
+- markUnauthorized 去重: 8 连接同批 401 时 session:expired 回调连发 N 次
+  → Swap 每次过期只发一次。
+- E2E 盲区 5 条旅程 (e2e_blindspots_test.go): 零字节全链路 / 落盘失败
+  清理 / 并发批量重复导入 / 会话过期续传 / 改名×活动任务联动。
+- 版本号补升: app.go/wails.json 停在 v0.30.3 (v0.31.0 起漏更) → v0.33.1。
+
+## 二·二十八、v0.31.0 补记 —— 遗留清单建立 (交接文档)
+
+全盘扫描后建立遗留清单 (PROJECT_HANDOFF.md §五): 14 项 P2/P3 + 5 条 E2E
+盲区建议 + 2 个想法 (通配符批量/BT)。本轮 (v0.32.0→v0.33.1) 清偿情况:
+流式改造 (#1/#12) / ServerCards (#4) / speed_schedule (#9) / 方括号 URL
+(#10) / 死代码 (#11) / 截断提示 (#6) / 对话框守卫 (#8 局部) / FTP deadline
+(#2 已修注销) / 盲区 5 条全部落地。仍开放: fetchRange FTP 流式化 (同根
+#1 尾巴), States() 按需拉取 (#5), Esc 显式对话框栈 (#7), update 签名校验
+(#13), FTP 明文 (#3/#14 协议固有已备案)。
+
 ## 二·二十七、v0.31.0 —— 第三轮全盘扫描 (竞态检测器 + 三路子代理, 17 项)
 
 新武器: go test -race 全量竞态检测 (exit 0, 测试覆盖内无竞态) + 三路子代理

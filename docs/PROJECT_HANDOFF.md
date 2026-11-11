@@ -1,4 +1,4 @@
-# afd-client 项目交接说明 (v0.31.0, 2026-11-12)
+# afd-client 项目交接说明 (v0.33.1, 2026-11-12)
 
 > 给新会话的完整交接: 项目是什么 / 现在什么状态 / 改代码前必读的约束 /
 > 测试防线怎么用 / 遗留清单。新会话开场把本文件喂给 AI 即可续上。
@@ -18,15 +18,25 @@ Go 引擎 (纯标准库) + 手写 JS 前端 (无框架, `frontend/dist/app.js` �
   跑 `build\installer\build-installer.ps1`)
 - 相关仓库: `E:\Work\DeepSeek\afd` (服务端, 不常动)
 
-## 二、当前状态 (v0.31.0)
+## 二、当前状态 (v0.33.1)
 
-- 运行中: 客户端含 v0.26→v0.31.0 全部修复
+- 运行中: 客户端含 v0.26→v0.33.1 全部修复
 - **三轮全盘扫描共修复 62+ 项 bug**, 全部清单在 `docs/IDM_ROADMAP.md`
-  二·二十二 ~ 二·二十七 节
+  二·二十二 ~ 二·二十九 节
+- **v0.32.0 流式改造**: fetchRange 边拉边写 (io.Writer 逐块), 部分进度
+  保留 (中断/暂停不再丢已拉字节), 内存峰值 128MB→8MB, 大文件自适应段
+  上限 16MB→64MB
+- **v0.33.0/1 清尾**: ServerCards 并发化 / speed_schedule 边缘 / IPv6
+  URL / dt-queue 交互守卫 / RenameLocalFile 死锁修复 (盲区测试抓出) /
+  markUnauthorized 去重 / 节奏注入变量原子化 (race 全量从"时序性炸"回到
+  exit 0) / E2E 盲区 5 条旅程
 - 测试防线三层 (全部绿): 契约测试 (`node frontend/guest_task_render_test.js`)
-  → 引擎全量 (`go test ./engine/`, ~110-130s) → E2E 十一步旅程
-  (`engine/e2e_journey_test.go`, ~6s)
+  → 引擎全量 (`go test ./engine/`, ~110-140s) → E2E 十一步旅程 + 盲区 5 条
+  (`engine/e2e_journey_test.go` + `engine/e2e_blindspots_test.go`)
 - 竞态检测器 (`go test ./engine/ -race`) 全量 exit 0
+  (**本机无 C 编译器, race 需便携工具链**: gcc 在
+  `E:\Work\DeepSeek\tools\w64devkit\w64devkit\bin`, 跑 race 前把该目录
+  加进 PATH + `CGO_ENABLED=1`)
 
 ## 三、改代码前必读 (踩过的坑就是这些)
 
@@ -99,35 +109,27 @@ wails build                                     # 出包 (必须 wails build!)
 - 回归测试分组: v260/v304_test.go 按版本号前缀
 - **新增修复必须补回归断言** — 本会话 62+ 项修复每个都有对应断言
 
-## 五、遗留清单 (下轮可做, 均有审计记录)
+## 五、遗留清单 (v0.33.1 清偿后剩余)
 
-### 未修的 P2/P3 (审计确认但优先级排后)
+### 已清偿 (v0.32.0→v0.33.1, 详情见 IDM_ROADMAP 二·二十九)
 
-1. chunkTimeout 超时丢弃 16MB 部分进度 (要根治需 fetchRange 流式改造 —
-   同时解决 128MB 内存峰值, 下载还能再快)
-2. FTP 数据连接无 deadline (控制连接 30s 已修; RETR 中途停滞仍可挂)
-3. FTP 全程明文 (协议固有, 文档标注即可)
-4. ServerCards 逐台串行 (一台黑洞挂 120s — 应并发化, 参照 SpeedTestAll)
-5. States() 每 600ms 全量深拷贝 (含 ≤200 行日志; 应按需拉取)
-6. ExtractURLs 100 条截断无提示 (前端批量路径无上限, 行为不一致)
-7. Esc 覆盖了全部对话框但 z-index 叠层顺序仍是 DOM 序 (del-dlg 恒在
-   confirm-dlg 之上; 应维护显式对话框栈)
-8. detail 页 600ms 全量重建会关掉展开中的队列下拉 (应 activeElement 守卫)
-9. speed_schedule 边缘: `10:10-10:10` 被判跨午夜全天生效; `Sscanf` 把
-   `2.5` 截成 2 (过边缘未占正式条目)
-10. extract.go 方括号 URL 截断 (极边缘)
-11. srcSpeedOf 死代码 (SourceHealthView.Speed 的消费方从未被调用)
-12. fetchRange 短读丢弃 16MB 部分进度 (与 #1 流式改造同根)
-13. update 无签名校验 (有 Content-Length 比对; 进阶: release 附 SHA256)
-14.FTP 明文凭据 (协议固有)
+流式改造 (#1/#12) / ServerCards 并发 (#4) / speed_schedule 边缘 (#9) /
+方括号 URL (#10) / srcSpeedOf 死代码 (#11) / 批量截断提示 (#6) /
+dt-queue 交互守卫 (#8 局部) / E2E 盲区 5 条全部落地;
+FTP 数据连接 deadline (#2) 确认 v0.25.4 已修, 注销。
 
-### E2E 盲区建议 (子代理列出, 未实现)
+### 仍开放 (按价值排序)
 
-1. 零字节文件全链路 (probing 全失败→降单流→done→0 字节在盘→重启仍 done)
-2. 磁盘满 (writeChunk 失败→error→RemoveEx 两种 deleteFile 的清理断言)
-3. 并发批量重复导入 (同 URL×2 + 镜像×2 → outPath 两两不同, 内容逐字节一致)
-4. 会话过期旅程 (401 → session:expired 一次 → 重新登录 → 断点续传)
-5. 改名 × 暂停任务联动 (当前 RenameLocalFile 已拒活动任务 — 钉回归)
+1. **FTP 抓取流式化** — fetchRange 的 FTP 分支仍整段缓冲 (v0.32.0 的
+   同根尾巴); HTTP 主路径已流式。
+2. States() 每 600ms 全量深拷贝 (含 ≤200 行日志; 应按需拉取)。
+3. Esc 覆盖了全部对话框但 z-index 叠层顺序仍是 DOM 序 (del-dlg 恒在
+   confirm-dlg 之上; 应维护显式对话框栈 — dt-queue 只做了聚焦守卫)。
+4. update 无签名校验 (有 Content-Length 比对; 进阶: release 附 SHA256,
+   需服务端发布流程配合)。
+5. FTP 全程明文 + 凭据随清单落盘 (协议固有, v0.33.0 已在 ftp.go 头部
+   备案: stripCredentials 只剥 afd cookie/token, FTP 凭据在 URL 内,
+   剥掉则无法续传重登; 仅建议内网使用)。
 
 ### 想法 (用户未确认)
 
