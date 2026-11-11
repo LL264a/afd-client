@@ -1671,12 +1671,16 @@ $("#cf-ok").addEventListener("click", async () => {
   const url = confirmCtx.url;
   const adv = confirmCtx.adv || { headers: "", startAt: "" };
   confirmCtx = null;
+  // v0.34.1: 只收自己打开的框 —— 处理器在 await 处让出期间, 剪贴板新链接
+  // 可能已弹出新的确认框 (P3-1 竞态); 无条件 hidden 会把新框瞬间拍灭。
+  // confirmCtx 非空 = 有更新的框在屏上, 留给用户处理。
+  const closeMine = () => { if (!confirmCtx) $("#confirm-dlg").hidden = true; };
   try {
     // v0.29.0: 链接已在下载 → 认领而非重复创建 (IDM 语义: 点开始看到的就是
     // 那个正在进行的任务); 警示文案在打开时已说明这一点
     const at = await App.ActiveTaskForURL(url);
     if (at && at.active) {
-      $("#confirm-dlg").hidden = true;
+      closeMine();
       showView("dl");
       await pollTasks();
       if (at.id) openDetail(at.id);
@@ -1695,12 +1699,12 @@ $("#cf-ok").addEventListener("click", async () => {
       await App.StartURLAsAdvanced(url, name, saveDir, conns, policy, adv.headers, adv.startAt);
       toast("任务已创建 · 分段下载已开始");
     }
-    $("#confirm-dlg").hidden = true;
+    closeMine();
     showView("dl");
     await pollTasks();
   } catch (err) {
     // v0.30.1: 失败也收掉对话框 —— confirmCtx 已置空, 留在屏上就是死按钮
-    $("#confirm-dlg").hidden = true;
+    closeMine();
     toast("创建失败: " + err);
   }
 });
@@ -2120,9 +2124,32 @@ function batchURLs() {
 // 剪贴板监视 (v0.29.0, IDM 同款): 后端检测到链接 → 自动弹出「添加下载任务」框
 // (预填文件名/大小) —— 点「开始下载」才创建任务开始下载; 没点 → 列表不出现,
 // 一个字节都不跑。单链接走确认框, 多链接走批量勾选列表。
+// v0.34.1: 同载荷去重 (前端二道保险, 与引擎侧 dedup 独立) —— 批量页正开
+// 着同一批链接时重弹会清掉用户的勾选; 确认框开着同一链接时重弹会闪屏
+// 重置探测。"点了下载对话框又弹回来挡在前面"的主修复在引擎侧 (URL 列表
+// 去重), 这里兜住 10 秒窗口之外的重复事件。
+let lastClipSig = "";
 window.runtime?.EventsOn?.("clipboard:urls", async (urls) => {
   if (!Array.isArray(urls) || !urls.length) return;
-  if (urls.length === 1) { await openConfirm(urls); return; }
+  const sig = urls.join("\n");
+  if (sig === lastClipSig && (curView === "batch" || !$("#confirm-dlg").hidden)) return;
+  lastClipSig = sig;
+  if (urls.length === 1) {
+    // v0.34.1: 链接已有进行中任务 → 不弹框直接定位 (IDM 语义: 点开始看到
+    // 的就是那个任务)。旧版弹一个"已在下载中"警示框挡在前面, 点开始也只
+    // 是定位 —— 纯噪音。
+    try {
+      const at = await App.ActiveTaskForURL(urls[0]);
+      if (at && at.active) {
+        showView("dl");
+        if (at.id) openDetail(at.id);
+        toast("该链接正在下载中 · 已为你定位任务");
+        return;
+      }
+    } catch (e) {}
+    await openConfirm(urls);
+    return;
+  }
   openBatch(urls);
 });
 // 全部完成 + 设置了关机 → 提示 60 秒缓冲
