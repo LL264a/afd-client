@@ -195,6 +195,9 @@ type task struct {
 	hlsSeq  int            // 下一个待写入段
 	hlsDone int64          // 已写入字节数
 	hlsCond *sync.Cond     // 唤醒写入者 (与 t.mu 关联)
+	// hlsResume (t.mu 保护): v0.34.0 跨重启恢复的 HLS 任务 —— 段表待
+	// rebuildHLS 重拉播放列表重建, 重建成功前绝不走普通分段路径。
+	hlsResume bool
 
 	// startAt v0.20.0 (t.mu 保护): 定时开始时刻。未来 = scheduled 状态,
 	// 巡回到点自动启动; 手动「继续」= 立即开始 (清零)。
@@ -885,6 +888,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			gone := t.removed
 			t.mu.Unlock()
 			if gone {
+				t.releaseChunk(idx) // v0.34.0: 对齐 errTaskRemoved 路径 (busy 卫生)
 				return false
 			}
 			// v0.32.0: 数据已由 chunkWriter 边拉边写落盘 (doneBytes 写入时
@@ -911,6 +915,12 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			// 还是旧范围, 继续用会把前缀整段重拉 (覆盖写, 白传)。
 			label := t.servingLabel(ss.src, host)
 			pendingIdx := t.splitProgressPrefix(idx, ch, n, label)
+			// v0.34.0: 前缀字节记入来源账 (doneBytes 已由 chunkWriter 写入
+			// 时计; 段数不计 —— 部分不是完整段)。不记则来源均衡与慢源降级
+			// 长期失真。
+			st := t.statFor(label, host)
+			st.bytes.Add(n)
+			ss.bytes.Add(n)
 			// v0.30.1: 暂停取消 → 暂停收尾 (不拆尾段不罚源)。Pause 的
 			// saveState 在取消信号前已跑旧段表, 前缀切分要自己落盘。
 			if errors.Is(err, context.Canceled) {
@@ -942,7 +952,15 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			t.saveState()
 			return true
 		}
-		// 以下 n == 0 (或落盘失败) 的路径: 原有重试语义不变。
+		if errors.As(err, &werr) {
+			// v0.34.0: 落盘失败 (磁盘满/权限) 对换源与重拉都无意义 —— 直接
+			// 终止本 claim 走任务级失败收尾 (自动重试留给用户清出空间后
+			// 自愈)。旧版落入普通失败路径: 罚源 + 同段从头重拉 (chunkWriter
+			// 已计入的 doneBytes 同偏移重复累计, UI 进度虚超 100%)。
+			lastErr = err
+			break
+		}
+		// 以下 n == 0 的路径: 原有重试语义不变。
 		// v0.30.1: 暂停取消的在途请求 → 直接走暂停收尾, 不记源失败
 		// (否则反复暂停/继续会把源误停用)
 		if errors.Is(err, context.Canceled) {
@@ -1081,6 +1099,15 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 	pinRetries := 0
 	for attempt := 0; attempt < MaxChunkRetry; attempt++ {
 		if t.stale(gen) {
+			return
+		}
+		// v0.34.0: 暂停后不进下一轮 —— 旧版循环顶只查 stale, 暂停落在
+		// 重试间隔时下一轮直接 O_TRUNC 重开文件 + doneBytes 归零, 把半成品
+		// 抹掉 (单流无断点, 损失为整段重下)。
+		t.mu.Lock()
+		p := t.paused
+		t.mu.Unlock()
+		if p {
 			return
 		}
 		// 每轮重试重新选源 (跳过停用/被禁; 全停用则复位一轮) —— 旧版只在
@@ -1542,8 +1569,22 @@ func (t *task) hlsWorker(m *Manager, cl *Client, gen int) {
 		t.mu.Unlock()
 		amScout := t.awaitRecon()
 		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout)
+		// v0.34.0: 注册进 fetchCancels —— Pause 的"暂停即断流" (取消在途
+		// 请求) 此前对 HLS 不生效, 在途段要跑满 chunkTimeout 才停。
+		ph := &pauseHandle{cancel: cancel}
+		t.mu.Lock()
+		t.fetchCancels = append(t.fetchCancels, ph)
+		t.mu.Unlock()
 		data, err := cl.fetchHLSSegment(ctx, seg, int64(idx))
 		cancel()
+		t.mu.Lock()
+		for i, c := range t.fetchCancels {
+			if c == ph {
+				t.fetchCancels = append(t.fetchCancels[:i], t.fetchCancels[i+1:]...)
+				break
+			}
+		}
+		t.mu.Unlock()
 		t.endRecon(amScout, err == nil)
 		if err != nil {
 			t.mu.Lock()
@@ -1555,6 +1596,11 @@ func (t *task) hlsWorker(m *Manager, cl *Client, gen int) {
 				return
 			}
 			t.errStr = fmt.Sprintf("HLS 段 %d 下载失败: %v", idx, errText(err))
+			// v0.34.0: 置 paused 让全部 worker/写入者退出 (对齐 runChunk
+			// 失败路径) —— 旧版只置 errStr: worker 不认 errStr, 会把同一段
+			// 无限重下 (写入者已退出, 永远无人消费), 槽位被锁死、自动重试
+			// 因 running=true 永不触发, 任务假死挂满带宽。
+			t.paused = true
 			t.chunks[idx].busy = false
 			t.mu.Unlock()
 			t.saveState()
@@ -1616,6 +1662,7 @@ func (t *task) hlsWriterLoop(m *Manager, cl *Client, gen int) {
 		if err != nil {
 			t.mu.Lock()
 			t.errStr = fmt.Sprintf("HLS 写盘失败: %v", err)
+			t.paused = true // v0.34.0: 对齐 runChunk 失败路径 (worker 全退, 见 hlsWorker 注)
 			t.mu.Unlock()
 			t.scheduleAutoRetry(m.AutoRetryMax())
 			if t.hlsCond != nil {
@@ -1626,6 +1673,7 @@ func (t *task) hlsWriterLoop(m *Manager, cl *Client, gen int) {
 		if _, werr := f.WriteAt(data, t.hlsWrittenBytes()); werr != nil {
 			t.mu.Lock()
 			t.errStr = fmt.Sprintf("HLS 写盘失败: %v", werr)
+			t.paused = true // v0.34.0: 同上
 			t.mu.Unlock()
 			t.scheduleAutoRetry(m.AutoRetryMax())
 			if t.hlsCond != nil {

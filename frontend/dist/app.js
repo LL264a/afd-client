@@ -400,26 +400,43 @@ function syncSelChecks() {
 
 // commonDir: 一组路径的共同上级目录 (多选时「打开文件夹」用)。
 function commonDir(paths) {
+  // v0.34.0: 按路径段比较 —— 旧版字符串前缀, C:\dl\ab 与 C:\dl\abc 的
+  // "共同上级"会算成 C:\dl\ab (真值 C:\dl), 打开错误目录。
+  const seg = (p) => p.split(/[\\/]+/).filter(Boolean).map(s => s.toLowerCase());
   const dirs = paths.map(parentDir).filter(Boolean);
   if (!dirs.length) return "";
-  let d = dirs[0];
+  let common = seg(dirs[0]);
   for (const o of dirs) {
-    while (d && o.toLowerCase().indexOf(d.toLowerCase()) !== 0) {
-      const i = Math.max(d.lastIndexOf("\\"), d.lastIndexOf("/"));
-      d = i > 0 ? d.slice(0, i) : "";
-    }
+    const os = seg(o);
+    let i = 0;
+    while (i < common.length && i < os.length && common[i] === os[i]) i++;
+    common = common.slice(0, i);
+    if (!common.length) return "";
   }
-  return d;
+  if (!common.length) return "";
+  // 从首个路径按段重组 (保留原始大小写); Windows 盘符段补尾反斜杠
+  const base = dirs[0].split(/[\\/]+/).filter(Boolean);
+  const kept = base.slice(0, common.length);
+  if (!kept.length) return "";
+  if (/^[a-zA-Z]:$/.test(kept[0])) return kept.join("\\") + "\\";
+  return (dirs[0].startsWith("/") ? "/" : "") + kept.join("/");
 }
 
-// deleteLocalFiles: 删除本地文件 (本机文件, 即点即删; 多选逐个删)。
+// deleteLocalFiles: 删除本地文件 (v0.34.0 起过确认框 —— 旧版即点即删,
+// 与「破坏性操作一律确认」的家规冲突: 垃圾桶紧邻打开按钮, 误点即永久丢)。
 function deleteLocalFiles(keys) {
-  Promise.allSettled(keys.map(k => App.DeleteLocalFile(k))).then(async (rs) => {
-    const fail = rs.filter(r => r.status === "rejected").length;
-    keys.forEach(k => locSel.delete(k));
-    await refreshLibrary(libPath);
-    toast(fail ? `已删除 ${keys.length - fail} 个 · ${fail} 个失败` : `已删除 ${keys.length} 个本地文件`);
-  });
+  askDeleteConfirm(
+    `将永久删除 ${keys.length} 个本地文件 (含下载目录内的成品/半成品)。`,
+    () => {
+      Promise.allSettled(keys.map(k => App.DeleteLocalFile(k))).then(async (rs) => {
+        const fail = rs.filter(r => r.status === "rejected").length;
+        keys.forEach(k => locSel.delete(k));
+        await refreshLibrary(libPath);
+        toast(fail ? `已删除 ${keys.length - fail} 个 · ${fail} 个失败` : `已删除 ${keys.length} 个本地文件`);
+      });
+    },
+    "⚠ 此操作不可恢复 — 文件直接从磁盘删除, 不进回收站",
+    false);
 }
 
 // deleteServerFiles: 删除服务器文件 (弹窗确认 —— 会连同集群所有节点一并删)。
@@ -877,6 +894,12 @@ $("#del-ok").addEventListener("click", () => {
 // 勾选: 行复选框 / 全选框 (委托 change 事件)
 document.body.addEventListener("change", (e) => {
   const t = e.target;
+  // v0.34.0: 详情页队列下拉 (事件委托, 不随 600ms 重绘销毁)
+  if (t.id === "dt-queue") {
+    const id = t.dataset.dtid;
+    if (id) App.SetTaskQueue(id, t.value).then(() => toast("已移到队列 " + t.value)).catch(err => toast("失败: " + err));
+    return;
+  }
   // 下载任务卡勾选框 (v0.26.1): 与卡片点击/框选共用 selectedIds
   if (t.classList && t.classList.contains("dl-chk")) {
     if (t.checked) { selectedIds.add(t.dataset.id); selAnchor = t.dataset.id; }
@@ -929,12 +952,21 @@ $("#dl-delbatch").addEventListener("click", () => {
   askDeleteConfirm(
     `将移除所选的 ${ids.length} 个任务。勾选「同时删除磁盘上的文件」时文件一并删除；不勾选则只移除任务记录，文件保留。`,
     (delFile) => {
-      ids.forEach(id => App.RemoveTask(id, delFile));
+      // v0.34.0: 等结果再报 —— 旧版先 toast 成功后发 Promise (未 await),
+      // 文件被占用删除失败 (引擎 v0.30.1 特意把错误带回来) 又被吞掉,
+      // 用户以为已删, 半截文件留在盘上。
       selectedIds.clear();
       selAnchor = null;
       applyTaskSelection();
-      pollTasks();
-      toast(delFile ? `已删除 ${ids.length} 个任务及文件` : `已移除 ${ids.length} 个任务记录 (文件保留)`);
+      Promise.allSettled(ids.map(id => App.RemoveTask(id, delFile))).then(rs => {
+        const fails = rs.filter(r => r.status === "rejected").map(r => String(r.reason));
+        pollTasks();
+        if (fails.length) {
+          toast(`已移除 ${ids.length - fails.length} 个任务 · ${fails.length} 个文件删除失败: ${fails[0].slice(0, 60)}`);
+        } else {
+          toast(delFile ? `已删除 ${ids.length} 个任务及文件` : `已移除 ${ids.length} 个任务记录 (文件保留)`);
+        }
+      });
     },
     "⚠ 此操作不可恢复 — 移除后任务的下载进度/断点将丢失",
     true);
@@ -967,6 +999,7 @@ $("#srv-delbatch").addEventListener("click", () => {
     });
 });
 
+let libDlBusy = false; // v0.34.0: 文件库多源下载双击互斥
 document.body.addEventListener("click", async (e) => {
   const open = e.target.closest("[data-lib-open]");
   if (open) {
@@ -975,12 +1008,15 @@ document.body.addEventListener("click", async (e) => {
   }
   const dl = e.target.closest("[data-lib-dl]");
   if (dl) {
+    // v0.34.0: 在途互斥 (同 #dlg-ok) —— 双击重复建任务
+    if (libDlBusy) return;
+    libDlBusy = true;
     try {
       await App.BuildMultiSourceTask(dl.dataset.libDl, saveDir, 8);
       toast("任务已创建 · 多源并发下载");
       showView("dl");
       await pollTasks();
-    } catch (err) { toast("创建失败: " + err); }
+    } catch (err) { toast("创建失败: " + err); } finally { libDlBusy = false; }
     return;
   }
   // 已下载文件: 打开文件 (v0.13.1); 失败任务: 重新下载 (v0.13.2, 断点续传恢复)
@@ -1066,7 +1102,7 @@ function srcStatsOf(d) {
   return rows;
 }
 function taskRow(d) {
-  const pct = d.size > 0 ? (d.done / d.size) * 100 : 0;
+  const pct = d.size > 0 ? Math.min(100, (d.done / d.size) * 100) : 0; // v0.34.0: 服务器虚报 CL 时钳 100
   const stats = srcStatsOf(d);
   const multi = stats.length > 1 || (d.sources || []).length > 1;
   // 进度条: 每个源一段, 宽度 = 该源贡献占已下载的比例
@@ -1278,13 +1314,10 @@ function renderList() {
   updateSchedBadge();
   // v0.30.1: 队列缓存只在详情页需要时刷新 (旧版每个 600ms 轮询空转一次 IPC)
   if (App.Queues && curView === "detail") App.Queues().then(qs => { schedQueuesCache = qs || []; }).catch(() => {});
-  const dq = $("#dt-queue");
-  if (dq && !dq.dataset.bound) {
-    dq.dataset.bound = "1";
-    dq.addEventListener("change", async () => {
-      try { await App.SetTaskQueue(dq.dataset.dtid, dq.value); toast("已移到队列 " + dq.value); } catch (e) { toast("失败: " + e); }
-    });
-  }
+  // v0.34.0: dt-queue 的 change 监听改为 document 级事件委托 —— 旧版绑在
+  // renderList 里、对象是上一个 tick 刚创建且本 tick 就被 renderDetail 整体
+  // 替换的 select, 活 select 恒无监听, 快速改队列静默丢失 (监听移到委托层
+  // 后不受 600ms 重绘影响)。
   const sp = tasks.filter(t => t.status === "down").reduce((a, t) => a + Math.max(0, t.speed), 0);
   $("#gs-text").textContent = Math.max(0, sp).toFixed(1) + " MB/s";
   $("#global-speed").classList.toggle("live", sp > 0);
@@ -1312,7 +1345,7 @@ function renderDetail() {
   // v0.33.0: 交互守卫 —— 队列下拉 (#dt-queue) 展开中/聚焦时跳过本轮全量重建,
   // 否则 600ms 轮询把原生下拉弹层连根销毁 (选到一半消失)。焦点移开即恢复。
   if (document.activeElement && document.activeElement.id === "dt-queue") return;
-  const pct = d.size > 0 ? (d.done / d.size) * 100 : 0;
+  const pct = d.size > 0 ? Math.min(100, (d.done / d.size) * 100) : 0;
   $("#dt-name").textContent = d.name;
   $("#dt-name").title = d.name;
   // v0.28.1: 状态胶囊只报状态, 不再带速度 —— 大进度条里已有完整的一份
@@ -1344,7 +1377,7 @@ function renderDetail() {
     // 大进度条: 速度/百分比居中显示 (IDM 式), 来源行带健康度, 状态行收拢剩余/已用/平均
     const speedTxt = d.status === "down" ? ` · ${d.speed.toFixed(1)} MB/s` : "";
     const stRow = d.status === "down"
-      ? `<span>剩余 <b>${d.speed > 0 ? fmtEta((d.size - d.done) / (d.speed * MB)) : "--"}</b></span>
+      ? `<span>剩余 <b>${d.speed > 0 && d.size > d.done ? fmtEta((d.size - d.done) / (d.speed * MB)) : "--"}</b></span>
          <span>已用 <b>${d.elapsed_sec > 0 ? fmtEta(d.elapsed_sec) : "--"}</b></span>
          <span>平均 <b>${d.avg_speed > 0 ? d.avg_speed.toFixed(1) + " MB/s" : "--"}</b></span>
          <span>${d.conns} 连接</span>`
@@ -1380,7 +1413,7 @@ function renderDetail() {
         <div class="kv"><span class="k">类型</span><span>${esc(d.proto)}</span></div>
         <div class="kv"><span class="k">状态</span><span>${d.status === "down" ? "下载中 · " + d.conns + " 连接" : d.status === "queued" ? "排队中 · 第 " + (d.queue_pos || "?") + " 位" : (STATUS_LABEL[d.status] || esc(d.status))}</span></div>
         <div class="kv"><span class="k">来源数</span><span>${srcLabels.length || 1}</span></div>
-        <div class="kv"><span class="k">队列</span><span><select class="tselect" id="dt-queue" style="height:26px;font-size:11.5px" data-dtid="${d.id}">${(schedQueuesCache.length ? schedQueuesCache : [{ name: "main" }]).map(q => `<option value="${esc(q.name)}" ${(d.queue || "main") === q.name ? "selected" : ""}>${esc(q.name)}</option>`).join("")}</select></span></div>
+        <div class="kv"><span class="k">队列</span><span><select class="tselect" id="dt-queue" style="height:26px;font-size:11.5px" data-dtid="${d.id}">${(() => { const names = schedQueuesCache.map(q => q.name); const cur = d.queue || "main"; if (!names.includes(cur)) names.unshift(cur); if (!names.includes("main")) names.push("main"); return names.map(n => `<option value="${esc(n)}" ${cur === n ? "selected" : ""}>${esc(n)}</option>`).join(""); })()}</select></span></div>
         <div class="kv"><span class="k">保存位置</span><span style="user-select:text;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(d.path)}">${esc(d.path)} <button class="btn" data-act="opendir" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">打开目录</button>${d.status === "done" ? ` <button class="btn" data-act="openfile" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">打开文件</button>` : ""}</span></div>
         <div class="kv"><span class="k">创建时间</span><span>${esc(d.created)}</span></div>
         <div class="kv"><span class="k">SHA-256</span><span>${shaCell(d)}${d.status === "done" && (d.path || "").toLowerCase().endsWith(".zip") ? ` <button class="btn" data-act="zipview" data-path="${esc(d.path)}" style="padding:2px 8px;font-size:11px">ZIP 内容</button>` : ""}</span></div>
@@ -1482,7 +1515,17 @@ $("#dlg-urls").addEventListener("input", function () {
     }).catch(() => {});
   }
 });
+// v0.34.0: 创建入口在途互斥 —— 处理器首个 await 处让出后, 双击的第二次
+// click 会再走一遍 (引擎 startMulti 无同 URL 去重 → 重复建任务, 并发窗口
+// 内 resolveConflict 还可能给两个任务同一个 outPath 双写)。与 #cf-ok 的
+// confirmCtx 置空模式同款; #batch-ok / 文件库多源下载同批处理。
+let dlgOkBusy = false;
 $("#dlg-ok").addEventListener("click", async () => {
+  if (dlgOkBusy) return;
+  dlgOkBusy = true;
+  try { await dlgOkGo(); } finally { dlgOkBusy = false; }
+});
+async function dlgOkGo() {
   // 多源: 每行一个链接 → 一个任务带多个源, 分段摊给各源并发拉
   const lines = $("#dlg-urls").value.split(/\n/).map(s => s.trim()).filter(Boolean);
   if (!lines.length) { toast("请先粘贴下载链接"); return; }
@@ -1523,7 +1566,7 @@ $("#dlg-ok").addEventListener("click", async () => {
     await startFromDlg(usable, adv);
     if (dup.length) toast(`已创建 ${usable.length} 个任务 · ${dup.length} 条已在下载中已跳过`);
   } catch (err) { toast("创建失败: " + err); }
-});
+}
 
 // dlgAdvOpts: 收集新建对话框的高级区 (headers 文本 + 定时时刻), 单链接用
 function dlgAdvOpts() {
@@ -1694,15 +1737,36 @@ let batchAnchor = null;
 
 // extractURLs: 从任意文本提取 http(s) 链接 —— 段落/聊天记录/文档整段
 // 粘贴也行; 断点按常见边界字符 (引号/尖括号/中文标点/空白) 截断。
+// v0.34.0: 与引擎 ExtractURLs 语义对齐 (此前分叉: 合法 URL 含 ()/,/; 被
+// 截断、IPv6 方括号 host 提不出、无 100 上限) —— 批量粘贴与剪贴板 prefill
+// 的二道手解析不再产出坏 URL。实现镜像 extract.go: 方括号 host 先抓占位,
+// 尾部标点剥离 + 括号配平, 按文本顺序, 上限 100。
 function extractURLs(text) {
-  const re = /https?:\/\/[^\s"'<>()\[\]{}\\^`|,;]+/g;
+  const general = /https?:\/\/[^\s<>"'）】\]]+/g;
+  const bracket = /https?:\/\/\[[^\]\s]+\](?::\d+)?[^\s<>"'）】]*/g;
+  const trim = (u) => {
+    u = u.replace(/[.,;:、。，'"」』]+$/, "");
+    while (u.endsWith(")") && (u.match(/\(/g) || []).length < (u.match(/\)/g) || []).length) u = u.slice(0, -1);
+    while (u.endsWith("）") && (u.match(/（/g) || []).length < (u.match(/）/g) || []).length) u = u.slice(0, -1);
+    while (u.endsWith("]") && (u.match(/\[/g) || []).length < (u.match(/\]/g) || []).length) u = u.slice(0, -1);
+    return u;
+  };
+  const found = []; // {start, u}
+  let rest = text;
+  let m;
+  bracket.lastIndex = 0;
+  while ((m = bracket.exec(text)) !== null) {
+    found.push({ start: m.index, u: m[0] });
+    rest = rest.slice(0, m.index) + " ".repeat(m[0].length) + rest.slice(m.index + m[0].length);
+  }
+  general.lastIndex = 0;
+  while ((m = general.exec(rest)) !== null) found.push({ start: m.index, u: m[0] });
+  found.sort((a, b) => a.start - b.start);
   const out = [];
   const seen = new Set();
-  let m;
-  while ((m = re.exec(text)) !== null) {
-    let u = m[0].replace(/[。，、；：！？）》】”’]+$/, ""); // 尾部中文标点
-    if (u.endsWith(".") || u.endsWith("。")) u = u.slice(0, -1);
-    if (u.length > 8 && !seen.has(u)) { seen.add(u); out.push(u); }
+  for (const f of found) {
+    const u = trim(f.u);
+    if (u && !seen.has(u)) { seen.add(u); out.push(u); if (out.length >= 100) break; }
   }
   return out;
 }
@@ -1745,7 +1809,7 @@ function openBatch(prefill) {
   if (prefill && prefill.length) batchParse();
 }
 $("#btn-batch").addEventListener("click", () => openBatch(null));
-$("#batch-back").addEventListener("click", () => showView("dl"));
+$("#batch-back").addEventListener("click", () => { clearTimeout(batchAutoTimer); batchAutoTimer = null; showView("dl"); }); // v0.34.0: 防抖定时器不跨视图
 
 function updateBatchCount() {
   $("#batch-count").textContent = extractURLs($("#batch-urls").value).length + " 条";
@@ -1790,6 +1854,7 @@ $("#batch-reparse").addEventListener("click", () => {
   $("#batch-reparse").hidden = true;
   $("#batch-picked").hidden = true;
   $("#batch-ok").textContent = "批量下载";
+  batchProbeSeq++; // v0.34.0: 作废在飞探测 (旧版弃单后旧 worker 继续探测全部剩余链接)
   batchItems = []; batchFilter = null;
   batchSort = { key: null, dir: 1 }; batchQuery = ""; batchAnchor = null;
   const bs = $("#batch-search");
@@ -2005,7 +2070,13 @@ $("#btn-scrape-back").addEventListener("click", () => {
   $("#batch-urls").focus();
 });
 $("#zip-dlg-close").addEventListener("click", () => { $("#zip-dlg").hidden = true; });
+let batchOkBusy = false; // v0.34.0: 双击互斥 (同 #dlg-ok)
 $("#batch-ok").addEventListener("click", async () => {
+  if (batchOkBusy) return;
+  batchOkBusy = true;
+  try { await batchOkGo(); } finally { batchOkBusy = false; }
+});
+async function batchOkGo() {
   // 列表模式: 只下载勾选项; 输入模式 (未解析): 全量提交 (旧行为兜底)
   let urls;
   if (batchItems.length) {
@@ -2040,7 +2111,7 @@ $("#batch-ok").addEventListener("click", async () => {
     pollTasks();
   }).catch(err => { toast("批量导入失败: " + err); });
   await pollTasks();
-});
+}
 
 function batchURLs() {
   return $("#batch-urls").value.split(/\n/).map(s => s.trim()).filter(s => /^https?:\/\//.test(s));
@@ -2588,7 +2659,9 @@ async function pollTasks() {
     renderList();
     if (curView === "detail") renderDetail();
     // 状态跃迁 → 完成提示 (只提示"变成完成"的那一次)
+    const seenNow = new Set();
     tasks.forEach(t => {
+      seenNow.add(t.id);
       const prev = lastStatus[t.id];
       if (prev && prev !== "done" && t.status === "done") {
         toast("「" + t.name + "」下载完成");
@@ -2596,6 +2669,10 @@ async function pollTasks() {
       }
       lastStatus[t.id] = t.status;
     });
+    // v0.34.0: 修剪已删除任务的残留键 (长期高频建/删缓慢积累)
+    for (const k of Object.keys(lastStatus)) {
+      if (!seenNow.has(k)) delete lastStatus[k];
+    }
   } catch (e) {}
   for (const t of tasks) {
     if (t.status === "error" && !errorNotified.has(t.id)) {
@@ -2816,15 +2893,18 @@ async function renderHist() {
 
 document.body.addEventListener("click", (e) => {
   const cp = e.target.closest("[data-hcopy]");
-  if (cp) { navigator.clipboard?.writeText(cp.dataset.hcopy); toast("已复制 SHA-256"); return; }
+  if (cp) { copyText(cp.dataset.hcopy); return; } // v0.34.0: copyText 自带 toast 与 fallback (旧版假成功)
   const op = e.target.closest("[data-hopen]");
   if (op) { App.OpenPath(op.dataset.hopen).catch(err => toast("打开失败: " + err)); return; }
   const del = e.target.closest("[data-hdel]");
   if (del) { App.RemoveHistoryItem(del.dataset.hdel).then(() => renderHist()); return; }
   if (e.target.closest("#btn-hist-clear")) {
-    App.ClearHistory();
-    renderHist();
-    toast("历史已清空");
+    // v0.34.0: 破坏性操作确认 (家规) —— 旧版单击全清不可恢复
+    askDeleteConfirm(
+      "将清空全部下载历史记录 (磁盘文件不受影响)。",
+      () => { App.ClearHistory(); renderHist(); toast("历史已清空"); },
+      "此操作不可恢复",
+      false);
   }
 });
 

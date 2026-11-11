@@ -834,6 +834,12 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 		if start != 0 {
 			return 0, host, errRangeUnsupported
 		}
+		// v0.34.0: 200 整份没有 Content-Range, 下方的总长漂移守卫够不着
+		// —— 用 Content-Length 补上, 防 302 调度到的节点副本已变更时
+		// 拼出前半新后半旧的损坏文件 (v0.31.0 守卫的漏网分支)。
+		if expectTotal > 0 && resp.ContentLength > 0 && resp.ContentLength != expectTotal {
+			return 0, host, fmt.Errorf("%w: 文件总长漂移 期望 %d 实得 %d (源副本已变更)", errBadContentRange, expectTotal, resp.ContentLength)
+		}
 	default:
 		return 0, host, &HTTPError{Code: resp.StatusCode}
 	}

@@ -37,6 +37,7 @@ type hlsSegment struct {
 type hlsPlaylist struct {
 	Segments []hlsSegment
 	Target   float64 // 最大段时长
+	MediaSeq int64   // v0.34.0: #EXT-X-MEDIA-SEQUENCE (默认 IV 语义用)
 }
 
 var reExtINF = regexp.MustCompile(`#EXTINF:([\d.]+)`)
@@ -83,6 +84,13 @@ func parseHLS(body string, base string) (*hlsPlaylist, error) {
 			}
 		case strings.HasPrefix(line, "#EXT-X-STREAM-INF"):
 			return nil, errors.New("这是多码率主列表") // 调用方先选流
+		case strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"):
+			// v0.34.0: RFC 8216 —— 缺 IV 属性时默认 IV = 媒体序列号
+			// (MEDIA-SEQUENCE + 段下标), 不是 0-based 下标。非零
+			// MEDIA-SEQUENCE 的 AES-128 列表旧版解密出垃圾还标 done。
+			if v, perr := strconv.ParseInt(strings.TrimPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"), 10, 64); perr == nil {
+				pl.MediaSeq = v
+			}
 		case strings.HasPrefix(line, "#EXTINF:"):
 			if m := reExtINF.FindStringSubmatch(line); m != nil {
 				dur, _ = strconv.ParseFloat(m[1], 64)
@@ -94,7 +102,13 @@ func parseHLS(body string, base string) (*hlsPlaylist, error) {
 			if u == "" {
 				continue
 			}
-			pl.Segments = append(pl.Segments, hlsSegment{URL: u, KeyURI: key, IV: iv, Dur: dur})
+			seg := hlsSegment{URL: u, KeyURI: key, IV: iv, Dur: dur}
+			if seg.IV == "" && pl.MediaSeq > 0 {
+				// 默认 IV 解析期烘焙成显式值 (媒体序列号), 下游
+				// defaultIV(0-based idx) 的回退只服务 MediaSeq==0 列表。
+				seg.IV = defaultIV(pl.MediaSeq + int64(len(pl.Segments)))
+			}
+			pl.Segments = append(pl.Segments, seg)
 			pl.Target = maxF(pl.Target, dur)
 			dur = 0
 		}

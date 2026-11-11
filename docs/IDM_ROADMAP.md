@@ -40,6 +40,74 @@
 面板 `/api/files` 目前不返回 sha256 (`/api/adopt` 有返回), 等服务端在文件
 列表/详情 API 里暴露指纹后, 客户端 `task.expectSHA256` 字段一接即通。
 
+## 二·三十、v0.34.0 —— 第四轮全盘扫描: 逻辑正确性 (三路子代理, 2×P1 + 8×P2)
+
+扫描面: 下载核心 (task/http) / 状态与持久化 (engine 全家) / 前端 (app.js)。
+与前三轮不同, 本轮专攻**逻辑** (竞态交错、状态机漏洞、记账一致性、
+前后端语义偏差), 每个发现都要求给出可复现的触发序列。
+
+**P1 (数据损坏/挂死)**
+1. **HLS 任务跨重启恢复退化成普通分段任务** —— 清单无 HLS 标志, 半成品
+   恢复后续传会把 m3u8 文本当文件写进 .ts 覆盖成品 (或 1 字节垃圾掺入),
+   还以"完成"入账历史。修复: manifestEntry.HLS + rebuildHLS (launch 早期
+   重拉播放列表重建段表: 已完成段=严格前缀, 写入偏移=半成品文件大小;
+   播放列表变更 → 断点与半成品作废全量重下)。
+2. **HLS 写盘失败 → worker 无限重下同一段** —— 写入者置 errStr 退出,
+   worker 不认 errStr 继续领段, 槽位锁死、自动重试因 running=true 永不
+   触发。修复: 失败路径置 paused (对齐 runChunk), worker/写入者全退。
+
+**P2 (行为错误/竞态)**
+3. requestStart 排队落位两次写不在同一临界区 → pump 交错产生
+   queued+paused 僵尸 (永远显示排队)。置位挪进 m.mu 临界区。
+4. Pause 不清 retryAt → 暂停的失败任务被 retryLoop 复活跑流量。Pause 清。
+5. RemoveQueue/SetTaskQueue 不迁 qActive → 重建同名队列饿死。
+   运行中任务的队列账本随迁。
+6. done 与陈旧 errStr 并存 → 假 error + 空转一轮 + 历史重复入账。
+   finisher done 分支清 errStr/retryAt (done 压倒陈旧错误)。
+7. 单流任务重启恢复成"1 字节分段任务" (清单 Stream 标志在探测定型前
+   落盘不回写 + {0,0} 占位段污染求和) → 探测失败时续传产出 1 字节假完成。
+   finalizeProbing 回写清单 + 占位段识别。
+8. writeErr 落入普通失败路径: 罚源 + 同段从头重拉 (doneBytes 同偏移重复
+   累计, 进度虚超 100%)。短路 break 走任务级失败。
+9. 200 整份响应 (start==0) 无 Content-Range, v0.31.0 总长漂移守卫够不着
+   → Content-Length 补校验 (混版本副本防护的漏网分支)。
+10. 前端创建入口 (#dlg-ok/#batch-ok/文件库多源) 无在途锁, 双击重复建
+    任务 (并发窗口内 resolveConflict 可给同一 outPath 双写)。三处互斥。
+11. 前端 JS extractURLs 与引擎语义分叉: 含 (),/; 的合法 URL 被截断、
+    IPv6 提不出、无 100 上限; 剪贴板 prefill 在前端二道手被截断。
+    JS 版镜像引擎实现。
+12. dt-queue 的 change 监听绑在上一 tick 的 select 上 (每 600ms 被整体
+    替换), 快速改队列静默丢失。改 document 级事件委托 + 选项并上当前值。
+
+**P3 (顺手修)**
+13. 部分前缀不记来源账 (来源均衡失真) — 记入 ss.bytes/perNode。
+14. streamWorker 循环顶不查 paused (暂停落在重试间隔 → O_TRUNC 抹半成品)。
+15. removed 竞态路径漏 releaseChunk (卫生)。
+16. finisher resume 接力与 requestStart 抢跑竞态 → running 复检。
+17. loadManifest Conns=0 → 零 worker 僵尸 — 钳 1。
+18. SetMaxConcurrent 不触发 pump — 补。
+19. revalidateRemote 重建分段丢自适应段长 — 提取 adaptiveChunkSize 共用。
+20. HLS MEDIA-SEQUENCE: 默认 IV 应为媒体序列号 (RFC 8216), 非零
+    MEDIA-SEQUENCE 的 AES-128 列表旧版解密出垃圾 — 解析期烘焙。
+21. HLS 段抓取注册 fetchCancels (暂停即断流此前对 HLS 不生效)。
+22. finisher: recordHistory 挪到 startHashing 之前 (小文件哈希回填落空);
+    HLS 完成时 t.size 回填实收字节 (历史 Size=0)。
+23. ExtractURLs: 裸 IPv6 host 尾部 ] 被当标点剥掉 (配平修正); 方括号/
+    普通匹配按文本顺序输出 (旧版整体前置)。
+24. config.save: marshal 只持 c.mu 与 m.mu 下字段写入仍是 data race
+    (v0.30.2 只修了 save-vs-save) — engineMu 注入, marshal 同锁。
+25. 前端杂项: 批量删除先报成功后执行/吞引擎错误 → await allSettled 如实
+    报; 本地文件删除纳入确认框 (家规: 破坏性操作一律确认); 清空历史确认;
+    历史复制 SHA 用 copyText (旧版假成功); 重新粘贴作废在飞探测;
+    离开批量页清防抖定时器; lastStatus 残留键修剪; 详情 ETA size 守卫;
+    pct 钳 100; commonDir 按路径段比较 (旧版字符串前缀打开错误目录)。
+
+**审计确认无问题的面** (存档免重复排查): fetchRange 守卫全在首字节写出前;
+n==want 且 err!=nil 不可能; 段表 append 只增不减; fetchCancels 无泄漏;
+Pause→Resume 正常流不覆盖新代; 恢复记账跨重启一致; stall 看门狗/限速器
+交互; closeFile 与在途 WriteAt; 前端 selectedIds 可见集剪枝/确认框快照/
+openConfirm 探测 seq 闭环/数字格式化除零守卫。
+
 ## 二·二十九、v0.32.0 → v0.33.1 —— 遗留清单清偿: 流式改造 + 清尾 + 盲区 (v0.33.1)
 
 **v0.32.0 fetchRange 边拉边写流式改造** (遗留清单头号项, 根治 #1/#12 同根):

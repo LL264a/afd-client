@@ -1,4 +1,4 @@
-# afd-client 项目交接说明 (v0.33.1, 2026-11-12)
+# afd-client 项目交接说明 (v0.34.0, 2026-11-12)
 
 > 给新会话的完整交接: 项目是什么 / 现在什么状态 / 改代码前必读的约束 /
 > 测试防线怎么用 / 遗留清单。新会话开场把本文件喂给 AI 即可续上。
@@ -18,21 +18,21 @@ Go 引擎 (纯标准库) + 手写 JS 前端 (无框架, `frontend/dist/app.js` �
   跑 `build\installer\build-installer.ps1`)
 - 相关仓库: `E:\Work\DeepSeek\afd` (服务端, 不常动)
 
-## 二、当前状态 (v0.33.1)
+## 二、当前状态 (v0.34.0)
 
-- 运行中: 客户端含 v0.26→v0.33.1 全部修复
-- **三轮全盘扫描共修复 62+ 项 bug**, 全部清单在 `docs/IDM_ROADMAP.md`
-  二·二十二 ~ 二·二十九 节
-- **v0.32.0 流式改造**: fetchRange 边拉边写 (io.Writer 逐块), 部分进度
-  保留 (中断/暂停不再丢已拉字节), 内存峰值 128MB→8MB, 大文件自适应段
-  上限 16MB→64MB
-- **v0.33.0/1 清尾**: ServerCards 并发化 / speed_schedule 边缘 / IPv6
-  URL / dt-queue 交互守卫 / RenameLocalFile 死锁修复 (盲区测试抓出) /
-  markUnauthorized 去重 / 节奏注入变量原子化 (race 全量从"时序性炸"回到
-  exit 0) / E2E 盲区 5 条旅程
+- 运行中: 客户端含 v0.26→v0.34.0 全部修复
+- **四轮全盘扫描共修复 80+ 项 bug**, 全部清单在 `docs/IDM_ROADMAP.md`
+  二·二十二 ~ 二·三十 节
+- **v0.34.0 逻辑审计** (三路子代理, 2×P1+8×P2+13×P3): HLS 跨重启恢复
+  (此前半成品续传会被 m3u8 文本覆写) / HLS 写盘失败 worker 无限重下挂死 /
+  queued 僵尸 / Pause 复活 / qActive 错位 / writeErr 虚账 / 200 漂移守卫 /
+  前端创建入口双击互斥 / JS extractURLs 与引擎对齐 / dt-queue 事件委托等,
+  全部清单见 roadmap 二·三十
+- **真机 GUI 测试已做** (Computer Use): 剪贴板旅程/暂停续传/批量/删除
+  全链路逐字节校验通过 (测试床脚本在 E:\Work\DeepSeek\tools\gui-test\)
 - 测试防线三层 (全部绿): 契约测试 (`node frontend/guest_task_render_test.js`)
   → 引擎全量 (`go test ./engine/`, ~110-140s) → E2E 十一步旅程 + 盲区 5 条
-  (`engine/e2e_journey_test.go` + `engine/e2e_blindspots_test.go`)
+  + v320/v330/v334 回归组
 - 竞态检测器 (`go test ./engine/ -race`) 全量 exit 0
   (**本机无 C 编译器, race 需便携工具链**: gcc 在
   `E:\Work\DeepSeek\tools\w64devkit\w64devkit\bin`, 跑 race 前把该目录

@@ -4,6 +4,7 @@ package engine
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -19,6 +20,8 @@ var bracketURLPattern = regexp.MustCompile(`https?://\[[^\]\s]+\](?::\d+)?[^\s<>
 // 行尾标点 (句号/逗号/引号) 会被剥掉 —— 用户从聊天/网页里复制的链接
 // 经常带着这些尾巴; 右括号只在**不成对**时剥 (Wikipedia 类带括号的
 // 合法路径要保住)。
+// v0.34.0: 结果按文本顺序输出 (旧版方括号匹配整体前置); 裸 IPv6 host
+// 的收尾 ] 不再被当标点剥掉 (http://[::1] 旧版输出 http://[::1)。
 func ExtractURLs(text string) []string {
 	if text == "" {
 		return nil
@@ -26,13 +29,17 @@ func ExtractURLs(text string) []string {
 	seen := make(map[string]bool)
 	var out []string
 	add := func(u string) bool {
-		u = strings.TrimRight(u, ".,;:、。，'\"」』]")
+		u = strings.TrimRight(u, ".,;:、。，'\"」』")
 		// 括号配平: ( 比 ) 多时, 结尾的 ) 属于句子而不是 URL
 		for strings.HasSuffix(u, ")") && strings.Count(u, "(") < strings.Count(u, ")") {
 			u = strings.TrimSuffix(u, ")")
 		}
 		for strings.HasSuffix(u, "）") && strings.Count(u, "（") < strings.Count(u, "）") {
 			u = strings.TrimSuffix(u, "）")
+		}
+		// v0.34.0: ] 同款配平 (裸 IPv6 host 的收尾 ] 是 URL 本体)
+		for strings.HasSuffix(u, "]") && strings.Count(u, "[") < strings.Count(u, "]") {
+			u = strings.TrimSuffix(u, "]")
 		}
 		if u == "" || seen[u] {
 			return true
@@ -41,17 +48,24 @@ func ExtractURLs(text string) []string {
 		out = append(out, u)
 		return len(out) < 100
 	}
-	// 先抓 IPv6 方括号 host 链接, 抓过的地方用占位符替换 (通用模式的
-	// 截断产物不得混进来)。
+	// 先抓 IPv6 方括号 host 链接, 抓过的地方用等长空格占位 (通用模式的
+	// 截断产物不得混进来); 两组匹配按文本位置归并排序, 输出顺序 = 文本顺序。
+	type located struct {
+		start int
+		u     string
+	}
+	var found []located
 	rest := text
 	for _, loc := range bracketURLPattern.FindAllStringIndex(text, -1) {
-		if !add(text[loc[0]:loc[1]]) {
-			return out
-		}
+		found = append(found, located{loc[0], text[loc[0]:loc[1]]})
 		rest = rest[:loc[0]] + strings.Repeat(" ", loc[1]-loc[0]) + rest[loc[1]:]
 	}
-	for _, u := range urlPattern.FindAllString(rest, 200) {
-		if !add(u) {
+	for _, loc := range urlPattern.FindAllStringIndex(rest, 200) {
+		found = append(found, located{loc[0], rest[loc[0]:loc[1]]})
+	}
+	sort.Slice(found, func(i, j int) bool { return found[i].start < found[j].start })
+	for _, f := range found {
+		if !add(f.u) {
 			break
 		}
 	}

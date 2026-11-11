@@ -86,6 +86,11 @@ type Config struct {
 	DblClickAction string `json:"dblclick_action,omitempty"`
 
 	mu sync.Mutex // 串行化落盘 (见 save)
+	// engineMu v0.34.0: Manager.m.mu 的指针 (NewManager 注入) —— save 的
+	// 序列化必须在字段写入的同一把锁下, 否则与并发 setter 构成 data race
+	// (slice 头撕裂可 panic)。独立 Config (LoadConfig 迁移路径) 为 nil,
+	// 退化为仅 mu 串行。
+	engineMu *sync.Mutex
 }
 
 // ConfigPath: 配置文件路径 (%USERPROFILE%\.afd-client.json)。
@@ -187,7 +192,16 @@ func (c *Config) save() error {
 	// 配置可能被登录 / 断开 / 改设置并发写 —— 串行化 + 原子改名,
 	// 半截的配置 = 会话丢失 = 用户被登出。
 	// v0.30.2: 序列化挪进锁内 —— 旧代码锁外取快照, 两个 setter 并发时
-	// 后落盘的会覆盖先落盘的 (丢更新), 且与 m.mu 下的字段变更构成 data race。
+	// 后落盘的会覆盖先落盘的 (丢更新)。
+	// v0.34.0: 序列化再挪进 engineMu (Manager.m.mu, 字段写入的同一把锁)
+	// —— 旧版 marshal 只持 c.mu, 与并发 setter 的字段写入 (m.mu 下) 仍构成
+	// data race (Servers/Queues slice 头撕裂可 panic)。所有调用方都在释放
+	// m.mu 之后才调 save() (已逐点核验), 无自死锁; 独立 Config (LoadConfig
+	// 迁移路径) engineMu 为 nil, 退化为仅 mu 串行。
+	if c.engineMu != nil {
+		c.engineMu.Lock()
+		defer c.engineMu.Unlock()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	b, _ := json.MarshalIndent(c, "", "  ")

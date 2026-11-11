@@ -217,6 +217,10 @@ type manifestEntry struct {
 	Done bool   `json:"done,omitempty"`
 	Size int64  `json:"size,omitempty"`
 	SHA  string `json:"sha,omitempty"`
+	// v0.34.0: HLS 任务标志 —— 段表的 start/end 存的是段索引而非字节偏移,
+	// 段 URL 不落盘 (重启后重拉播放列表重建)。没有这个标志, 半成品 HLS 任务
+	// 恢复成普通分段任务, 续传会把 m3u8 文本当文件写进 .ts 覆盖成品 (P1)。
+	HLS bool `json:"hls,omitempty"`
 }
 
 // NewManager: 创建任务管理器 (加载配置 + 恢复任务清单)。
@@ -243,6 +247,7 @@ func NewManager() (*Manager, error) {
 		manifestPath: filepath.Join(filepath.Dir(ConfigPath()), "afd-client-tasks.json"),
 		historyPath:  historyFilePath(),
 	}
+	conf.engineMu = &m.mu // v0.34.0: save 序列化与字段写入同锁 (见 config.save)
 	m.cl.setSession(m.currentServer())
 	m.applyRateLimit()
 	m.loadManifest()
@@ -291,7 +296,27 @@ func (m *Manager) SetMaxConcurrent(n int) error {
 	m.mu.Lock()
 	m.conf.MaxConcurrent = n
 	m.mu.Unlock()
+	// v0.34.0: 上限调大立即 pump —— 旧版要等下一次 releaseSlot 才动,
+	// 全部暂停态下调大上限队列纹丝不动。
+	m.pump()
 	return m.conf.save()
+}
+
+// adaptiveChunkSize: 大文件自适应段长 (v0.34.0 从 finalizeProbing 提出
+// 共用) —— revalidateRemote 重建分段也要同款, 旧版回退到用户配置段长。
+func adaptiveChunkSize(size int64, conns int, userChunk int64) int64 {
+	eff := userChunk
+	if size >= 64<<20 && conns > 0 {
+		ideal := size / int64(conns)
+		const maxChunk = int64(64 << 20)
+		if ideal > maxChunk {
+			ideal = maxChunk
+		}
+		if ideal > eff {
+			eff = ideal
+		}
+	}
+	return eff
 }
 
 // SetChunkMB: 分段大小 (MB)。只影响新建任务。
@@ -905,6 +930,7 @@ func (m *Manager) saveManifest() {
 			OutDir: filepath.Dir(t.outPath), Conns: t.conns, Stream: t.stream,
 			ChunkSize: t.chunkSize, StartAt: t.startAt,
 			Queue: t.queue, ExpectSHA: t.expectSHA256,
+			HLS: len(t.hls) > 0,
 		}
 		if isDone {
 			e.Done = true
@@ -1045,6 +1071,23 @@ func (m *Manager) loadManifest() {
 				done += ch.End - ch.Start + 1
 			}
 		}
+		// v0.34.0: HLS 段表的 start/end 是段索引, 字节求和 = 段数 (无意义);
+		// 真实大小未知 (0), 由 rebuildHLS 重拉播放列表后恢复。绝不能降级
+		// 单流 —— 那会把 m3u8 文本当文件写进 .ts 覆盖半成品 (P1 审计项)。
+		if e.HLS {
+			size = 0
+		}
+		// v0.34.0: 单流占位段识别 —— 旧版清单的 Stream 标志在探测定型前
+		// 落盘 (finalizeProbing 翻转后未回写), 单流任务会带着 {0,0} 占位段
+		// 恢复成"size=1 的分段任务", 探测失败时续传产出 1 字节假完成。
+		if !e.HLS && !e.Done && len(st.Chunks) == 1 &&
+			st.Chunks[0].Start == 0 && st.Chunks[0].End == 0 && !st.Chunks[0].Done {
+			e.Stream = true
+		}
+		if e.Stream {
+			// 单流的真实大小在状态文件里 (finalizeProbing 回填过 t.size)
+			size = st.Size
+		}
 		// v0.25.3: manifest 登记的任务一律恢复, 不再因无断点蒸发 ——
 		// ① stream 任务 size 未知合法 (下载到 EOF);
 		// ② 从未出字节的分段任务 (断点文件缺失/空) → 降级单流恢复
@@ -1052,11 +1095,21 @@ func (m *Manager) loadManifest() {
 		if size == 0 {
 			size = st.Size
 		}
-		if size == 0 && !e.Stream {
+		if size == 0 && !e.Stream && !e.HLS {
 			e.Stream = true
 		}
-		t := m.newTask(id, e.Name, rel, outPath, e.Conns, m.reattachSources(e.Sources), size, engineChunks(st))
+		// v0.34.0: 外来清单的 Conns 不钳制 → 恢复后 0 worker 僵尸 (下载中
+		// 但永不推进也无报错)。createTask 有钳制, 恢复路径补上同款。
+		conns := e.Conns
+		if conns < 1 {
+			conns = 1
+		}
+		if conns > MaxConnsPerTask {
+			conns = MaxConnsPerTask
+		}
+		t := m.newTask(id, e.Name, rel, outPath, conns, m.reattachSources(e.Sources), size, engineChunks(st))
 		t.stream = e.Stream
+		t.hlsResume = e.HLS // v0.34.0: launch 早期重拉播放列表重建段表 (rebuildHLS)
 		t.chunkSize = e.ChunkSize
 		t.nameMap = e.NameMap
 		t.startAt = e.StartAt        // v0.20.0: 定时恢复
@@ -1185,6 +1238,12 @@ func (t *task) status() string {
 
 // launch: 起一轮 worker (分段模式或单流模式)。
 func (t *task) launch(m *Manager) {
+	// v0.34.0: HLS 恢复任务先重建段表 (重拉播放列表) —— 重建失败置 error
+	// 直接返回, 绝不落进普通分段/单流路径 (那会把 m3u8 文本当文件写进
+	// .ts 覆盖半成品, P1 审计项)。此刻无存活 worker, 独占访问安全。
+	if !t.rebuildHLS(m) {
+		return
+	}
 	t.mu.Lock()
 	if t.removed {
 		t.mu.Unlock()
@@ -1288,18 +1347,36 @@ func (t *task) launch(m *Manager) {
 			// 起哈希/触发"完成后关机" (记录会指向已删/删不掉的文件)。
 			t.mu.Lock()
 			removed := t.removed
+			// v0.34.0: done 压倒陈旧错误 —— 竞态残留的 errStr 不清会: 状态
+			// 显 error + retryAt 到点空转一轮 + 历史重复入账 (旧条目 SHA 空)。
+			t.errStr = ""
+			t.retryAt = time.Time{}
+			// v0.34.0: HLS 实收字节回填 (t.size 恒 0 → 历史/清单 Size=0)
+			if len(t.hls) > 0 && t.size == 0 {
+				t.size = t.hlsDone
+			}
 			t.mu.Unlock()
 			if !removed {
-				t.startHashing(m)
 				m.saveManifest()   // 任务完成 → 登记 (v0.30.0: done 也进清单)
 				m.recordHistory(t) // v0.20.0: 下载历史归档
+				// v0.34.0: 哈希起算挪到历史之后 —— 旧版 startHashing 先行,
+				// 小文件的哈希协程早于 recordHistory 跑完时回填落空 (SHA 永空)
+				t.startHashing(m)
 				m.maybeAfterDone()
 			}
 			t.finished.Store(true) // v0.25.4: 收尾完成信号 (历史/哈希可观测)
 		}
 		if resume {
-			// 暂停后马上点了继续 → 直接接上新一轮 (槽位不还)
-			t.launch(m)
+			// 暂停后马上点了继续 → 直接接上新一轮 (槽位不还)。
+			// v0.34.0: running 复检 —— requestStart 可能已在 running=false
+			// 的间隙抢先 launch (双击继续 × finisher 接力竞态), 那一轮就是
+			// "继续"; 再 launch 一次 = 两代并存, 旧代收尾覆盖新代状态。
+			t.mu.Lock()
+			running := t.running
+			t.mu.Unlock()
+			if !running {
+				t.launch(m)
+			}
 			return
 		}
 		m.releaseSlot(t)
@@ -1325,7 +1402,7 @@ func (t *task) revalidateRemote(m *Manager) {
 	if changed {
 		t.size = p.size
 		t.validator = p.validator
-		t.chunks = buildChunks(p.size, t.chunkSize)
+		t.chunks = buildChunks(p.size, adaptiveChunkSize(p.size, t.conns, t.chunkSize)) // v0.34.0: 与 finalizeProbing 同款自适应段长
 		t.doneBytes.Store(0)
 		for _, ss := range t.sources {
 			ss.size = p.size
@@ -1337,6 +1414,70 @@ func (t *task) revalidateRemote(m *Manager) {
 			humanBytes(oldSize), humanBytes(p.size))
 		t.saveState()
 	}
+}
+
+// rebuildHLS: 跨重启 HLS 恢复任务的段表重建 (launch 早期调用, 此刻无存活
+// worker, 独占访问安全)。已完成段是严格前缀 (写入者按序落盘), 接续写;
+// 播放列表已变更 → 旧偏移不再对应, 断点与半成品作废全量重下。
+// 返回 false = 重建失败, 任务已置 error (launch 直接返回, 不起 worker)。
+func (t *task) rebuildHLS(m *Manager) bool {
+	t.mu.Lock()
+	resume := t.hlsResume && len(t.hls) == 0
+	t.mu.Unlock()
+	if !resume {
+		return true
+	}
+	if len(t.sources) == 0 {
+		t.mu.Lock()
+		t.hlsResume = false
+		t.mu.Unlock()
+		return true // 无源任务交给既有失败路径
+	}
+	pl, err := m.client().fetchHLSPlaylist(t.sources[0].src.URL)
+	if err != nil {
+		t.mu.Lock()
+		t.errStr = fmt.Sprintf("HLS 播放列表拉取失败: %v (HLS 任务不按普通文件续传, 请重试或重新添加)", errText(err))
+		t.paused = true
+		t.hlsResume = true // 保留待重建标志, 下次继续再试
+		t.mu.Unlock()
+		t.saveState()
+		t.scheduleAutoRetry(m.AutoRetryMax())
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(pl.Segments) == len(t.chunks) {
+		// 播放列表未变: 接续写。写入偏移 = 半成品实际大小 (段按序追加;
+		// 崩溃窗口内多写的尾字节由重写下一段同偏移覆盖, 幂等)。
+		t.hls = pl.Segments
+		seq := 0
+		for seq < len(t.chunks) && t.chunks[seq].done {
+			seq++
+		}
+		t.hlsSeq = seq
+		t.hlsDone = 0
+		if fi, serr := os.Stat(t.outPath); serr == nil {
+			t.hlsDone = fi.Size()
+		}
+		t.doneBytes.Store(t.hlsDone)
+		t.logf("HLS 断点恢复: %d/%d 段已在盘, 从 %s 处续写", seq, len(t.chunks), humanBytes(t.hlsDone))
+	} else {
+		// 播放列表已变 (VOD 静态不应发生; 变了 = 旧段表整体作废) ——
+		// 清半成品与断点, 全量重下 (偏移不对应, 续写必坏)。
+		old := len(t.chunks)
+		t.hls = pl.Segments
+		t.chunks = buildHLSChunks(len(pl.Segments))
+		t.hlsSeq = 0
+		t.hlsDone = 0
+		t.hlsBuf = nil
+		t.doneBytes.Store(0)
+		_ = os.Remove(t.outPath)
+		_ = os.Remove(t.outPath + stateSuffix)
+		t.stateGone = true
+		t.logf("HLS 播放列表已变更 (%d → %d 段), 断点作废重下", old, len(pl.Segments))
+	}
+	t.hlsResume = false
+	return true
 }
 
 // runWorker: 统一入口 (留作扩展点)。
@@ -1628,11 +1769,15 @@ func (m *Manager) requestStart(t *task) {
 		if !found {
 			m.pending = append(m.pending, t.id)
 		}
-		m.mu.Unlock()
+		// v0.34.0: queued/paused 置位与入队必须在同一临界区 —— 旧版解锁后
+		// 再拿 t.mu 写, pump 可在间隙出队+launch (running=true), 两个标志
+		// 随后落在运行中的任务上 → worker 全退 → queued+paused 且不在
+		// pending 的僵尸态 (永远显示排队, 只有手动继续能救)。
 		t.mu.Lock()
 		t.queued = true
 		t.paused = true
 		t.mu.Unlock()
+		m.mu.Unlock()
 		return
 	}
 	t.launch(m)
@@ -1973,19 +2118,8 @@ func (m *Manager) finalizeProbing(t *task, sources []Source, relPath string) {
 		// v0.32.0: 上限 16MB → 64MB —— fetchRange 边拉边写后段不再整段
 		// 缓冲 (内存峰值 8×1MB), 大段只剩"请求固定开销占比"一个约束,
 		// 64MB 段开销占比趋零; 中断时已拉字节切成完成前缀保留, 大段不再
-		// 有"超时全损"风险。
-		eff := t.chunkSize
-		if size >= 64<<20 && t.conns > 0 {
-			ideal := size / int64(t.conns)
-			const maxChunk = int64(64 << 20)
-			if ideal > maxChunk {
-				ideal = maxChunk
-			}
-			if ideal > eff {
-				eff = ideal
-			}
-		}
-		t.chunks = buildChunks(size, eff)
+		// 有"超时全损"风险。v0.34.0: 计算提取为 adaptiveChunkSize 共用。
+		t.chunks = buildChunks(size, adaptiveChunkSize(size, t.conns, t.chunkSize))
 	}
 	// v0.25.5: 按探测结论重建源列表 (剔除大小不一致/不支持 Range 的源) ——
 	// 旧版在 createTask 前就过滤, 任务先行后必须在这里补上, 否则不一致的
@@ -2015,6 +2149,9 @@ func (m *Manager) finalizeProbing(t *task, sources []Source, relPath string) {
 	}
 	t.logf("探测完成: %s, %d 个可用源, %s", humanBytes(size), len(finalSources),
 		map[bool]string{true: "单流模式", false: "分段模式"}[stream])
+	// v0.34.0: 探测定型结果回写清单 —— 旧版 Stream/Conns/ChunkSize 停在
+	// 创建时的值, 单流任务重启被当成"1 字节分段任务"恢复 (审计 P2)。
+	m.saveManifest()
 	m.finishProbingAndStart(t)
 }
 
@@ -2321,6 +2458,9 @@ func (m *Manager) Pause(id string) {
 	t.paused = true
 	t.queued = false
 	t.resumeReq = false
+	// v0.34.0: 用户暂停压倒自动重试 —— 旧版不清 retryAt, 失败任务按暂停后
+	// 仍会被 retryLoop 到点拉起继续跑流量 (PauseAll 也拦不住 error 态)。
+	t.retryAt = time.Time{}
 	if t.hlsCond != nil {
 		t.hlsCond.Broadcast() // v0.25.4: 唤醒按序写入者退出 (否则挂着等下一段)
 	}
@@ -2791,6 +2931,15 @@ func (m *Manager) RemoveQueue(name string) error {
 		t.mu.Lock()
 		if t.queue == name {
 			t.queue = "main"
+			// v0.34.0: 运行中任务的队列并发账本随迁 (releaseSlot 按当前
+			// 队列名扣) —— 旧版不动 qActive, 计数永久错位: 重建同名队列
+			// 会被残留计数饿死 (永排不上)。
+			if t.running {
+				if m.qActive[name] > 0 {
+					m.qActive[name]--
+				}
+				m.qActive["main"]++
+			}
 		}
 		t.mu.Unlock()
 	}
@@ -2823,8 +2972,17 @@ func (m *Manager) SetTaskQueue(id, queue string) error {
 		return errors.New("任务不存在")
 	}
 	t.mu.Lock()
+	running := t.running
+	old := t.queue
 	t.queue = queue
 	t.mu.Unlock()
+	// v0.34.0: 运行中任务的队列并发账本随迁 (同 RemoveQueue)
+	if running && old != queue {
+		if m.qActive[old] > 0 {
+			m.qActive[old]--
+		}
+		m.qActive[queue]++
+	}
 	m.mu.Unlock()
 	m.saveManifest()
 	m.pump() // 排队中的任务立即按新队列重排
