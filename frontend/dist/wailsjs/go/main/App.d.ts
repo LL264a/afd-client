@@ -134,7 +134,7 @@ export function SetSiteAuth(arg1:string,arg2:string):Promise<void>;
 
 export function SetSpeedLimitMBps(arg1:number):Promise<void>;
 
-export function SetSpeedSchedule(arg1:string):Promise<void>;
+export function SetSpeedSchedule(arg1:string):Promise<number>;
 
 export function SetTaskNodeBlocked(arg1:string,arg2:string,arg3:boolean):Promise<void>;
 
