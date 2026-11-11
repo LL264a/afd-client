@@ -229,8 +229,8 @@ interrupted:
 	// 状态文件可能比实时进度少一个分段 (分段标记完成 → 落盘之间的固有窗口),
 	// 但不能少更多 (那说明落盘的是旧快照)。
 	chunkSize := int64(1 << 20)
-	if len(restored.Chunks) > 0 {
-		chunkSize = restored.Chunks[0].End - restored.Chunks[0].Start + 1
+	if dv := m2.TaskDetail(id); len(dv.Chunks) > 0 { // v0.35.0: 段表经 TaskDetail 取 (States 已拆出)
+		chunkSize = dv.Chunks[0].End - dv.Chunks[0].Start + 1
 	}
 	if restored.Done <= 0 || restored.Done > int64(partial) {
 		t.Fatalf("恢复出的进度 = %d, 期望在 (0, %d] 之间", restored.Done, partial)

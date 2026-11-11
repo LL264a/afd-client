@@ -181,30 +181,50 @@ func ftpSize(ftpURL string) (int64, error) {
 	return strconv.ParseInt(strings.TrimSpace(msg), 10, 64)
 }
 
-// ftpFetchRange: RETR + REST 偏移, 读 [start, end] 字节 (FTP 服务端
-// 通常不截断到 end —— 读到 start+want 即停)。
-func ftpFetchRange(ftpURL string, start, want int64) ([]byte, error) {
+// ftpFetchRangeStream: RETR + REST 偏移, 流式读 [start, start+want) 经 w
+// 交付 (v0.35.0 边拉边写 —— 旧版整段缓冲, 中断/暂停丢掉全部已拉字节,
+// 与 v0.32.0 HTTP 流式改造不同根不同义)。返回已交付字节数 (中断时 > 0 =
+// 部分进度, 调用方切成完成前缀); 短读包 errShortRead 保持与 HTTP 同分类。
+func ftpFetchRangeStream(ftpURL string, start, want int64, w io.Writer) (int64, error) {
 	s, err := ftpDialLogin(ftpURL)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer ftpClose(s)
 	if start > 0 {
 		if code, _, err := s.send("REST %d", start); err != nil || code != 350 {
-			return nil, fmt.Errorf("REST (code=%d err=%v)", code, err)
+			return 0, fmt.Errorf("REST (code=%d err=%v)", code, err)
 		}
 	}
 	dconn, err := ftpOpenData(s, fmt.Sprintf("RETR %s", ftpPathOf(ftpURL)))
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer dconn.Close()
-	buf := make([]byte, want)
-	n, err := io.ReadFull(dconn, buf)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-		return nil, err
+	buf := make([]byte, 1<<20)
+	var delivered int64
+	for delivered < want {
+		n, rerr := dconn.Read(buf)
+		if n > 0 {
+			if int64(n) > want-delivered {
+				n = int(want - delivered)
+			}
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return delivered, werr
+			}
+			delivered += int64(n)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return delivered, rerr
+		}
 	}
-	return buf[:n], nil
+	if delivered < want {
+		return delivered, fmt.Errorf("%w: 短读 %d/%d", errShortRead, delivered, want)
+	}
+	return delivered, nil
 }
 
 // ftpStream: RETR 全量流 (单流模式用)。

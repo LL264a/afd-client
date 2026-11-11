@@ -211,8 +211,8 @@ func TestV070_AdaptiveSplit_CompletesOnSlowLink(t *testing.T) {
 		t.Fatal("拆段下载的内容与源不一致")
 	}
 	// 拆过段 → 分段数应多于最初的 2 段
-	if len(st.Chunks) <= 2 {
-		t.Fatalf("分段数 = %d, 期望 > 2 (应发生自适应拆分)", len(st.Chunks))
+	if len(taskChunks(m, id)) <= 2 {
+		t.Fatalf("分段数 = %d, 期望 > 2 (应发生自适应拆分)", len(taskChunks(m, id)))
 	}
 }
 

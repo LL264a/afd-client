@@ -705,8 +705,8 @@ func TestV080_AdaptiveAvoidanceProbesCheaply(t *testing.T) {
 	if slowProbes.Load() == 0 {
 		t.Fatal("慢节点没收到任何旁路探测 —— 恢复发现机制失效")
 	}
-	if len(st.Chunks) != 4 {
-		t.Fatalf("分段数 %d ≠ 初始 4 —— 发生了拆段级联 (慢节点超时误触发全局拆段)", len(st.Chunks))
+	if len(taskChunks(m, id)) != 4 {
+		t.Fatalf("分段数 %d ≠ 初始 4 —— 发生了拆段级联 (慢节点超时误触发全局拆段)", len(taskChunks(m, id)))
 	}
 	if elapsed > 20*time.Second {
 		t.Fatalf("耗时 %v —— 探测段还在阻塞主管道", elapsed)

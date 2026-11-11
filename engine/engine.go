@@ -85,7 +85,6 @@ type TaskView struct {
 	PerNode    []NodeStatView     `json:"per_node"`
 	Sources    []string           `json:"sources,omitempty"` // 任务的源列表 (Label)
 	Health     []SourceHealthView `json:"health,omitempty"`  // 各源健康度
-	Chunks     []ChunkView        `json:"chunks"`
 	SHA256     string             `json:"sha256,omitempty"`      // 完成后的文件指纹 (后台计算)
 	Hashing    bool               `json:"hashing,omitempty"`     // 指纹还在算
 	Verify     string             `json:"verify,omitempty"`      // ok | mismatch (有预期指纹时才有)
@@ -101,8 +100,32 @@ type TaskView struct {
 	StartAt string `json:"start_at,omitempty"`
 	// Queue v0.23.0: 所在队列 (main 省略)
 	Queue string `json:"queue,omitempty"`
-	// Logs v0.25.0: 任务事件时间线 (详情页日志页签)
-	Logs []string `json:"logs,omitempty"`
+}
+
+// TaskDetailView: 详情页专属重数据 (日志时间线/分段表) —— v0.35.0 从
+// States 拆出: 600ms 轮询不再为每个任务拷全段表 + ≤200 行日志 (任务多时
+// 纯属 GC 燃料), 详情页打开时按需拉取一次, 轮询期间跟随刷新。
+type TaskDetailView struct {
+	ID     string      `json:"id"`
+	Logs   []string    `json:"logs"`
+	Chunks []ChunkView `json:"chunks"`
+}
+
+// TaskDetail: 单任务的详情重数据 (id 不存在返回空壳)。
+func (m *Manager) TaskDetail(id string) TaskDetailView {
+	out := TaskDetailView{ID: id}
+	t := m.task(id)
+	if t == nil {
+		return out
+	}
+	out.Logs = t.Logs()
+	t.mu.Lock()
+	out.Chunks = make([]ChunkView, len(t.chunks))
+	for i, ch := range t.chunks {
+		out.Chunks[i] = ChunkView{Start: ch.start, End: ch.end, Done: ch.done, By: ch.by}
+	}
+	t.mu.Unlock()
+	return out
 }
 
 // SessionView: 会话状态 (UI 门控数据源)。
@@ -2706,10 +2729,9 @@ func (m *Manager) States() []TaskView {
 		if !t.startAt.IsZero() {
 			startAtStr = t.startAt.Format("01-02 15:04")
 		}
-		chunks := make([]ChunkView, len(t.chunks))
-		for i, ch := range t.chunks {
-			chunks[i] = ChunkView{Start: ch.start, End: ch.end, Done: ch.done, By: ch.by}
-		}
+		// v0.35.0: 分段表不再进 States —— 只在详情页用, 由 TaskDetail 按
+		// 需拉取 (旧版每 600ms 为每个任务拷全段表 + ≤200 行日志, 任务多时
+		// 纯属 GC 燃料)。
 		t.mu.Unlock()
 
 		t.statMu.Lock()
@@ -2744,12 +2766,11 @@ func (m *Manager) States() []TaskView {
 			ID: t.id, Name: t.name, Proto: proto, Source: src, Path: outPath,
 			Created: created.Format("01-02 15:04"), Status: st, Error: errStr,
 			Size: tsize, Done: done, Speed: speed, Conns: conns,
-			PerNode: per, Chunks: chunks, Sources: srcList, Health: health,
+			PerNode: per, Sources: srcList, Health: health,
 			SHA256: shaHex, Hashing: hashing, Verify: verify, SourceURLs: srcURLs,
 			ElapsedSec: elapsedSec, AvgSpeed: avgSpeed, QueuePos: qpos,
 			RetryIn: t.retryInSec(),
 			StartAt: startAtStr,
-			Logs:    t.Logs(),
 			Queue:   t.queueName(),
 		})
 	}
@@ -3104,6 +3125,32 @@ func (m *Manager) ExportTasksTo(path string) error {
 	return os.WriteFile(path, raw, 0o644)
 }
 
+// outDirAllowed: 导入清单的 OutDir 是否允许 (必须落在下载目录内)。
+// 空 = 用当前下载目录 (允许); 相对路径按下载根解析 (不会越界); 绝对路径
+// 必须在下载根之内。任务自己选的保存位置可以在下载根之外, 但那是本客户端
+// 自己写的清单 —— 校验只针对**外部导入**这一入口。
+func (m *Manager) outDirAllowed(outDir string) bool {
+	outDir = strings.TrimSpace(outDir)
+	if outDir == "" {
+		return true
+	}
+	if !filepath.IsAbs(outDir) {
+		return true
+	}
+	dlRoot, err := filepath.Abs(m.DownloadDir())
+	if err != nil {
+		return false
+	}
+	abs, err := filepath.Abs(outDir)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(abs, dlRoot) {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(abs), strings.ToLower(dlRoot)+string(filepath.Separator))
+}
+
 // ImportTasksFrom: 从文件导入任务清单 (合并; 同 ID 跳过)。返回导入条数。
 // 导入的任务经 loadManifest 恢复为暂停态, 用户手动继续。
 func (m *Manager) ImportTasksFrom(path string) (int, error) {
@@ -3118,6 +3165,13 @@ func (m *Manager) ImportTasksFrom(path string) (int, error) {
 	n := 0
 	for _, e := range entries {
 		if e.ID == "" || len(e.Sources) == 0 {
+			continue
+		}
+		// v0.35.0: 导入是**外部数据入口** —— OutDir 必须落在下载目录内
+		// (旧版只挡 rel, 清单里的绝对 OutDir 照单全收, 恢复后的任务往
+		// 下载目录外写文件)。合法恢复路径不受影响: 任务自己选过保存位置
+		// 时 OutDir 可以在下载根外, 但那是本客户端自己写的清单。
+		if !m.outDirAllowed(e.OutDir) {
 			continue
 		}
 		m.manifestMu.Lock()

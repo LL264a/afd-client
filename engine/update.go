@@ -75,6 +75,12 @@ func CheckUpdate() (*UpdateInfo, error) {
 
 // versionLess: a < b (语义化逐段比较; v 前缀剥离, 缺段补 0, 非数字段按 0)。
 func versionLess(a, b string) bool {
+	// v0.35.0: dev/未知版本号一律不比 —— parseVer 遇非数字段得 0,
+	// "dev" 解析成 [0,0,0], 任何正式版都比它大 → 开发构建点「检查更新」
+	// 永远报"有新版"。
+	if !isReleaseVersion(a) || !isReleaseVersion(b) {
+		return false
+	}
 	pa, pb := parseVer(a), parseVer(b)
 	for i := 0; i < 3; i++ {
 		if pa[i] != pb[i] {
@@ -82,6 +88,26 @@ func versionLess(a, b string) bool {
 		}
 	}
 	return false
+}
+
+// isReleaseVersion: 版本号是否形如 v1.2.3 (各段纯数字)。
+func isReleaseVersion(v string) bool {
+	v = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(v), "v"), "V")
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, seg := range parts {
+		if seg == "" {
+			return false
+		}
+		for _, r := range seg {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func parseVer(v string) [3]int {

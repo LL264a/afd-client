@@ -1,4 +1,4 @@
-# afd-client 项目交接说明 (v0.34.0, 2026-11-12)
+# afd-client 项目交接说明 (v0.35.0, 2026-11-12)
 
 > 给新会话的完整交接: 项目是什么 / 现在什么状态 / 改代码前必读的约束 /
 > 测试防线怎么用 / 遗留清单。新会话开场把本文件喂给 AI 即可续上。
@@ -18,21 +18,25 @@ Go 引擎 (纯标准库) + 手写 JS 前端 (无框架, `frontend/dist/app.js` �
   跑 `build\installer\build-installer.ps1`)
 - 相关仓库: `E:\Work\DeepSeek\afd` (服务端, 不常动)
 
-## 二、当前状态 (v0.34.0)
+## 二、当前状态 (v0.35.0)
 
-- 运行中: 客户端含 v0.26→v0.34.0 全部修复
-- **四轮全盘扫描共修复 80+ 项 bug**, 全部清单在 `docs/IDM_ROADMAP.md`
-  二·二十二 ~ 二·三十 节
+- 运行中: 客户端含 v0.26→v0.35.0 全部修复
+- **四轮全盘扫描共修复 90+ 项 bug**, 全部清单在 `docs/IDM_ROADMAP.md`
+  二·二十二 ~ 二·三十一 节
 - **v0.34.0 逻辑审计** (三路子代理, 2×P1+8×P2+13×P3): HLS 跨重启恢复
   (此前半成品续传会被 m3u8 文本覆写) / HLS 写盘失败 worker 无限重下挂死 /
   queued 僵尸 / Pause 复活 / qActive 错位 / writeErr 虚账 / 200 漂移守卫 /
   前端创建入口双击互斥 / JS extractURLs 与引擎对齐 / dt-queue 事件委托等,
   全部清单见 roadmap 二·三十
+- **v0.34.1 剪贴板弹框三重去重** (用户实机撞上"点了下载对话框又弹回来")
+- **v0.35.0 收尾批**: FTP 流式化 (流式不变量覆盖全部协议) / States 减负
+  (日志+段表拆 TaskDetail 按需拉) / Esc 显式对话框栈 / 206 缺 Content-Range
+  严守 / versionLess dev / 导入 OutDir 钳制 / 设置页绑定解耦
 - **真机 GUI 测试已做** (Computer Use): 剪贴板旅程/暂停续传/批量/删除
   全链路逐字节校验通过 (测试床脚本在 E:\Work\DeepSeek\tools\gui-test\)
 - 测试防线三层 (全部绿): 契约测试 (`node frontend/guest_task_render_test.js`)
   → 引擎全量 (`go test ./engine/`, ~110-140s) → E2E 十一步旅程 + 盲区 5 条
-  + v320/v330/v334 回归组
+  + v320/v330/v334/v350 回归组
 - 竞态检测器 (`go test ./engine/ -race`) 全量 exit 0
   (**本机无 C 编译器, race 需便携工具链**: gcc 在
   `E:\Work\DeepSeek\tools\w64devkit\w64devkit\bin`, 跑 race 前把该目录
@@ -109,51 +113,29 @@ wails build                                     # 出包 (必须 wails build!)
 - 回归测试分组: v260/v304_test.go 按版本号前缀
 - **新增修复必须补回归断言** — 本会话 62+ 项修复每个都有对应断言
 
-## 五、遗留清单 (v0.33.1 清偿后剩余)
+## 五、遗留清单 (v0.35.0 清偿后剩余)
 
-### 已清偿 (v0.32.0→v0.33.1, 详情见 IDM_ROADMAP 二·二十九)
+### 已清偿 (v0.32.0 → v0.35.0, 详情见 IDM_ROADMAP 二·二十九~三十一)
 
-流式改造 (#1/#12) / ServerCards 并发 (#4) / speed_schedule 边缘 (#9) /
-方括号 URL (#10) / srcSpeedOf 死代码 (#11) / 批量截断提示 (#6) /
-dt-queue 交互守卫 (#8 局部) / E2E 盲区 5 条全部落地;
+流式改造 (#1/#12, 含 v0.35.0 的 FTP 最后一截) / ServerCards 并发 (#4) /
+speed_schedule 边缘 (#9) / 方括号 URL (#10) / 死代码 (#11) / 批量截断提示
+(#6) / dt-queue 交互守卫 (#8) / E2E 盲区 5 条 / States 减负 (#5) / Esc
+对话框栈 (#7) / 206 严守 / versionLess dev / 导入 OutDir 钳制 / 设置页绑定
+解耦 / 剪贴板弹框三重去重 (v0.34.1) / 逻辑审计 2×P1+8×P2 (v0.34.0);
 FTP 数据连接 deadline (#2) 确认 v0.25.4 已修, 注销。
 
-### 仍开放 (按价值排序)
+### 仍开放 (全部需外部条件或有意为之)
 
-1. **FTP 抓取流式化** — fetchRange 的 FTP 分支仍整段缓冲 (v0.32.0 的
-   同根尾巴); HTTP 主路径已流式。
-2. States() 每 600ms 全量深拷贝 (含 ≤200 行日志; 应按需拉取)。
-3. Esc 覆盖了全部对话框但 z-index 叠层顺序仍是 DOM 序 (del-dlg 恒在
-   confirm-dlg 之上; 应维护显式对话框栈 — dt-queue 只做了聚焦守卫)。
-4. update 无签名校验 (有 Content-Length 比对; 进阶: release 附 SHA256,
-   需服务端发布流程配合)。
-5. FTP 全程明文 + 凭据随清单落盘 (协议固有, v0.33.0 已在 ftp.go 头部
-   备案: stripCredentials 只剥 afd cookie/token, FTP 凭据在 URL 内,
-   剥掉则无法续传重登; 仅建议内网使用)。
-6. **FTP/SFTP/BT/磁力 = 规划中未实现** (v0.33.2 备案): UI 设置页有
-   "规划中"徽标, 新建框输入即提示"暂不支持"并拒提交; FTP 客户端引擎
-   已有 (v0.24.0, Source kind="ftp") 但前端无入口。
-7. **HLS 直播流显式拒绝** (v0.33.2 备案): hls.go 对无 #EXT-X-ENDLIST 的
-   live 播放列表报错拒绝 (下载只会得到截断片段) — 有意行为, 非缺口。
-
-### v0.33.2 全盘功能完整性扫描结论 (双路子代理 + 引擎/前端对账)
-
-- 引擎: 无 TODO/FIXME 桩; config 17 字段全部有消费点; wailsjs 绑定与
-  app.go 完全一致, 前端调用零断链。
-- 前端: 无死按钮 (委托式 listener 台账对账), 无死函数; 清掉 1 个永不
-  显示的 hdr-dispatch 徽章 + 4 个死 SVG 符号 + 1 个孤儿 data-status。
-- 修复 2 个真缺口: ①批量/多行路径 m3u8 不路由 HLS 引擎 (当普通文件
-  下载) → StartURLAs 补路由 + 回归; ②导入任务时损坏 manifest 被静默
-  清空 → 报错取消 + 回归。
-- 死绑定面 (前端零调用但保留, 属迭代残留非缺口): App.StartHLS/
-  StartURL/StartURLAs/StartTask/ListFiles/Logout/ProxyURL/ConflictPolicy
-  getter, Client.PanelGet。
+1. update 无签名校验 (需服务端发布流程配 SHA256)。
+2. FTP 全程明文 + 凭据随清单落盘 (协议固有, ftp.go 头部已备案; 仅内网)。
+3. HLS 直播流显式拒绝 (有意为之, hls.go 已备案)。
 
 ### 想法 (用户未确认)
 
 - 通配符批量生成 (IDM 地址页: file(*).zip + 1~100 → 100 条链接) — 用户
   之前选过"暂不加"
-- BT/磁力 (UI 已有占位徽章)
+- BT/磁力 (UI 已有占位徽章; 服务端有 anacrolix 参考实现)
+- 浏览器接管 / 站点抓取增强 (roadmap P3)
 
 ## 六、关键文件地图
 

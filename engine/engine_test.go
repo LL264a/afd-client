@@ -708,3 +708,6 @@ func TestBuildMultiSourceTask_MergesSameFileAcrossServers(t *testing.T) {
 		t.Fatalf("BuildMultiSourceTask: %v", err)
 	}
 }
+
+// taskChunks: 测试用 —— 段表经 TaskDetail 取 (v0.35.0 拆出 States)。
+func taskChunks(m *Manager, id string) []ChunkView { return m.TaskDetail(id).Chunks }

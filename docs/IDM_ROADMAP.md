@@ -40,6 +40,44 @@
 面板 `/api/files` 目前不返回 sha256 (`/api/adopt` 有返回), 等服务端在文件
 列表/详情 API 里暴露指纹后, 客户端 `task.expectSHA256` 字段一接即通。
 
+## 二·三十一、v0.35.0 —— 收尾批: 遗留清单清偿 (FTP 流式 / States 减负 / Esc 栈 / 快修)
+
+遗留清单最后的可做项一次性清掉, 除协议固有 (FTP 明文/HLS live) 与需服务端
+配合 (update 签名) 外全部清偿。
+
+**C. FTP 抓取流式化** (v0.32.0 流式改造的最后一截)
+- ftpFetchRange (整段缓冲) → ftpFetchRangeStream: 1MB 循环逐块经写入器交付,
+  中断时已交付字节计入 delivered, runChunk 切完成前缀 —— FTP 部分进度不再
+  丢失, 与 HTTP 路径同不变量。短读归 errShortRead (与 HTTP 同分类)。
+- 新增假 FTP 服务器 (RFC 959 子集: USER/PASS/TYPE/PASV/REST/RETR/SIZE) 作
+  回归基建: 中断保留 + 完整读取两条。
+
+**D. States 减负** (600ms 轮询只带轻字段)
+- TaskView 去掉 Chunks 与 Logs (每任务 ≤200 行日志 + 全段表, 任务多时纯属
+  GC 燃料) → 新增 TaskDetail 绑定按需拉取; 前端 detailExtra 缓存 + 打开
+  详情拉一次 + 轮询期间跟随刷新。
+- 契约测试同步 (分段网格断言改经 detailExtra 注入)。
+
+**E. Esc 显式对话框栈**
+- MutationObserver 监听 .overlay 的 hidden 变化维护打开顺序; Esc 关**最后
+  打开**的框 (旧版按 DOM 序猜: del-dlg 恒排在 confirm-dlg 之后, 两个框
+  叠着时 Esc 先关错的那个)。关闭时清对应上下文 (confirmCtx/delCb) ——
+  旧版只在各自的取消按钮里清, Esc 关闭漏清 → 下次打开是死框。
+
+**F. 快修一把**
+- 206 缺 Content-Range → 拒绝 (RFC 7233 强制; 缺了就无法证明响应是请求的
+  那一段, 按偏移写 = 错位损坏)。旧版只在"带了但不对"时拦。
+- versionLess: dev/未知版本号不比 (旧版 "dev" 解析成 [0,0,0], 开发构建点
+  「检查更新」永远报"有新版")。
+- 导入清单 OutDir 越界跳过 (旧版只挡 rel, 清单里的绝对 OutDir 照单全收,
+  恢复后往下载目录外写文件)。
+- 设置页交互绑定独立于 Settings() IPC (旧版一次 IPC 失败 → 代理/站点认证/
+  导入导出/检查更新全部永久无响应且无提示)。
+- 站点抓取重新打开时清空上次的地址与状态 (旧版残留)。
+
+回归 v350_test.go 6 条: FTP 部分进度保留 / FTP 完整读取 / TaskDetail 承载
++ States 减负 / 206 缺 Content-Range / versionLess dev / OutDir 越界。
+
 ## 二·三十、v0.34.0 —— 第四轮全盘扫描: 逻辑正确性 (三路子代理, 2×P1 + 8×P2)
 
 扫描面: 下载核心 (task/http) / 状态与持久化 (engine 全家) / 前端 (app.js)。

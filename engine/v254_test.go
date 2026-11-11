@@ -343,9 +343,10 @@ func TestV254_ResumeValidationResetsOnServerChange(t *testing.T) {
 		// 旧版此处拼出 [旧段+新段] 的损坏文件
 		t.Fatalf("续传拼出损坏文件 (期望新内容 sha)")
 	}
-	logged := strings.Join(st.Logs, "\n")
+	logsView := m.TaskDetail(st.ID) // v0.35.0: Logs 拆出 States, 经 TaskDetail 取
+	logged := strings.Join(logsView.Logs, "\n")
 	if !strings.Contains(logged, "断点已重置") {
-		t.Fatalf("日志应有重置记录: %v", st.Logs)
+		t.Fatalf("日志应有重置记录: %v", logsView.Logs)
 	}
 }
 
@@ -417,7 +418,7 @@ func TestV254_StreamUnknownSizePauseWorks(t *testing.T) {
 	m.Resume(id)
 	st := waitTask(t, m, id, 30*time.Second)
 	if st.Status != "done" {
-		t.Fatalf("状态=%q err=%q logs=%v", st.Status, st.Error, st.Logs)
+		t.Fatalf("状态=%q err=%q logs=%v", st.Status, st.Error, m.TaskDetail(st.ID).Logs)
 	}
 	if got := shaOf(fileBytes(t, st.Path)); got != shaOf(payload) {
 		t.Fatal("续传后文件内容不符")

@@ -100,6 +100,7 @@ const App = {
   StartMultiTask: async () => "u1",
   BuildMultiSourceTask: async () => "u1",
   TaskStates: async () => [],
+  TaskDetail: async (id) => { const t = (global.__tasks || []).find(x => x.id === id) || {}; return { id, logs: t.logs || [], chunks: t.chunks || [] }; },
   PauseTask() {}, ResumeTask() {}, RemoveTask() {},
   Disconnect: async () => {},
   ChooseDir: async () => "",
@@ -120,7 +121,7 @@ setTimeout(() => {
   // 注入一个游客直链任务 + 一个集群任务, 然后直接调用内部渲染
   const appjs2 = appjs.replace(
     /\(async function init\(\) \{[\s\S]*?\)\(\);/,
-    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibLocalFiles = (f) => { libLocalFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; global.__cycleLibSort = cycleLibSort; global.__getLibSort = () => libSort; global.__setLibHist = (m) => { libHist = m; }; global.__setLibInlineBtns = (v) => { libInlineBtns = v; }; global.__setDblClickAct = (v) => { dblClickAct = v; }; global.__libHistKey = libHistKey; global.__srcStatsOf = srcStatsOf; })();"
+    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; global.__tasks = t; }; global.__setDetailExtra = (v) => { detailExtra = v; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibLocalFiles = (f) => { libLocalFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; global.__cycleLibSort = cycleLibSort; global.__getLibSort = () => libSort; global.__setLibHist = (m) => { libHist = m; }; global.__setLibInlineBtns = (v) => { libInlineBtns = v; }; global.__setDblClickAct = (v) => { dblClickAct = v; }; global.__libHistKey = libHistKey; global.__srcStatsOf = srcStatsOf; })();"
   );
   new Function(appjs2)();
 
@@ -231,6 +232,7 @@ setTimeout(() => {
   for (let i = 0; i < 3000; i++) manyChunks.chunks.push({ start: i * 1024, end: i * 1024 + 1023, done: i < 100, by: "" });
   global.__setTasks([manyChunks]);
   global.__openDetail("t3");
+  global.__setDetailExtra({ id: "t3", logs: [], chunks: manyChunks.chunks }); // v0.35.0: openDetail 会重置, 种子须在其后
   global.__setTab("blocks");
   global.__renderDetail();
   const bl = el("dt-blocks")._html;

@@ -1207,18 +1207,59 @@ function updateDlBatchUI() {
 
 function hideCtxMenu() { const m = $("#ctx-menu"); if (m) m.hidden = true; }
 document.addEventListener("click", (e) => { if (!e.target.closest("#ctx-menu")) hideCtxMenu(); });
+// v0.35.0: 对话框栈 —— Esc 关**最后打开**的那个 (显式栈, 不再按 DOM 序
+// 猜: del-dlg 在 DOM 里恒排在 confirm-dlg 之后, 旧版两个框叠着时 Esc 先关
+// 错的那个)。栈由 MutationObserver 维护 (监听 .overlay 的 hidden 属性)。
+const DLG_IDS = ["confirm-dlg", "del-dlg", "new-dlg", "prop-dlg", "sched-dlg", "zip-dlg", "close-dlg"];
+// 每个对话框关闭时要清的上下文 (旧版只在各自的取消按钮里清, Esc 关闭漏清 →
+// 下次打开是死框)。
+const DLG_CLEANUP = {
+  "confirm-dlg": () => { confirmCtx = null; },
+  "del-dlg": () => { delCb = null; },
+};
+let dlgStack = [];
+function syncDlgStack() {
+  const open = [];
+  for (const id of DLG_IDS) {
+    const d = document.getElementById(id);
+    if (d && !d.hidden) open.push(id);
+  }
+  // 栈序 = 打开顺序 (MutationObserver 记的 seq), DOM 序仅作兜底
+  dlgStack = open.slice().sort((a, b) => (dlgSeq[a] || 0) - (dlgSeq[b] || 0));
+}
+const dlgSeq = {};
+let dlgSeqN = 0;
+function closeTopDialog() {
+  syncDlgStack();
+  const top = dlgStack[dlgStack.length - 1];
+  if (!top) return false;
+  const d = document.getElementById(top);
+  if (d) d.hidden = true;
+  const cl = DLG_CLEANUP[top];
+  if (cl) cl();
+  return true;
+}
+if (typeof MutationObserver !== "undefined") {
+  const mo = new MutationObserver((muts) => {
+    for (const mu of muts) {
+      const el = mu.target;
+      if (!el || !el.classList || !el.classList.contains("overlay")) continue;
+      const id = el.id;
+      if (!id) continue;
+      if (!el.hidden) {
+        if (!dlgSeq[id]) dlgSeq[id] = ++dlgSeqN; // 首次打开记序
+      } else {
+        delete dlgSeq[id]; // 关闭后下次重开 = 新的一层
+      }
+    }
+  });
+  mo.observe(document.body, { attributes: true, attributeFilter: ["hidden"], subtree: true });
+}
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     hideCtxMenu();
-    // v0.30.1: Esc 先关最上层的对话框, 没有对话框才切整页
-    if (!$("#confirm-dlg").hidden) { $("#confirm-dlg").hidden = true; confirmCtx = null; return; }
-    if (!$("#del-dlg").hidden) { $("#del-dlg").hidden = true; delCb = null; return; }
-    if (!$("#new-dlg").hidden) { $("#new-dlg").hidden = true; return; }
-    // v0.30.3: Esc 覆盖其余对话框 (属性/调度/ZIP/关闭询问)
-    for (const id of ["prop-dlg", "sched-dlg", "zip-dlg", "close-dlg"]) {
-      const d = document.getElementById(id);
-      if (d && !d.hidden) { d.hidden = true; return; }
-    }
+    // v0.35.0: 关栈顶对话框 (显式栈), 没有对话框才切整页
+    if (closeTopDialog()) return;
     if (curView === "batch") showView("dl"); // 批量整页: Esc = 返回下载页
   }
 });
@@ -1329,11 +1370,26 @@ function renderList() {
 }
 
 // ---- 任务详情 ----
+// v0.35.0: 详情页重数据 (日志/分段表) 按需拉取 —— States 轮询不再承载
+// (见 engine.TaskDetailView), 打开详情时取一次, 轮询期间跟随刷新。
+let detailExtra = { id: "", logs: [], chunks: [] };
+let detailExtraSeq = 0;
+async function loadDetailExtra(id) {
+  const seq = ++detailExtraSeq;
+  try {
+    const dx = await App.TaskDetail(id);
+    if (seq !== detailExtraSeq || curTaskId !== id) return;
+    detailExtra = { id, logs: dx.logs || [], chunks: dx.chunks || [] };
+    if (curView === "detail") { loadDetailExtra(curTaskId); renderDetail(); }
+  } catch (e) {}
+}
 function openDetail(id) {
   curTaskId = id;
+  detailExtra = { id, logs: [], chunks: [] };
   $("#view-dl").hidden = true;
   $("#view-detail").hidden = false;
   curView = "detail";
+  loadDetailExtra(id);
   renderDetail();
 }
 $("#btn-back").addEventListener("click", () => { $("#view-detail").hidden = true; $("#view-dl").hidden = false; curView = "dl"; });
@@ -1424,8 +1480,10 @@ function renderDetail() {
 
 
   if (curTab === "blocks") {
-    const totalBlocks = d.chunks.length;
-    const doneB = d.chunks.filter(c => c.done).length;
+    // v0.35.0: 分段表来自 TaskDetail 按需拉取 (detailExtra), 不再进 States
+    const dxChunks = detailExtra.id === d.id ? detailExtra.chunks : [];
+    const totalBlocks = dxChunks.length;
+    const doneB = dxChunks.filter(c => c.done).length;
     // 块着色按来源下标 (与来源页签一致)
     const colorOf = (by) => {
       const i = srcLabels.indexOf(by);
@@ -1433,7 +1491,7 @@ function renderDetail() {
     };
     // 自适应拆段后段数可能上千 —— 网格别把界面拖垮 (上限 1200 格)
     const MAX_SHOWN = 1200;
-    const shown = d.chunks.length > MAX_SHOWN ? d.chunks.slice(0, MAX_SHOWN) : d.chunks;
+    const shown = dxChunks.length > MAX_SHOWN ? dxChunks.slice(0, MAX_SHOWN) : dxChunks;
     const cells = shown.map((c, i) => {
       const cls = c.done ? colorOf(c.by) : (c.by ? "busy" : "");
       const tip = `块 #${i + 1} · ${Math.round(c.start / MB)}~${Math.round(c.end / MB)} MB · 来源 ${c.by || "等待"}`;
@@ -1442,8 +1500,8 @@ function renderDetail() {
     const legend = srcStats.length
       ? srcStats.map((p, i) => `<span><span class="sw ${srcColor(i)}"></span>${esc(p.label)} 已供块</span>`).join("")
       : '<span><span class="sw" style="background:var(--brand)"></span>已下载块</span>';
-    const chunkMB = d.chunks.length ? Math.round((d.chunks[0].end - d.chunks[0].start + 1) / MB) : 0;
-    const more = d.chunks.length > MAX_SHOWN ? `<span style="color:var(--warn)">仅显示前 ${MAX_SHOWN} 块</span>` : "";
+    const chunkMB = dxChunks.length ? Math.round((dxChunks[0].end - dxChunks[0].start + 1) / MB) : 0;
+    const more = dxChunks.length > MAX_SHOWN ? `<span style="color:var(--warn)">仅显示前 ${MAX_SHOWN} 块</span>` : "";
     $("#dt-blocks").innerHTML = `<div class="card"><div class="blocks">${cells}</div>
       <div class="legend">${legend}
         <span><span class="sw busy"></span>下载中</span>
@@ -1464,7 +1522,7 @@ function renderDetail() {
   }
     if (curTab === "logs") {
     // 日志页签: 任务事件时间线 (v0.25.0)
-    const logs = d.logs || [];
+    const logs = detailExtra.id === d.id ? detailExtra.logs : [];
     $("#dt-logs").innerHTML = `<div class="card" style="padding:10px var(--sp-3);font-family:Consolas,monospace;font-size:11.5px;line-height:1.8">${logs.length ? logs.map(l => `<div style="direction:ltr">${esc(l)}</div>`).join("") : '<div style="color:var(--muted);font-family:inherit">还没有日志 — 开始下载后这里记录事件时间线</div>'}</div>`;
   }
   $("#dt-logs").hidden = curTab !== "logs";
@@ -2066,6 +2124,9 @@ $("#btn-scrape").addEventListener("click", async () => {
 $("#btn-scrape-open").addEventListener("click", () => {
   $("#batch-scrape-zone").hidden = false;
   $("#batch-input-zone").hidden = true;
+  // v0.35.0: 重新打开时清空上次输入与状态 (旧版残留, 用户以为是新任务)
+  $("#scrape-url").value = "";
+  $("#scrape-status").textContent = "";
   $("#scrape-url").focus();
 });
 $("#btn-scrape-back").addEventListener("click", () => {
@@ -2818,6 +2879,8 @@ document.addEventListener("contextmenu", (e) => {
   try {
     session = await App.Session();
   } catch (e) { session = { mode: "empty" }; }
+  // v0.35.0: 交互绑定独立于 Settings() IPC —— 那一次调用失败不再让整页控件失灵
+  try { bindV23Settings(); } catch (e) {}
   try {
     const st = await App.Settings();
     if (st) {
@@ -2837,7 +2900,6 @@ document.addEventListener("contextmenu", (e) => {
       if (rm) rm.value = String(st.auto_retry_max ?? 3);
       if (ac) ac.checked = !!st.auto_category;
       if (px) px.value = st.proxy_url || "";
-      bindV23Settings();
       renderSiteAuths();
       refreshSchedNow();
       if (cl) cl.value = st.close_action || "ask";

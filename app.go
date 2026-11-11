@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.34.1"
+const appVersion = "v0.35.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -165,6 +165,10 @@ func (a *App) BuildMultiSourceTask(relPath, outDir string, conns int) (string, e
 
 // TaskStates: 全部任务快照 (轮询数据源)。
 func (a *App) TaskStates() []engine.TaskView { return a.manager.States() }
+
+// TaskDetail v0.35.0: 详情页重数据 (日志时间线/分段表) 按需拉取 ——
+// States 轮询不再承载这两块 (见 engine.TaskDetailView)。
+func (a *App) TaskDetail(id string) engine.TaskDetailView { return a.manager.TaskDetail(id) }
 
 // PauseTask: 暂停任务。
 func (a *App) PauseTask(id string) { a.manager.Pause(id) }

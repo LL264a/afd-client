@@ -777,21 +777,15 @@ func (c *Client) maybeSideProbe(loc string, blocked map[string]bool) {
 // pinHost 非空 = 锁定入口节点 (见 redirectClient)。
 func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pinHost string, blocked map[string]bool, expectTotal int64, w io.Writer) (int64, string, error) {
 	// v0.24.0: FTP 源 — REST 偏移 + RETR (服务端断点)。
-	// FTP 数据连接仍是整段缓冲读 (部分进度保留需 ftpFetchRange 流式化,
-	// 未做 —— 遗留清单同根项)。
+	// v0.35.0: 流式化 (与 HTTP 同不变量: 中断时已交付字节计入 delivered,
+	// runChunk 切完成前缀, FTP 部分进度不再丢失)。
 	if s.Kind == "ftp" || strings.HasPrefix(s.URL, "ftp://") {
 		want := end - start + 1
-		data, ferr := ftpFetchRange(s.URL, start, want)
+		delivered, ferr := ftpFetchRangeStream(s.URL, start, want, w)
 		if ferr != nil {
-			return 0, "", ferr
+			return delivered, sourceHostOf(s.URL), ferr
 		}
-		if int64(len(data)) < want {
-			return 0, "", fmt.Errorf("%w: 短读 %d/%d", errShortRead, len(data), want)
-		}
-		if _, werr := w.Write(data); werr != nil {
-			return 0, "", werr
-		}
-		return int64(len(data)), sourceHostOf(s.URL), nil
+		return delivered, sourceHostOf(s.URL), nil
 	}
 	// v0.16.0 卡死看门狗: 请求挂在可取消的 wctx 上, socket 零字节推进超过
 	// stallTimeout 即 cancel —— 旧版这种"活死"连接要挂满 chunkTimeout 15 分钟。
@@ -844,7 +838,8 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 		return 0, host, &HTTPError{Code: resp.StatusCode}
 	}
 	// 服务器给的起点必须与我们请求的一致, 否则偏移错位 = 内容损坏。
-	if cr := resp.Header.Get("Content-Range"); cr != "" {
+	cr := resp.Header.Get("Content-Range")
+	if cr != "" {
 		if got := contentRangeStart(cr); got >= 0 && got != start {
 			return 0, host, fmt.Errorf("%w: 期望 %d 实得 %d", errBadContentRange, start, got)
 		}
@@ -856,6 +851,11 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 				return 0, host, fmt.Errorf("%w: 文件总长漂移 期望 %d 实得 %d (源副本已变更)", errBadContentRange, expectTotal, total)
 			}
 		}
+	} else if resp.StatusCode == http.StatusPartialContent {
+		// v0.35.0: 206 必须带 Content-Range (RFC 7233 强制) —— 缺了就无法
+		// 证明响应确实是请求的那一段; 有些服务器对 Range 回 206 + 整份
+		// body, 按 start 偏移写 = 文件错位损坏。旧版只在"带了但不对"时拦。
+		return 0, host, fmt.Errorf("%w: 206 响应缺 Content-Range (无法确认字节区间)", errBadContentRange)
 	}
 	want := end - start + 1
 	// 看门狗观测点在限速器内侧 (socket 层) —— 见 stallReader 注释。
