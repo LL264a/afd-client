@@ -444,11 +444,14 @@ func (m *Manager) RenameLocalFile(oldPath, newName string) error {
 	// v0.31.0: 活动任务占用该文件 → 拒绝改名 (旧版放行: 任务照旧路径
 	// 继续写 → 改名产物成孤儿副本 + 断点错位 + 重启后从零重下旧名字)。
 	// 完成态任务不拦 (文件已完封)。
+	// v0.33.0 死锁修复: 旧版持 other.mu 调 other.status() —— status()
+	// 内部再拿 t.mu (不可重入), 任何 RenameLocalFile 调用即永久挂死
+	// (v0.30.0/v0.30.1 的 status() 陷阱同类)。改为先单独取状态再进锁。
 	m.mu.Lock()
 	for _, other := range m.tasks {
+		st := other.status() // 只拿 t.mu, 不与 m.mu/other.mu 嵌套
 		other.mu.Lock()
 		samePath := strings.EqualFold(other.outPath, abs)
-		st := other.status()
 		other.mu.Unlock()
 		if samePath && st != "done" {
 			m.mu.Unlock()

@@ -851,7 +851,12 @@ func (m *Manager) Logout() {
 func (m *Manager) Unauthorized() bool { return m.unauthorized.Load() }
 
 func (m *Manager) markUnauthorized() {
-	m.unauthorized.Store(true)
+	// v0.33.0: 每次会话过期只发一次回调 —— 旧版无去重, 8 连接任务同一轮
+	// 全部 401 时 session:expired 事件连发 N 次 (前端弹层/跳转跟着抖)。
+	// re-login 清零 (Login) 后的下一次过期会再发, 语义不变。
+	if m.unauthorized.Swap(true) {
+		return
+	}
 	m.mu.Lock()
 	fn := m.onUnauthorizedFn
 	m.mu.Unlock()
