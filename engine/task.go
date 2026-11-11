@@ -39,16 +39,25 @@ const (
 	MaxConnsPerTask = 32
 )
 
-// 节奏注入点 (包级变量, 测试可改小; 生产代码不碰):
+// 节奏注入点 (包级原子变量, 纳秒存整; 测试可改小, 生产代码只读):
 //
 //	chunkRetryBackoff — runChunk 内部"所有源试过一轮"的退避基数 (乘 attempt+1)
 //	retryTick         — 自动重试巡回 tick
 //	chunkRetryGap     — 段失败间的固定间隔
+//
+// v0.33.0 裸变量 → 原子: 测试的 speedup() 改写与上一轮测试泄漏的
+// retryLoop/worker goroutine 的读取构成数据竞争, race 检测器全量必炸。
 var (
-	chunkRetryBackoff = time.Second
-	retryTick         = 5 * time.Second
-	chunkRetryGap     = 200 * time.Millisecond
+	chunkRetryBackoff atomic.Int64 // 默认 1s
+	retryTick         atomic.Int64 // 默认 5s
+	chunkRetryGap     atomic.Int64 // 默认 200ms
 )
+
+func init() {
+	chunkRetryBackoff.Store(int64(time.Second))
+	retryTick.Store(int64(5 * time.Second))
+	chunkRetryGap.Store(int64(200 * time.Millisecond))
+}
 
 // Source: 任务的一个下载源。
 //
@@ -500,11 +509,17 @@ func (t *task) statFor(label, host string) *nodeStat {
 // 任务级失败 (分段/单流重试耗尽) 后按退避表自动重启。指数退避: 1/5/15 分钟,
 // 最多 3 次 —— 服务器重启/网络抖动/宽带重拨这类分钟级故障都能自愈, 硬错误
 // (404/磁盘满) 3 次后停在失败态等人工。手动点「继续」立即重置计数 (用户
-// 介入 = 环境已确认恢复)。退避表包级变量, 测试注入毫秒级。
-var autoRetryBackoff = [3]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
+// 介入 = 环境已确认恢复)。退避表包级原子指针, 测试注入毫秒级 (v0.33.0
+// 原子化, 理由同上方节奏注入点)。
+var autoRetryBackoffPtr atomic.Pointer[[3]time.Duration]
+
+func init() {
+	autoRetryBackoffPtr.Store(&[3]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute})
+}
 
 // scheduleAutoRetry: 任务失败落地后排程下一次自动重试 (超过次数上限不排)。
 func (t *task) scheduleAutoRetry(maxN int) {
+	tbl := autoRetryBackoffPtr.Load()
 	t.mu.Lock()
 	if t.removed || maxN <= 0 || t.retryN >= maxN {
 		t.retryAt = time.Time{}
@@ -514,10 +529,10 @@ func (t *task) scheduleAutoRetry(maxN int) {
 	// v0.30.3: 索引钳制 —— SetAutoRetryMax 允许 1-20, 退避表只有 3 档;
 	// 超出后停在最后一档 (15 分钟), 不钳制 = index out of range 进程崩溃。
 	i := t.retryN
-	if i >= len(autoRetryBackoff) {
-		i = len(autoRetryBackoff) - 1
+	if i >= len(*tbl) {
+		i = len(*tbl) - 1
 	}
-	t.retryAt = time.Now().Add(autoRetryBackoff[i])
+	t.retryAt = time.Now().Add((*tbl)[i])
 	t.retryN++
 	t.mu.Unlock()
 }
@@ -582,7 +597,7 @@ func (t *task) isBlocked(host string) bool {
 // retryLoop: Manager 巡回 —— 到点的自动重试任务清错重启。5s tick 对
 // 分钟级退避足够; requestStart 内部处理并发槽位 (满了自动排队)。
 func (m *Manager) retryLoop() {
-	tk := time.NewTicker(retryTick)
+	tk := time.NewTicker(time.Duration(retryTick.Load()))
 	defer tk.Stop()
 	for range tk.C {
 		m.mu.Lock()
@@ -725,7 +740,7 @@ func (t *task) worker(m *Manager, cl *Client, gen int) {
 			select {
 			case <-t.ctx.Done():
 				return
-			case <-time.After(chunkRetryGap):
+			case <-time.After(time.Duration(chunkRetryGap.Load())):
 			}
 			continue
 		}
@@ -832,7 +847,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			case <-t.ctx.Done():
 				t.releaseChunk(idx) // v0.25.4: 退出前归还占用
 				return false
-			case <-time.After(time.Duration(attempt+1) * chunkRetryBackoff):
+			case <-time.After(time.Duration(attempt+1) * time.Duration(chunkRetryBackoff.Load())):
 			}
 		}
 		tried[ss] = true
@@ -1010,7 +1025,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		case <-t.ctx.Done():
 			t.releaseChunk(idx) // v0.25.4: 退出前归还占用
 			return false
-		case <-time.After(chunkRetryGap):
+		case <-time.After(time.Duration(chunkRetryGap.Load())):
 		}
 	}
 

@@ -148,6 +148,16 @@ func TestE2E_UserJourney(t *testing.T) {
 	}
 	t.Log("⑥ 完成在列表 + 文件在盘 ✓")
 
+	// 等 finisher 收尾 (断点清理/清单摘除回写/历史入账) —— v0.25.4 起
+	// "done" 只代表字节齐, 清单落盘在 finisher 异步完成。旧版靠运气:
+	// race 模式下机器慢, ⑦ 的重启会抢在清单回写前面读到旧清单。
+	if tsk := m2.task(id); tsk != nil {
+		deadline := time.Now().Add(10 * time.Second)
+		for !tsk.finished.Load() && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
 	// ⑦ 再重启保留: done 任务跨重启 (v0.30.0)
 	m2 = nil
 	m3, err := NewManager()

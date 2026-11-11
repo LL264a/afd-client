@@ -110,10 +110,24 @@ func waitStatus(t *testing.T, m *Manager, id string, statuses ...string) TaskVie
 }
 
 // speedup: 测试节奏注入 (内部退避/巡回 tick/段间隔全部毫秒级)。
+// v0.33.0: 节奏变量原子化后经 Store 改写 —— 泄漏 goroutine 的读取不再竞态。
 func speedup() func() {
-	oldB, oldT, oldG := chunkRetryBackoff, retryTick, chunkRetryGap
-	chunkRetryBackoff, retryTick, chunkRetryGap = 5*time.Millisecond, 50*time.Millisecond, 5*time.Millisecond
-	return func() { chunkRetryBackoff, retryTick, chunkRetryGap = oldB, oldT, oldG }
+	oldB, oldT, oldG := chunkRetryBackoff.Load(), retryTick.Load(), chunkRetryGap.Load()
+	chunkRetryBackoff.Store(int64(5 * time.Millisecond))
+	retryTick.Store(int64(50 * time.Millisecond))
+	chunkRetryGap.Store(int64(5 * time.Millisecond))
+	return func() {
+		chunkRetryBackoff.Store(oldB)
+		retryTick.Store(oldT)
+		chunkRetryGap.Store(oldG)
+	}
+}
+
+// swapAutoRetryBackoff: 测试注入退避表 (原子指针, 同 speedup 理由)。
+func swapAutoRetryBackoff(tbl [3]time.Duration) func() {
+	old := autoRetryBackoffPtr.Load()
+	autoRetryBackoffPtr.Store(&tbl)
+	return func() { autoRetryBackoffPtr.Store(old) }
 }
 
 // TestV170_AutoRetryRecovers: 宕机 1.2s (内部重试预算被注入压缩到毫秒级,
@@ -123,9 +137,8 @@ func TestV170_AutoRetryRecovers(t *testing.T) {
 	useTempDownloadDir(t)
 	restore := speedup()
 	defer restore()
-	oldBackoff := autoRetryBackoff
-	autoRetryBackoff = [3]time.Duration{300 * time.Millisecond, 600 * time.Millisecond, 900 * time.Millisecond}
-	defer func() { autoRetryBackoff = oldBackoff }()
+	restore2 := swapAutoRetryBackoff([3]time.Duration{300 * time.Millisecond, 600 * time.Millisecond, 900 * time.Millisecond})
+	defer restore2()
 
 	payload := make([]byte, 2<<20)
 	if _, err := rand.Read(payload); err != nil {
@@ -185,9 +198,8 @@ func TestV170_AutoRetryGivesUp(t *testing.T) {
 	useTempDownloadDir(t)
 	restore := speedup()
 	defer restore()
-	oldBackoff := autoRetryBackoff
-	autoRetryBackoff = [3]time.Duration{200 * time.Millisecond, 200 * time.Millisecond, 200 * time.Millisecond}
-	defer func() { autoRetryBackoff = oldBackoff }()
+	restore2 := swapAutoRetryBackoff([3]time.Duration{200 * time.Millisecond, 200 * time.Millisecond, 200 * time.Millisecond})
+	defer restore2()
 
 	// HEAD 探测放行 (任务建得出来), GET 永远 500 (数据面死透)
 	fs := &flakyServer{payload: []byte("never arrives")}

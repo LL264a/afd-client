@@ -1065,12 +1065,6 @@ function srcStatsOf(d) {
   }
   return rows;
 }
-// srcSpeedOf: 来源表速度列 —— 引擎实测 EWMA 优先, 旧数据回落按字节占比摊。
-function srcSpeedOf(p, d) {
-  return (typeof p.speed === "number" && p.speed > 0)
-    ? p.speed.toFixed(1)
-    : (d.speed * p.bytes / Math.max(1, d.done)).toFixed(1);
-}
 function taskRow(d) {
   const pct = d.size > 0 ? (d.done / d.size) * 100 : 0;
   const stats = srcStatsOf(d);
@@ -1315,6 +1309,9 @@ $$(".dtab").forEach(t => t.addEventListener("click", () => { curTab = t.dataset.
 function renderDetail() {
   const d = tasks.find(t => t.id === curTaskId);
   if (!d) { $("#view-detail").hidden = true; $("#view-dl").hidden = false; curView = "dl"; return; }
+  // v0.33.0: 交互守卫 —— 队列下拉 (#dt-queue) 展开中/聚焦时跳过本轮全量重建,
+  // 否则 600ms 轮询把原生下拉弹层连根销毁 (选到一半消失)。焦点移开即恢复。
+  if (document.activeElement && document.activeElement.id === "dt-queue") return;
   const pct = d.size > 0 ? (d.done / d.size) * 100 : 0;
   $("#dt-name").textContent = d.name;
   $("#dt-name").title = d.name;
@@ -1767,7 +1764,11 @@ $("#batch-urls").addEventListener("input", () => {
 
 // batchParse: textarea 文本 → 勾选列表 + 启动异步探测
 function batchParse() {
-  const urls = extractURLs($("#batch-urls").value);
+  // v0.33.0: 与引擎 ExtractURLs 同款 100 条上限 —— 旧版前端无上限, 两处
+  // 行为不一致; 截断时明示 (引擎剪贴板路径同样截 100, 列表可见)。
+  const all = extractURLs($("#batch-urls").value);
+  const urls = all.slice(0, 100);
+  if (all.length > 100) toast(`链接过多, 已取前 100 条 (共 ${all.length} 条)`);
   if (!urls.length) { toast("文本里没有 http/https 链接"); return; }
   batchItems = urls.map(u => ({
     url: u, name: fileNameOf(u), ext: extOf(u),

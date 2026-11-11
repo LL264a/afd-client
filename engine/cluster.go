@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // NodeView: 集群节点 (v0.14.0 扩展: 磁盘/延迟/负载/区域)。
@@ -195,33 +196,41 @@ type rawWebAuthCheck struct {
 
 // ServerCards: 逐台已登录服务器拉 用户/版本 → 卡片列表。
 // 单台失败不影响其它 (OK=false, 用户名回退配置里的账号)。
+// v0.33.0 并发化 (SpeedTestAll 同款): 旧版逐台串行, 一台黑洞 (服务端挂住
+// 等 panelTimeout 60s × 2 个请求) 拖住整个卡片列表。
 func (m *Manager) ServerCards() []ServerCardView {
 	servers := m.loggedServers()
-	out := make([]ServerCardView, 0, len(servers))
-	for _, srv := range servers {
-		card := ServerCardView{Base: srv.URL, OK: true}
-		var chk rawWebAuthCheck
-		if err := m.cl.panelGetWith(srv, "/api/web-auth/check", &chk); err != nil {
-			card.OK = false
-			card.Username = srv.User
-		} else {
-			card.Username = chk.User.Username
-			card.Nickname = chk.User.Nickname
-			if chk.User.AvatarV > 0 {
-				card.AvatarURL = strings.TrimRight(srv.URL, "/") +
-					"/api/web-auth/avatar?v=" + fmt.Sprintf("%d", chk.User.AvatarV)
+	out := make([]ServerCardView, len(servers))
+	var wg sync.WaitGroup
+	for i, srv := range servers {
+		wg.Add(1)
+		go func(i int, srv Server) {
+			defer wg.Done()
+			card := ServerCardView{Base: srv.URL, OK: true}
+			var chk rawWebAuthCheck
+			if err := m.cl.panelGetWith(srv, "/api/web-auth/check", &chk); err != nil {
+				card.OK = false
+				card.Username = srv.User
+			} else {
+				card.Username = chk.User.Username
+				card.Nickname = chk.User.Nickname
+				if chk.User.AvatarV > 0 {
+					card.AvatarURL = strings.TrimRight(srv.URL, "/") +
+						"/api/web-auth/avatar?v=" + fmt.Sprintf("%d", chk.User.AvatarV)
+				}
 			}
-		}
-		var ver struct {
-			Version string `json:"version"`
-		}
-		if err := m.cl.panelGetWith(srv, "/api/version", &ver); err == nil {
-			card.Version = ver.Version
-		}
-		if card.Username == "" {
-			card.Username = srv.User
-		}
-		out = append(out, card)
+			var ver struct {
+				Version string `json:"version"`
+			}
+			if err := m.cl.panelGetWith(srv, "/api/version", &ver); err == nil {
+				card.Version = ver.Version
+			}
+			if card.Username == "" {
+				card.Username = srv.User
+			}
+			out[i] = card
+		}(i, srv)
 	}
+	wg.Wait()
 	return out
 }

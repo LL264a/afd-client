@@ -6,6 +6,14 @@ package engine
 // REST 偏移 + RETR 下载。接入: Source kind="ftp" (URL
 // ftp://user:pass@host:port/path) → 探测走 SIZE, 下载走 streamSource
 // 分派 (单流; REST 支持服务端断点偏移)。
+//
+// 安全边界 (v0.33.0 备案, 遗留清单结论): FTP 协议**全程明文** —— 控制
+// 通道的凭据与数据通道的文件字节都不加密 (协议固有, RFC 959 无 TLS;
+// FTPS/SSH FTP 是另一套协议, 不在本客户端范围)。凭据 (URL 里的
+// user:pass) 会出现在网络链路与服务端日志里, 且**随清单落盘** ——
+// stripCredentials 只剥 afd 的 cookie/token; FTP 的凭据在 URL 内,
+// 剥掉则重启后无法重新登录续传 (无凭据库可回挂), 故 URL 原样保留。
+// 仅建议在内网/可信网络使用 FTP 源; 公网请走 HTTP(S) 源。
 
 import (
 	"fmt"
