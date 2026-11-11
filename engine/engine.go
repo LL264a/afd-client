@@ -1713,7 +1713,12 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 		t.pinHost = sourceHost(sources[0])
 	}
 
+	// v0.30.4: 清单恢复的任务 (含 done) 可能占用同号 id —— 撞号则递增,
+	// 否则直接覆盖刚恢复的任务 (E2E ⑨: 重启后重下同链接 id2==id)。
 	m.mu.Lock()
+	for m.tasks[id] != nil {
+		id = fmt.Sprintf("m%03d", m.counter.Add(1))
+	}
 	m.tasks[id] = t
 	m.order = append(m.order, id)
 	m.mu.Unlock()
