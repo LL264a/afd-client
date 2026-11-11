@@ -45,10 +45,14 @@ func TestV160_StallWatchdog(t *testing.T) {
 	src := Source{URL: hs.URL + "/f.bin", Kind: "url"}
 
 	start := time.Now()
-	_, _, err := cl.fetchRange(context.Background(), src, 0, 9, "", nil, 0)
+	// v0.32.0: 流式签名 — 计数写入器验证部分进度 (僵死前吐出的 4 字节)
+	n, _, err := cl.fetchRange(context.Background(), src, 0, 9, "", nil, 0, io.Discard)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("僵死连接应报错")
+	}
+	if n != 4 {
+		t.Fatalf("部分进度应保留 4 字节, got %d", n)
 	}
 	// 巡检间隔 2s + 阈值 300ms → 上限放宽到 4s; 但绝不该接近 15 分钟。
 	if elapsed > 4*time.Second {

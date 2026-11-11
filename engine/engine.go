@@ -1964,12 +1964,15 @@ func (m *Manager) finalizeProbing(t *task, sources []Source, relPath string) {
 		// 实测: 每次 Range 请求服务端有 1~3s 固定开销 (代理建连/首字节),
 		// 段越小开销占比越高 —— 2MB 段实测只有 1.4-1.6 MB/s, 16MB 段 18.7
 		// MB/s (裸速 20)。仅对 ≥64MB 的大文件生效 (段 = max(用户配置,
-		// min(16MB, size/连接数)), 内存峰值 8×16=128MB 可接受); 小文件段数
-		// 本来就少, 保持用户配置不动。
+		// min(上限, size/连接数))); 小文件段数本来就少, 保持用户配置不动。
+		// v0.32.0: 上限 16MB → 64MB —— fetchRange 边拉边写后段不再整段
+		// 缓冲 (内存峰值 8×1MB), 大段只剩"请求固定开销占比"一个约束,
+		// 64MB 段开销占比趋零; 中断时已拉字节切成完成前缀保留, 大段不再
+		// 有"超时全损"风险。
 		eff := t.chunkSize
 		if size >= 64<<20 && t.conns > 0 {
 			ideal := size / int64(t.conns)
-			const maxChunk = int64(16 << 20)
+			const maxChunk = int64(64 << 20)
 			if ideal > maxChunk {
 				ideal = maxChunk
 			}

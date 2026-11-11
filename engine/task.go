@@ -465,7 +465,9 @@ func noteThroughput(ss *sourceState, n int64, elapsed time.Duration) {
 	}
 }
 
-// recordSuccess: 一个分段成功落盘后的记账。
+// recordSuccess: 一个分段成功落盘后的来源记账。
+// v0.32.0: doneBytes 不在这里计 —— chunkWriter 写入时已逐块计入 (旧版
+// 整段落盘后一次 Add, 流式后重复计会双倍)。
 func (t *task) recordSuccess(ss *sourceState, label, host string, n int64, elapsed time.Duration) {
 	noteThroughput(ss, n, elapsed)
 	st := t.statFor(label, host)
@@ -475,7 +477,6 @@ func (t *task) recordSuccess(ss *sourceState, label, host string, n int64, elaps
 	ss.segs.Add(1)
 	ss.fails.Store(0)
 	ss.down.Store(false)
-	t.doneBytes.Add(n)
 }
 
 // statFor: 取 (或建) 某来源的统计桶。host = 节点 host:port (建桶时钉住,
@@ -613,30 +614,86 @@ func (m *Manager) retryLoop() {
 	}
 }
 
-// writeChunk: 分段落盘 (按偏移写, 不动其它字节)。
+// errTaskRemoved: 流式落盘中途任务被移除 —— fetchRange 立即中止, 不把
+// 数据写进"已删除的半截文件" (v0.30.1 语义的流式版)。
+var errTaskRemoved = errors.New("任务已移除")
+
+// writeErr: 流式落盘失败 (磁盘满/权限/句柄被占) —— 与网络错误区分:
+// 调用方对它不拆段、不罚源 (盘的问题不是源的问题), 也不保留部分进度
+// (写入中断处之后的字节不可信)。
+type writeErr struct{ err error }
+
+func (e *writeErr) Error() string { return e.err.Error() }
+func (e *writeErr) Unwrap() error { return e.err }
+
+// chunkWriter: 流式段落盘写入器 (v0.32.0 边拉边写)。
 //
-// v0.17.0: 句柄复用 —— 任务生命周期内持有一个 O_RDWR 句柄 (Go 打开的文件
-// 共享读, 不影响用户预览半成品), worker 池收尾时关闭。旧版每段开/关,
-// Windows 上 Defender hook 句柄关闭, 碎段场景有感。
-func (t *task) writeChunk(start int64, data []byte) error {
-	t.mu.Lock()
-	f := t.f
+// 逐块 WriteAt 到复用句柄 —— 旧版整段缓冲后一次写盘, 8 连接 × 16MB 段
+// = 128MB 内存峰值。句柄复用的 v0.17.0 背景: 任务生命周期内持有一个
+// O_RDWR 句柄 (Go 打开的文件共享读, 不影响用户预览半成品), worker 池
+// 收尾时关闭; 旧版每段开/关, Windows 上 Defender hook 句柄关闭, 段密
+// 集时有感。
+//
+// doneBytes 在**写入时**推进: 大段下一个段要传几十秒, 旧版只在段完成
+// 时跳变 —— 速度采样 (States 每 600ms 算 ΔdoneBytes) 在传输期间显示 0。
+// 段完成时的记账 (recordSuccess) 因此不再重复计 doneBytes。
+type chunkWriter struct {
+	t     *task
+	start int64 // 本段在文件中的起始偏移
+	off   int64 // 本段已写入字节数
+}
+
+func (cw *chunkWriter) Write(p []byte) (int, error) {
+	cw.t.mu.Lock()
+	if cw.t.removed {
+		// v0.30.1: RemoveEx 已删文件/正在删 → 丢弃数据不落盘
+		// (O_CREATE 会把"已删除的半截文件"复活出来)
+		cw.t.mu.Unlock()
+		return 0, errTaskRemoved
+	}
+	f := cw.t.f
 	if f == nil {
-		if err := os.MkdirAll(filepath.Dir(t.outPath), 0o755); err != nil {
-			t.mu.Unlock()
-			return err
+		if err := os.MkdirAll(filepath.Dir(cw.t.outPath), 0o755); err != nil {
+			cw.t.mu.Unlock()
+			return 0, &writeErr{err}
 		}
 		var oerr error
-		f, oerr = os.OpenFile(t.outPath, os.O_CREATE|os.O_RDWR, 0o644)
+		f, oerr = os.OpenFile(cw.t.outPath, os.O_CREATE|os.O_RDWR, 0o644)
 		if oerr != nil {
-			t.mu.Unlock()
-			return oerr
+			cw.t.mu.Unlock()
+			return 0, &writeErr{oerr}
 		}
-		t.f = f
+		cw.t.f = f
 	}
-	t.mu.Unlock()
-	_, werr := f.WriteAt(data, start)
-	return werr
+	cw.t.mu.Unlock()
+	if _, werr := f.WriteAt(p, cw.start+cw.off); werr != nil {
+		return 0, &writeErr{werr}
+	}
+	cw.off += int64(len(p))
+	cw.t.doneBytes.Add(int64(len(p)))
+	return len(p), nil
+}
+
+// splitProgressPrefix: 流式部分进度结算 (v0.32.0) —— 段 [start, start+n)
+// 已确认落盘, 把占用的段切成完成前段 (done) + 待续尾段, 返回尾段的下标
+// (无尾段 = -1)。旧版整段缓冲下传输中断丢掉全部已拉字节; 流式后中断即
+// 结算, 已写盘的字节永不重拉。
+//
+// 幂等性: 前缀持久化进状态文件后, 重启恢复只补尾段; 持久化前崩溃 →
+// 整段重拉 (同偏移覆盖写, 内容一致)。字节账已在 chunkWriter 写入时计入
+// doneBytes, 这里只改段表 (来源记账由调用方做)。
+func (t *task) splitProgressPrefix(idx int, ch chunk, n int64, label string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if idx < 0 || idx >= len(t.chunks) || n <= 0 || ch.start+n-1 > ch.end {
+		return -1
+	}
+	t.chunks[idx] = chunk{start: ch.start, end: ch.start + n - 1, done: true, by: label}
+	if ch.start+n > ch.end {
+		return -1
+	}
+	t.chunks = append(t.chunks, chunk{start: ch.start + n, end: ch.end})
+	return len(t.chunks) - 1
 }
 
 // closeFile: 关闭复用句柄 (worker 池收尾 / Remove 时调用; 幂等)。
@@ -787,7 +844,10 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		t.mu.Lock()
 		t.fetchCancels = append(t.fetchCancels, ph)
 		t.mu.Unlock()
-		data, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end, t.pinHost, t.blockedSnapshot(), t.size)
+		// v0.32.0: 边拉边写 —— chunkWriter 逐块落盘并推进 doneBytes,
+		// fetchRange 返回已交付字节数 (中断时 > 0 = 部分进度)。
+		cw := &chunkWriter{t: t, start: ch.start}
+		n, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end, t.pinHost, t.blockedSnapshot(), t.size, cw)
 		cancel()
 		t.mu.Lock()
 		for i, c := range t.fetchCancels {
@@ -803,30 +863,40 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		t.endRecon(amScout, err == nil && (host == "" || host == sourceHost(ss.src)))
 
 		if err == nil {
-			// v0.30.1: RemoveEx 已删文件/正在删 → 丢弃数据, 不落盘
-			// (writeChunk 的 O_CREATE 会把"已删除的半截文件"复活出来)
+			// v0.30.1: RemoveEx 已删文件/正在删 → 丢弃数据不落盘
+			// (chunkWriter 的 O_CREATE 会把"已删除的半截文件"复活出来)
 			t.mu.Lock()
 			gone := t.removed
 			t.mu.Unlock()
 			if gone {
 				return false
 			}
-			if oerr := t.writeChunk(ch.start, data); oerr != nil {
-				lastErr = oerr
-			} else {
-				label := t.servingLabel(ss.src, host)
-				t.recordSuccess(ss, label, host, int64(len(data)), fetchElapsed)
-				t.mu.Lock()
-				t.chunks[idx].done = true
-				t.chunks[idx].by = label
-				t.mu.Unlock()
-				t.saveStateDebounced()
-				return true
-			}
-		} else {
-			lastErr = err
-			// v0.30.1: 暂停取消的在途请求 → 直接走暂停收尾, 不记源失败
-			// (否则反复暂停/继续会把源误停用)
+			// v0.32.0: 数据已由 chunkWriter 边拉边写落盘 (doneBytes 写入时
+			// 已逐块计入), 这里只做来源记账与段完成标记。
+			label := t.servingLabel(ss.src, host)
+			t.recordSuccess(ss, label, host, n, fetchElapsed)
+			t.mu.Lock()
+			t.chunks[idx].done = true
+			t.chunks[idx].by = label
+			t.mu.Unlock()
+			t.saveStateDebounced()
+			return true
+		}
+		lastErr = err
+		// v0.32.0: 落盘中途任务被移除 → 静默退出 (不记源失败不报错)。
+		if errors.Is(err, errTaskRemoved) {
+			t.releaseChunk(idx)
+			return false
+		}
+		var werr *writeErr
+		if !errors.As(err, &werr) && n > 0 {
+			// v0.32.0 部分进度保留: 已写盘的 n 字节切成完成前段, 尾段交回
+			// 段池由任一 worker 续抓。本 claim 到此终结 —— 重试循环的 ch
+			// 还是旧范围, 继续用会把前缀整段重拉 (覆盖写, 白传)。
+			label := t.servingLabel(ss.src, host)
+			pendingIdx := t.splitProgressPrefix(idx, ch, n, label)
+			// v0.30.1: 暂停取消 → 暂停收尾 (不拆尾段不罚源)。Pause 的
+			// saveState 在取消信号前已跑旧段表, 前缀切分要自己落盘。
 			if errors.Is(err, context.Canceled) {
 				t.mu.Lock()
 				paused := t.paused
@@ -839,70 +909,101 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 				if paused {
 					lastErr = errors.New("已暂停")
 					pausedByUser = true
+					t.saveState()
 					break
 				}
 			}
-			if errors.Is(err, errRangeUnsupported) {
-				// 服务器忽略 Range —— 分段方案在这条源上不成立。
-				lastErr = fmt.Errorf("%v (该地址不支持分段下载, 已改用单源)", err)
-				ss.fails.Add(1)
-				break
-			}
-			if errors.Is(err, errBadContentRange) {
-				// 服务器给错了偏移 —— 重试也不会对, 立刻失败 (也不能落盘)。
-				ss.fails.Add(1)
-				break
-			}
-			// 传输中断 (段太大 / 链路不稳) → 把段拆小重试。
-			// 只在第一次遇到这类错误时拆: 拆完还失败说明不是段的问题。
-			// 同时把该源吞吐 EWMA 减半 —— 超时本身就是"太慢"的证据,
-			// 让选源尽快把它降级, 别等它慢慢凑样本。
-			// v0.8.8: 只对**入口直连**的超时拆段。被调度指到其它节点时的
-			// 超时说明的是"那台节点慢", 不是"段太大" —— 旧逻辑照样全局
-			// 拆段, 段数曾从 781 级联爆炸到 3612, 碎段放大每请求的调度
-			// 开销, 整任务速度崩掉。旁路探测 (maybeSideProbe) 会把它降级。
+			// 传输中断 (段太大 / 链路不稳) → 对齐旧规则: 首次中断把剩余
+			// 尾段拆小 (WriteTimeout 悬崖), 该源吞吐 EWMA 减半。只对入口
+			// 直连生效 (v0.8.8: 调度目标节点慢 ≠ 段太大, 见下注)。
 			if isTransferError(err) && attempt == 0 && (host == "" || host == sourceHost(ss.src)) {
 				ss.speed.Store(ss.speed.Load() / 2)
-				half := (ch.end - ch.start + 1) / 2
-				if t.splitChunk(idx) {
+				half := (ch.end - (ch.start + n) + 1) / 2
+				if pendingIdx >= 0 && t.splitChunk(pendingIdx) {
 					t.shrinkPending(half) // 还没开始的段一并拆小
-					t.saveState()
-					return true // 拆完继续干别的段
 				}
 			}
-			// v3.19.77 调度竞态: 被指到的节点恰好没这文件时对 302 请求回 404,
-			// 服务端文档明确"客户端判失败后重连原调度 URL, 调度器另挑一台"。
-			// 这是调度层的正常抖动, 不罚入口源 —— 否则几轮竞态就能把健康的
-			// 面板源打成"已停用", 多源任务反而失去轮转能力。
-			// 锁定入口节点时拒跟到其它节点的 302 同理: 重连直至命中入口。
+			t.saveState()
+			return true
+		}
+		// 以下 n == 0 (或落盘失败) 的路径: 原有重试语义不变。
+		// v0.30.1: 暂停取消的在途请求 → 直接走暂停收尾, 不记源失败
+		// (否则反复暂停/继续会把源误停用)
+		if errors.Is(err, context.Canceled) {
+			t.mu.Lock()
+			paused := t.paused
+			removed := t.removed
+			t.mu.Unlock()
+			if removed {
+				t.releaseChunk(idx)
+				return false
+			}
+			if paused {
+				lastErr = errors.New("已暂停")
+				pausedByUser = true
+				break
+			}
+		}
+		if errors.Is(err, errRangeUnsupported) {
+			// 服务器忽略 Range —— 分段方案在这条源上不成立。
+			lastErr = fmt.Errorf("%v (该地址不支持分段下载, 已改用单源)", err)
+			ss.fails.Add(1)
+			break
+		}
+		if errors.Is(err, errBadContentRange) {
+			// 服务器给错了偏移 —— 重试也不会对, 立刻失败 (也不能落盘)。
+			ss.fails.Add(1)
+			break
+		}
+		// 传输中断 (段太大 / 链路不稳) → 把段拆小重试。
+		// 只在第一次遇到这类错误时拆: 拆完还失败说明不是段的问题。
+		// 同时把该源吞吐 EWMA 减半 —— 超时本身就是"太慢"的证据,
+		// 让选源尽快把它降级, 别等它慢慢凑样本。
+		// v0.8.8: 只对**入口直连**的超时拆段。被调度指到其它节点时的
+		// 超时说明的是"那台节点慢", 不是"段太大" —— 旧逻辑照样全局
+		// 拆段, 段数曾从 781 级联爆炸到 3612, 碎段放大每请求的调度
+		// 开销, 整任务速度崩掉。旁路探测 (maybeSideProbe) 会把它降级。
+		if isTransferError(err) && attempt == 0 && (host == "" || host == sourceHost(ss.src)) {
+			ss.speed.Store(ss.speed.Load() / 2)
+			half := (ch.end - ch.start + 1) / 2
+			if t.splitChunk(idx) {
+				t.shrinkPending(half) // 还没开始的段一并拆小
+				t.saveState()
+				return true // 拆完继续干别的段
+			}
+		}
+		// v3.19.77 调度竞态: 被指到的节点恰好没这文件时对 302 请求回 404,
+		// 服务端文档明确"客户端判失败后重连原调度 URL, 调度器另挑一台"。
+		// 这是调度层的正常抖动, 不罚入口源 —— 否则几轮竞态就能把健康的
+		// 面板源打成"已停用", 多源任务反而失去轮转能力。
+		// 锁定入口节点时拒跟到其它节点的 302 同理: 重连直至命中入口。
+		var he *HTTPError
+		if errors.Is(err, errDispatchPinned) {
+			// 轮询计数全局原子递增, 下一发 ~对半命中入口; 32 次封顶防极端。
+			lastErr = err
+			if pinRetries < 32 {
+				pinRetries++
+				attempt-- // 偏好路由不是故障, 不消耗重试预算
+				select {
+				case <-t.ctx.Done():
+					t.releaseChunk(idx) // v0.25.4: 退出前归还占用
+					return false
+				case <-time.After(50 * time.Millisecond):
+				}
+				continue
+			}
+		} else if errors.As(err, &he) && he.Code == http.StatusNotFound &&
+			host != "" && host != sourceHost(ss.src) {
+			lastErr = fmt.Errorf("%v (302 目标节点暂无此文件, 重连调度 URL 另挑一台)", err)
+		} else {
+			ss.fails.Add(1)
+			if ss.fails.Load() >= int64(MaxChunkRetry) {
+				ss.down.Store(true) // 该源连续失败超限 → 停用
+				t.logf("源 %s 连续失败停用", sourceHost(ss.src))
+			}
 			var he *HTTPError
-			if errors.Is(err, errDispatchPinned) {
-				// 轮询计数全局原子递增, 下一发 ~对半命中入口; 32 次封顶防极端。
-				lastErr = err
-				if pinRetries < 32 {
-					pinRetries++
-					attempt-- // 偏好路由不是故障, 不消耗重试预算
-					select {
-					case <-t.ctx.Done():
-						t.releaseChunk(idx) // v0.25.4: 退出前归还占用
-						return false
-					case <-time.After(50 * time.Millisecond):
-					}
-					continue
-				}
-			} else if errors.As(err, &he) && he.Code == http.StatusNotFound &&
-				host != "" && host != sourceHost(ss.src) {
-				lastErr = fmt.Errorf("%v (302 目标节点暂无此文件, 重连调度 URL 另挑一台)", err)
-			} else {
-				ss.fails.Add(1)
-				if ss.fails.Load() >= int64(MaxChunkRetry) {
-					ss.down.Store(true) // 该源连续失败超限 → 停用
-					t.logf("源 %s 连续失败停用", sourceHost(ss.src))
-				}
-				var he *HTTPError
-				if errors.As(err, &he) && he.Code == http.StatusUnauthorized && ss.src.Kind == "afd" {
-					m.markUnauthorized()
-				}
+			if errors.As(err, &he) && he.Code == http.StatusUnauthorized && ss.src.Kind == "afd" {
+				m.markUnauthorized()
 			}
 		}
 		select {

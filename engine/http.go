@@ -764,23 +764,34 @@ func (c *Client) maybeSideProbe(loc string, blocked map[string]bool) {
 	}()
 }
 
-// fetchRange: 抓一个分段 [start, end]。
+// fetchRange: 抓一个分段 [start, end], 边拉边写 (v0.32.0 流式改造)。
+//
+// 数据经 w 逐块交付, 不再整段缓冲 —— 旧版 8 连接 × 16MB 段 = 128MB 内存
+// 峰值, 且超时/短读时已拉的字节随缓冲一起丢弃。流式后传输中断时已写盘
+// 的字节由调用方切成完成前缀保留 (见 runChunk / splitProgressPrefix),
+// 段大小也可以放大到 64MB+ (每请求固定开销占比趋零)。
+// 返回 delivered = 已成功交付给 w 的字节数 (中断时 > 0 = 部分进度)。
 //
 // 只认 206: 服务器回 200 说明它忽略了 Range, 把整份 body 按偏移写盘会
 // 写坏文件 —— 这种情况返回 errRangeUnsupported, 由上层改走单流。
 // pinHost 非空 = 锁定入口节点 (见 redirectClient)。
-func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pinHost string, blocked map[string]bool, expectTotal int64) ([]byte, string, error) {
-	// v0.24.0: FTP 源 — REST 偏移 + RETR (服务端断点)
+func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pinHost string, blocked map[string]bool, expectTotal int64, w io.Writer) (int64, string, error) {
+	// v0.24.0: FTP 源 — REST 偏移 + RETR (服务端断点)。
+	// FTP 数据连接仍是整段缓冲读 (部分进度保留需 ftpFetchRange 流式化,
+	// 未做 —— 遗留清单同根项)。
 	if s.Kind == "ftp" || strings.HasPrefix(s.URL, "ftp://") {
 		want := end - start + 1
 		data, ferr := ftpFetchRange(s.URL, start, want)
 		if ferr != nil {
-			return nil, "", ferr
+			return 0, "", ferr
 		}
 		if int64(len(data)) < want {
-			return nil, "", fmt.Errorf("%w: 短读 %d/%d", errShortRead, len(data), want)
+			return 0, "", fmt.Errorf("%w: 短读 %d/%d", errShortRead, len(data), want)
 		}
-		return data, sourceHostOf(s.URL), nil
+		if _, werr := w.Write(data); werr != nil {
+			return 0, "", werr
+		}
+		return int64(len(data)), sourceHostOf(s.URL), nil
 	}
 	// v0.16.0 卡死看门狗: 请求挂在可取消的 wctx 上, socket 零字节推进超过
 	// stallTimeout 即 cancel —— 旧版这种"活死"连接要挂满 chunkTimeout 15 分钟。
@@ -788,14 +799,14 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 	defer wcancel()
 	req, err := http.NewRequestWithContext(wctx, http.MethodGet, s.URL, nil)
 	if err != nil {
-		return nil, "", err
+		return 0, "", err
 	}
 	applySourceAuth(req, s)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	fetchStart := time.Now()
 	resp, err := c.redirectClient(pinHost, blocked).Do(req)
 	if err != nil {
-		return nil, "", err
+		return 0, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusFound {
@@ -805,7 +816,7 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 			// 硬锁定时不发 —— 锁定语义 = 与其它节点零流量接触。
 			c.maybeSideProbe(loc, blocked)
 		}
-		return nil, sourceHostOf(loc), errDispatchPinned
+		return 0, sourceHostOf(loc), errDispatchPinned
 	}
 
 	host := ""
@@ -821,22 +832,22 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 		// 直接当段数据收 (下方 Content-Length/ReadFull 校验兜底);
 		// start>0 的 200 = 服务器真的忽略 Range, 按偏移写会写坏文件 → 拒绝。
 		if start != 0 {
-			return nil, host, errRangeUnsupported
+			return 0, host, errRangeUnsupported
 		}
 	default:
-		return nil, host, &HTTPError{Code: resp.StatusCode}
+		return 0, host, &HTTPError{Code: resp.StatusCode}
 	}
 	// 服务器给的起点必须与我们请求的一致, 否则偏移错位 = 内容损坏。
 	if cr := resp.Header.Get("Content-Range"); cr != "" {
 		if got := contentRangeStart(cr); got >= 0 && got != start {
-			return nil, host, fmt.Errorf("%w: 期望 %d 实得 %d", errBadContentRange, start, got)
+			return 0, host, fmt.Errorf("%w: 期望 %d 实得 %d", errBadContentRange, start, got)
 		}
 		// v0.31.0: 运行中副本漂移守卫 —— 302 把段调度到另一台节点, 该节点
 		// 副本被替换成不同大小 (集群降级常态) → 起点正确但总长不同, 旧版
 		// 无人检查, 版本混杂的损坏文件静默落盘。
 		if expectTotal > 0 {
 			if total := contentRangeTotal(cr); total > 0 && total != expectTotal {
-				return nil, host, fmt.Errorf("%w: 文件总长漂移 期望 %d 实得 %d (源副本已变更)", errBadContentRange, expectTotal, total)
+				return 0, host, fmt.Errorf("%w: 文件总长漂移 期望 %d 实得 %d (源副本已变更)", errBadContentRange, expectTotal, total)
 			}
 		}
 	}
@@ -848,26 +859,47 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 	if l := c.limiter.Load(); l != nil {
 		body = &rateReader{r: stallR, l: l, ctx: wctx}
 	}
-	buf := make([]byte, want)
-	nr, err := io.ReadFull(body, buf)
-	if err != nil {
+	// v0.32.0: 1MB 流式循环替代整段 ReadFull —— 8 连接峰值内存 128MB → 8MB,
+	// 且中断时已交付字节计入 delivered (部分进度)。
+	buf := make([]byte, 1<<20)
+	var delivered int64
+	for delivered < want {
+		nr, rerr := body.Read(buf)
+		if nr > 0 {
+			if int64(nr) > want-delivered {
+				// 200 怪癖兜底 (start==0 回整份): body 可能超出段长, 截到段尾
+				nr = int(want - delivered)
+			}
+			if _, werr := w.Write(buf[:nr]); werr != nil {
+				return delivered, host, werr
+			}
+			delivered += int64(nr)
+		}
+		if rerr == nil {
+			continue
+		}
+		if rerr == io.EOF {
+			break
+		}
 		// v0.30.4: 保留取消/超时身份 (双 %w) —— Pause 取消在途请求时,
 		// runChunk 的 pausedByUser 分支靠 errors.Is(err, context.Canceled)
 		// 识别; 旧版折叠进 errShortRead 后身份丢失 → 暂停被当成传输失败,
 		// 触发拆段 + 源速率减半 (一次暂停摧毁大段红利且持久退化)。
-		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
-			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			c.decayHostThroughput(host)
-			if errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				// 用户暂停的取消: 原样上抛 (paused 分支收尾), 不拆段不罚速
-				return nil, host, err
-			}
-			return nil, host, fmt.Errorf("%w: 短读 %d/%d (%w)", errShortRead, nr, want, err)
+		c.decayHostThroughput(host)
+		if errors.Is(rerr, context.Canceled) && !errors.Is(rerr, context.DeadlineExceeded) {
+			// 用户暂停的取消: 原样上抛 (paused 分支收尾), 不拆段不罚速
+			return delivered, host, rerr
 		}
-		return nil, host, err
+		return delivered, host, fmt.Errorf("%w: 短读 %d/%d (%w)", errShortRead, delivered, want, rerr)
 	}
-	c.noteHostThroughput(host, int64(nr), time.Since(fetchStart))
-	return buf, host, nil
+	if delivered < want {
+		// 服务器干净 EOF 但没给够字节 = 传输被提前掐断 (IDM 同款: 不许把
+		// 半截当完整) —— 归入短读走拆段/换源。
+		c.decayHostThroughput(host)
+		return delivered, host, fmt.Errorf("%w: 短读 %d/%d", errShortRead, delivered, want)
+	}
+	c.noteHostThroughput(host, delivered, time.Since(fetchStart))
+	return delivered, host, nil
 }
 
 // isTransferError: 是否属于"传输中断"类错误 (可拆小重试)。
