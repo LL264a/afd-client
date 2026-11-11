@@ -1118,7 +1118,7 @@ function taskRow(d) {
     <div class="top"><input type="checkbox" class="dl-chk" data-id="${d.id}"${selectedIds.has(d.id) ? " checked" : ""} title="选中此任务 (可框选/全选后批量删除)"><span class="proto">${esc(d.proto)}</span>
     <span class="fname" title="${esc(d.name)}">${esc(d.name)}</span>
     <span class="size">${stat}</span>
-    <div class="rowbtns">${orderBtns}${btns}<button class="ibtn" data-act="remove" data-id="${d.id}" data-status="${d.status}" title="移除">${ico("x")}</button></div></div>
+    <div class="rowbtns">${orderBtns}${btns}<button class="ibtn" data-act="remove" data-id="${d.id}" title="移除">${ico("x")}</button></div></div>
     <div class="bar">${bar}</div>
     <div class="contrib">${contrib}<span style="margin-left:auto;color:var(--brand)">详情 ›</span></div>${errLine}</div>`;
 }
@@ -1466,8 +1466,8 @@ let dlgActiveQuery = ""; // 新建对话框: 已提示"已在下载"的链接 (�
 $("#dlg-urls").addEventListener("input", function () {
   const v = this.value.trim(), badge = $("#dlg-proto");
   if (!v) { badge.textContent = "自动识别: 粘贴链接后检测"; dlgActiveQuery = ""; return; }
-  if (v.startsWith("magnet:")) badge.textContent = "自动识别: BT / 磁力";
-  else if (v.startsWith("ftp://") || v.startsWith("sftp://")) badge.textContent = "自动识别: FTP / SFTP";
+  if (v.startsWith("magnet:")) badge.textContent = "暂不支持: BT / 磁力 (规划中)";
+  else if (v.startsWith("ftp://") || v.startsWith("sftp://")) badge.textContent = "暂不支持: FTP / SFTP (规划中)";
   else if (v.startsWith("http")) badge.textContent = "自动识别: 直链下载";
   else badge.textContent = "无法识别的协议";
   // v0.27.1: 粘贴的链接如果已经被剪贴板自动建过任务, 当场告知 ——

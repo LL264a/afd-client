@@ -130,6 +130,24 @@ FTP 数据连接 deadline (#2) 确认 v0.25.4 已修, 注销。
 5. FTP 全程明文 + 凭据随清单落盘 (协议固有, v0.33.0 已在 ftp.go 头部
    备案: stripCredentials 只剥 afd cookie/token, FTP 凭据在 URL 内,
    剥掉则无法续传重登; 仅建议内网使用)。
+6. **FTP/SFTP/BT/磁力 = 规划中未实现** (v0.33.2 备案): UI 设置页有
+   "规划中"徽标, 新建框输入即提示"暂不支持"并拒提交; FTP 客户端引擎
+   已有 (v0.24.0, Source kind="ftp") 但前端无入口。
+7. **HLS 直播流显式拒绝** (v0.33.2 备案): hls.go 对无 #EXT-X-ENDLIST 的
+   live 播放列表报错拒绝 (下载只会得到截断片段) — 有意行为, 非缺口。
+
+### v0.33.2 全盘功能完整性扫描结论 (双路子代理 + 引擎/前端对账)
+
+- 引擎: 无 TODO/FIXME 桩; config 17 字段全部有消费点; wailsjs 绑定与
+  app.go 完全一致, 前端调用零断链。
+- 前端: 无死按钮 (委托式 listener 台账对账), 无死函数; 清掉 1 个永不
+  显示的 hdr-dispatch 徽章 + 4 个死 SVG 符号 + 1 个孤儿 data-status。
+- 修复 2 个真缺口: ①批量/多行路径 m3u8 不路由 HLS 引擎 (当普通文件
+  下载) → StartURLAs 补路由 + 回归; ②导入任务时损坏 manifest 被静默
+  清空 → 报错取消 + 回归。
+- 死绑定面 (前端零调用但保留, 属迭代残留非缺口): App.StartHLS/
+  StartURL/StartURLAs/StartTask/ListFiles/Logout/ProxyURL/ConflictPolicy
+  getter, Client.PanelGet。
 
 ### 想法 (用户未确认)
 

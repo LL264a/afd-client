@@ -2088,7 +2088,12 @@ func (m *Manager) ProbeURL(rawURL string) (URLProbeView, error) {
 
 // StartURLAs: 带显式文件名与冲突策略的单源下载 (确认对话框用)。
 // name 为空 → 从 URL 推断; policy 为空 → 用设置默认。
+// v0.33.2: m3u8 自动路由 HLS 引擎 (与 StartURLAsAdvanced 同款) —— 旧版只有
+// 确认框路径识别, 批量/剪贴板多行路径把播放列表文本当文件下载。
 func (m *Manager) StartURLAs(rawURL, name, outDir string, conns int, policy string) (string, error) {
+	if isHLSURL(rawURL) {
+		return m.StartHLS(rawURL, name, outDir, conns, policy)
+	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", errors.New("仅支持 http(s):// 链接")
@@ -2960,7 +2965,12 @@ func (m *Manager) ImportTasksFrom(path string) (int, error) {
 		m.manifestMu.Lock()
 		existing, _ := os.ReadFile(m.manifestPath)
 		var cur []manifestEntry
-		_ = json.Unmarshal(existing, &cur)
+		// v0.33.2: 现有清单损坏 (半截 JSON) → 取消导入而非静默覆盖 ——
+		// 旧版 cur 保持 nil, 写回时把既有可续传任务条目全部清掉。
+		if len(existing) > 0 && json.Unmarshal(existing, &cur) != nil {
+			m.manifestMu.Unlock()
+			return 0, errors.New("现有任务清单读取失败 (文件损坏), 已取消导入以保护既有任务")
+		}
 		dup := false
 		for _, c := range cur {
 			if c.ID == e.ID {

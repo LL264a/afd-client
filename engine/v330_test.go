@@ -11,6 +11,10 @@ package engine
 //     TestV140_ServerCards 覆盖; 并发正确性由 race 检测器全量覆盖)。
 
 import (
+	"bytes"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -97,5 +101,86 @@ func TestV330_ExtractURLsIPv6Bracket(t *testing.T) {
 	urls = ExtractURLs("http://[::1]/x.bin")
 	if len(urls) != 1 || urls[0] != "http://[::1]/x.bin" {
 		t.Fatalf("无端口 IPv6 host 应完整保留, got %v", urls)
+	}
+}
+
+// --- v0.33.2 全盘扫描回归: 功能完整性缺口 ---
+
+// TestV330_BatchRouteHLS: 批量/StartURL 路径的 m3u8 自动路由 HLS 引擎
+// (旧版只有确认框路径识别, 批量粘贴 .m3u8 会把播放列表文本当文件下载)。
+func TestV330_BatchRouteHLS(t *testing.T) {
+	useTempConfig(t)
+	useTempDownloadDir(t)
+	hs := newHLSServer(3, 256*1024)
+	srv := httptest.NewServer(hs.handler())
+	defer srv.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := tmpDir(t)
+	_ = m.SetDownloadDir(dir)
+	// StartURL (批量导入的漏斗) 直接喂 m3u8
+	id, err := m.StartURL(srv.URL+"/list.m3u8", dir, 2)
+	if err != nil {
+		t.Fatalf("StartURL(.m3u8): %v", err)
+	}
+	st := waitStatus(t, m, id, "done")
+	if st.Proto != "HLS 下载" {
+		t.Fatalf("proto = %q, 期望 HLS 下载 (m3u8 应路由 HLS 引擎而非当普通文件)", st.Proto)
+	}
+	// 产物 = 解密段拼接 (旧版行为会得到 m3u8 播放列表文本)
+	var want []byte
+	for _, s := range hs.segments {
+		want = append(want, s...)
+	}
+	got, err := osReadFile(st.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("内容应为段拼接 %d 字节, got %d (路由失效 = 拿到播放列表文本)", len(want), len(got))
+	}
+}
+
+// TestV330_ImportTasksCorruptManifestGuard: 现有清单损坏时导入必须取消
+// (旧版静默清空既有条目)。
+func TestV330_ImportTasksCorruptManifestGuard(t *testing.T) {
+	useTempConfig(t)
+	useTempDownloadDir(t)
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 先放一份"既有的好清单" (一条 done 任务条目, 模拟用户已有任务)
+	good := `[{"id":"m001","name":"keep.bin","out_path":"keep.bin","conns":2,"size":10,"sources":[{"url":"http://x/keep.bin","label":"X","kind":"url"}]}]`
+	if err := os.WriteFile(m.manifestPath, []byte(good), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 把清单文件换成半截 JSON (损坏态)
+	if err := os.WriteFile(m.manifestPath, []byte(`[{"id":"m001","name":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 导入一份合法条目 → 必须报错拒绝, 而不是吞掉损坏静默覆盖
+	imp := filepath.Join(t.TempDir(), "import.json")
+	if err := os.WriteFile(imp, []byte(`[{"id":"m002","name":"new.bin","out_path":"new.bin","conns":2,"size":5,"sources":[{"url":"http://x/new.bin","label":"X","kind":"url"}]}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ImportTasksFrom(imp); err == nil {
+		t.Fatal("清单损坏时导入应报错取消")
+	}
+	// 损坏清单未被覆盖 (内容原样)
+	b, _ := os.ReadFile(m.manifestPath)
+	if string(b) != `[{"id":"m001","name":` {
+		t.Fatalf("损坏清单不应被覆盖写入, got %q", string(b))
+	}
+	// 恢复好清单后再导入 → 正常成功 (守卫不误伤)
+	if err := os.WriteFile(m.manifestPath, []byte(good), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n, err := m.ImportTasksFrom(imp)
+	if err != nil || n != 1 {
+		t.Fatalf("清单健康时导入应成功 n=1, got n=%d err=%v", n, err)
 	}
 }

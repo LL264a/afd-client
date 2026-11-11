@@ -223,9 +223,10 @@ type task struct {
 	// SHA-256 完整性校验 (下载完成后后台计算, 以下字段由 t.mu 保护):
 	//   hashState "" | "hashing" | "done" | "failed"
 	//   sha256Hex 完成后的十六进制指纹
-	//   expectSHA256 预期指纹 (非空时自动比对) —— 目前 AFD 面板 /api/files
-	//   还不返回文件指纹, 字段为服务端暴露指纹后预留; 为空则只记录哈希
-	//   供人工比对 (IDM 的"校验"同样依赖外部指纹来源)。
+	//   expectSHA256 预期指纹 (非空时自动比对) —— v0.16.0 起由 fetchExpectSHA
+	//   从 AFD 面板 /api/files/sha256 静默获取, 探测期回填; 面板无此端点或
+	//   非 afd 源时为空, 只记录哈希供人工比对 (IDM 的"校验"同样依赖外部
+	//   指纹来源)。
 	hashState    string
 	sha256Hex    string
 	expectSHA256 string
