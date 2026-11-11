@@ -1426,7 +1426,7 @@ function renderDetail() {
     // 链接页签列**这个任务**的源 (逐源一行, 附各自贡献字节)
     const used = stats.filter(p => p.bytes > 0 || p.segs > 0);
     const rows = used.length
-      ? used.map(p => `<div class="linkrow"><span class="llab">来源 ${esc(p.label)}</span><span class="lurl" style="direction:ltr">${esc(p.label)}</span><span class="lurl" style="flex:none;color:var(--muted)">${fmtSize(p.bytes)}</span></div>`).join("")
+      ? used.map((p, i) => `<div class="linkrow"><span class="llab">来源 ${esc(p.label)}</span><span class="lurl" style="direction:ltr">${esc((d.source_urls || [])[i] || p.label)}</span><span class="lurl" style="flex:none;color:var(--muted)">${fmtSize(p.bytes)}</span></div>`).join("")
       : `<div class="linkrow"><span class="llab">来源</span><span class="lurl" style="direction:ltr;color:var(--muted)">${esc((d.sources || []).join(", ") || d.source || "—")}</span></div>`;
     $("#dt-links").innerHTML = `<div class="card">${rows}
       <div class="linkrow"><span class="llab">说明</span><span class="lurl" style="direction:ltr;color:var(--muted)">分段按来源轮转分配, 单源故障自动切换</span></div></div>`;

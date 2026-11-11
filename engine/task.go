@@ -1232,6 +1232,12 @@ func buildChunks(total, chunkSize int64) []chunk {
 	if chunkSize <= 0 {
 		chunkSize = ChunkSize
 	}
+	// v0.30.4: 段数 ≤ maxChunks —— 自适应 16MB 段下 >64GB 文件会切出 >4096
+	// 段, 超限后 splitChunk 永久拒拆, 慢链路尾段只能整段吃满超时到失败。
+	// 按上限反推最小段长 (超大文件段长相应放大)。
+	if total > chunkSize*maxChunks {
+		chunkSize = (total + maxChunks - 1) / maxChunks
+	}
 	var chunks []chunk
 	for start := int64(0); start < total; start += chunkSize {
 		end := start + chunkSize - 1

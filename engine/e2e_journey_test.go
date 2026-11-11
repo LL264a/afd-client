@@ -5,19 +5,20 @@ package engine
 // 背景: v0.26→v0.30 的 bug 全部是用户实机先发现, 引擎测试抓不到 —— 因为
 // 已有用例都只验证单点行为, 没有一条测试覆盖"用户从复制链接到删任务的
 // 完整旅程"。本文件把这条旅程钉死, 任何一环的语义回归 (添加/开始/暂停/
-// 完成/删除/重启) 都会在测试阶段炸出来, 而不是等用户撞。
+// 重启/恢复/完成/删除/重加) 都会在测试阶段炸出来, 而不是等用户撞。
 //
 // 旅程步骤 (每步对应一个曾经炸掉的 bug):
 //   ① 复制链接     — ExtractURLs 从带噪声文本提取
 //   ② 添加         — StartURL 任务先行, 立即出现在列表 (v0.25.5)
-//   ③ 开始/下载中  — probing 收尾自动启动, Done 推进
-//   ④ 暂停         — 即断流: Done 冻结 (v0.30.1 回归守卫)
-//   ⑤ 继续         — 续传校验后 g 接续到完成
+//   ③ 下载中       — probing 收尾自动启动, Done 推进
+//   ④ 暂停即断流   — Done 冻结 (v0.30.1 pause-cancel 回归守卫)
+//   ⑤ 重启→恢复    — 暂停任务跨重启保留断点, 恢复续传到完成
+//                    (v0.25.3/v0.25.4: "重启任务蒸发"链路)
 //   ⑥ 完成在列表   — 「全部」可见 (v0.30.0 之前 done 会蒸发)
-//   ⑦ 重启保留     — done 任务跨重启仍在列表且不重下 (v0.30.0)
+//   ⑦ 再重启保留   — done 任务跨重启 (v0.30.0)
 //   ⑧ 删除+文件    — RemoveEx(id,true) 任务与磁盘文件一起消失 (v0.28)
-//   ⑨ 重新添加     — 同链接重下 auto-rename 让开 (v0.12)
-//   ⑩ 失败可重加   — error 态不算进行中, 同链接可重新创建 (v0.30.1)
+//   ⑨ 重新添加     — 同链接重下, 同号复用合理 (⑧ 已删)
+//   ⑩ 失败可重加   — error 态不算进行中 (v0.30.1)
 
 import (
 	"math/rand"
@@ -35,9 +36,9 @@ func TestE2E_UserJourney(t *testing.T) {
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
 	}
-	// v0.30.4: 服务端限速的慢服务器 —— 真实网络语义 (TCP 流控: 不读就不发),
-	// 暂停取消后服务器不再发数据 → Done 真冻结。本地回环服务器会把响应
-	// 一次性写进内核缓冲, 取消后"已发出的数据"照样读完, 断言不成立。
+	// 服务端限速慢服务器: 真实网络语义 (TCP 流控: 不读就不发)。本地回环
+	// 服务器会把响应一次性写进内核缓冲, 取消后"已发出的数据"照样读完,
+	// "暂停即断流"断言在那种环境下不成立。
 	srv := httptest.NewServer(&slowRangeServer{payload: payload, delay: 100 * time.Millisecond})
 	defer srv.Close()
 	pageURL := srv.URL + "/j.bin"
@@ -49,6 +50,7 @@ func TestE2E_UserJourney(t *testing.T) {
 	dir := tmpDir(t)
 	_ = m1.SetDownloadDir(dir)
 	_ = m1.SetMaxConcurrent(1) // 单任务独占带宽, 时序可控
+	_ = m1.SetChunkMB(1)       // 4MB → 4 段
 
 	// ① 复制链接: 带噪声文本提取
 	clipboard := "看看这个 https://example.net/page 拿去下 " + pageURL + " 顺便 https://x.co/a.zip"
@@ -63,8 +65,6 @@ func TestE2E_UserJourney(t *testing.T) {
 		t.Fatalf("① 复制链接提取失败: %v", urls)
 	}
 
-	_ = m1.SetChunkMB(1) // 4MB → 4 段, 服务端每段 100ms 延迟
-
 	// ② 添加: 任务先行, 立即出现在列表
 	id, err := m1.StartURL(pageURL, dir, 4)
 	if err != nil {
@@ -74,10 +74,7 @@ func TestE2E_UserJourney(t *testing.T) {
 		t.Fatal("② 任务未出现在列表")
 	}
 
-	// ③ 开始/下载中: Done 推进 (限速已先行设置)
-
-	// ④ 暂停 → 即断流: Done 冻结 (v0.30.1 pause-cancel 回归守卫)
-	waitStatus(t, m1, id, "down")
+	// ③ 下载中: Done 推进
 	for i := 0; i < 100; i++ {
 		var dv TaskView
 		for _, s := range m1.States() {
@@ -90,69 +87,75 @@ func TestE2E_UserJourney(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+
+	// ④ 暂停即断流: Done 冻结 (取消在途请求; v0.30.1 回归守卫)
 	m1.Pause(id)
-	for i := 0; i < 150; i++ {
-		var cur string
-		for _, s := range m1.States() {
-			if s.ID == id {
-				cur = s.Status
-			}
-		}
-		if cur == "paused" {
-			break
-		}
-		if i%10 == 0 {
-			tk := m1.task(id)
-			tk.mu.Lock()
-			t.Logf("%.1fs status=%s paused=%v running=%v errStr=%q fetchCancels=%d",
-				float64(i)*0.1, cur, tk.paused, tk.running, tk.errStr, len(tk.fetchCancels))
-			tk.mu.Unlock()
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	var dv TaskView
+	waitStatus(t, m1, id, "paused")
+	var frozen int64
 	for _, s := range m1.States() {
 		if s.ID == id {
-			dv = s
+			frozen = s.Done
 		}
 	}
-	frozen := dv.Done
 	time.Sleep(1200 * time.Millisecond)
 	for _, s := range m1.States() {
 		if s.ID == id && s.Done != frozen {
-			t.Fatalf("④ 暂停后流量未断: done %d → %d (暂停应立即取消在途请求)", frozen, s.Done)
+			t.Fatalf("④ 暂停后流量未断: done %d → %d", frozen, s.Done)
 		}
 	}
 	t.Logf("④ 暂停即断流 ✓ (frozen=%d)", frozen)
 
-	// ⑤ 继续: 续传校验后接续到完成
-	m1.Resume(id)
-	waitStatus(t, m1, id, "done")
-	t.Log("⑤ 继续后完成 ✓")
-
-	// ⑥ 完成在列表: 引擎 States 持续包含, 成品文件在盘
+	// ⑤ 重启→恢复续传: 暂停任务跨重启保留断点, 恢复后从冻结处接续到完成
+	// (v0.25.3/v0.25.4: "重启任务蒸发"链路)
+	m1 = nil
+	m2, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pausedRestored *TaskView
+	for _, s := range m2.States() {
+		if s.ID == id {
+			pausedRestored = &s
+		}
+	}
+	if pausedRestored == nil || pausedRestored.Status != "paused" {
+		t.Fatalf("⑤ 重启后暂停任务应恢复 (status=%v)", pausedRestored)
+	}
+	if pausedRestored.Done < frozen {
+		t.Fatalf("⑤ 恢复后断点应保留: done %d < 冻结 %d", pausedRestored.Done, frozen)
+	}
+	m2.Resume(id)
+	waitStatus(t, m2, id, "done")
 	var doneView *TaskView
-	for _, s := range m1.States() {
+	for _, s := range m2.States() {
 		if s.ID == id {
 			doneView = &s
 		}
 	}
-	if doneView == nil || doneView.Status != "done" {
-		t.Fatalf("⑥ 完成后任务应留在列表 (v0.30.0), got %+v", doneView)
+	if doneView.Done != payloadSize() {
+		t.Fatalf("⑤ 恢复续传到完成: done %d ≠ %d", doneView.Done, payloadSize())
+	}
+	t.Log("⑤ 暂停→重启→恢复续传到完成 ✓")
+
+	// ⑥ 完成在列表: 引擎 States 持续包含, 成品文件在盘
+	for _, s := range m2.States() {
+		if s.ID == id && s.Status != "done" {
+			t.Fatalf("⑥ 完成后状态异常: %s", s.Status)
+		}
 	}
 	if _, err := os.Stat(doneView.Path); err != nil {
 		t.Fatalf("⑥ 成品文件应在磁盘: %v", err)
 	}
 	t.Log("⑥ 完成在列表 + 文件在盘 ✓")
 
-	// ⑦ 重启保留: 新 Manager (模拟重启), done 任务仍在列表且不重下
-	m1 = nil
-	m2, err := NewManager()
+	// ⑦ 再重启保留: done 任务跨重启 (v0.30.0)
+	m2 = nil
+	m3, err := NewManager()
 	if err != nil {
 		t.Fatal(err)
 	}
 	var restored *TaskView
-	for _, s := range m2.States() {
+	for _, s := range m3.States() {
 		if s.ID == id {
 			restored = &s
 		}
@@ -160,14 +163,13 @@ func TestE2E_UserJourney(t *testing.T) {
 	if restored == nil || restored.Status != "done" {
 		t.Fatalf("⑦ 重启后 done 任务应保留 (v0.30.0), got %+v", restored)
 	}
-	t.Logf("⑦ 恢复任务 id=%s", restored.ID)
 	t.Log("⑦ 重启保留 ✓")
 
 	// ⑧ 删除任务+文件: RemoveEx(id,true) 任务与磁盘文件一起消失
-	if err := m2.RemoveEx(id, true); err != nil {
+	if err := m3.RemoveEx(id, true); err != nil {
 		t.Fatalf("⑧ RemoveEx: %v", err)
 	}
-	for _, s := range m2.States() {
+	for _, s := range m3.States() {
 		if s.ID == id {
 			t.Fatal("⑧ 删除后任务应从列表消失")
 		}
@@ -177,33 +179,31 @@ func TestE2E_UserJourney(t *testing.T) {
 	}
 	t.Log("⑧ 删除任务+文件 ✓")
 
-	// ⑨ 重新添加: 同链接重下, auto-rename 让开
-	id2, err := m2.StartURL(pageURL, dir, 4)
+	// ⑨ 重新添加: ⑧ 已删旧任务, 同号复用合理
+	id2, err := m3.StartURL(pageURL, dir, 4)
 	if err != nil {
 		t.Fatalf("⑨ 重新添加: %v", err)
 	}
-	waitStatus(t, m2, id2, "done")
-	// ⑧ 已删除旧任务 → ⑨ 重加同号复用合理; 断言新任务有效且在列表
-	t.Logf("⑨ 新任务 id=%s", id2)
-	if id2 == "" {
-		t.Fatal("⑨ 重下应产生有效任务")
-	}
-	t.Log("⑨ 重新添加 ✓")
+	waitStatus(t, m3, id2, "done")
+	t.Logf("⑨ 重新添加 ✓ (id=%s)", id2)
 
 	// ⑩ 失败可重加: error 态不算进行中 (v0.30.1 语义收敛)
 	srv404 := httptest.NewServer(http.NotFoundHandler())
 	defer srv404.Close()
-	id3, err := m2.StartURL(srv404.URL+"/x.bin", dir, 2)
+	id3, err := m3.StartURL(srv404.URL+"/x.bin", dir, 2)
 	if err != nil {
 		t.Fatalf("⑩ 失败任务创建: %v", err)
 	}
-	waitStatus(t, m2, id3, "error")
-	if at := m2.ActiveTaskByURL(srv404.URL + "/x.bin"); at.Active {
+	waitStatus(t, m3, id3, "error")
+	if at := m3.ActiveTaskByURL(srv404.URL + "/x.bin"); at.Active {
 		t.Fatalf("⑩ error 任务不应算进行中 (阻塞重加): %+v", at)
 	}
 	t.Log("⑩ 失败可重加 ✓")
 
 	// 收尾
-	m2.RemoveEx(id2, true)
-	m2.RemoveEx(id3, false)
+	m3.RemoveEx(id2, true)
+	m3.RemoveEx(id3, false)
 }
+
+// payloadSize: 旅程任务的固定大小。
+func payloadSize() int64 { return 4 << 20 }

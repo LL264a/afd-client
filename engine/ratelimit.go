@@ -63,16 +63,17 @@ func (r *RateLimiter) Wait(ctx context.Context, n int64) error {
 	// 快照持锁 (与 SetRate 并发安全)
 	r.mu.Lock()
 	rate := r.rate
+	burst := r.burst
 	r.mu.Unlock()
 	if rate <= 0 || n <= 0 {
 		return nil
 	}
-	// n 超过 burst: 分片消费
-	for n > r.burst {
-		if err := r.waitLocked(ctx, r.burst); err != nil {
+	// n 超过 burst: 分片消费 (burst 快照 —— 循环条件锁外读会撕裂)
+	for n > burst {
+		if err := r.waitLocked(ctx, burst); err != nil {
 			return err
 		}
-		n -= r.burst
+		n -= burst
 	}
 	return r.waitLocked(ctx, n)
 }
