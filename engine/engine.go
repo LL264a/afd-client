@@ -170,6 +170,8 @@ type Manager struct {
 
 	// manifestMu: 串行化任务清单的落盘 (见 saveManifest)。
 	manifestMu sync.Mutex
+	// createMu: 串行化任务创建 (查重→冲突改名→注册的原子性, v0.31.0)。
+	createMu sync.Mutex
 
 	// 「下载完成后动作」(全部任务结束且无暂停任务时触发一次; 新任务启动时复位)
 	onAllDoneFn    func(action string)
@@ -412,12 +414,14 @@ func (m *Manager) speedLoop() {
 
 // SetSpeedSchedule: 设置计划限速规则文本 (每行 "HH:MM-HH:MM MB/s")。
 // 空文本 = 清除计划, 回落全局限速。立即生效。
-func (m *Manager) SetSpeedSchedule(text string) error {
+func (m *Manager) SetSpeedSchedule(text string) (int, error) {
+	n := len(parseSpeedSchedule(text))
 	m.mu.Lock()
 	m.conf.SpeedSchedule = text
 	m.mu.Unlock()
 	m.applyRateLimit()
-	return m.conf.save()
+	_ = m.conf.save()
+	return n, nil
 }
 
 // SpeedScheduleNow: 当前生效限速 (MB/s, 0 = 不限) —— 设置页展示用。
@@ -964,6 +968,11 @@ func (m *Manager) loadManifest() {
 		rel := e.RelPath
 		if rel == "" {
 			rel = e.Name
+		}
+		// v0.31.0: 路径穿越守卫 —— 导入的清单是外部数据, rel 里的 ../ 或
+		// 绝对路径会把半截文件写到任意位置 (实现文件即执行)。非法条目跳过。
+		if _, err := cleanRelPath(rel); err != nil {
+			continue
 		}
 		outPath := filepath.Join(e.OutDir, filepath.FromSlash(rel))
 		id := e.ID
@@ -1629,6 +1638,11 @@ func (m *Manager) requestStart(t *task) {
 // startAt: 定时开始 (v0.20.0; 零值 = 立即, 未来时刻 = scheduled 状态等巡回)。
 // validator: 远端文件变更校验串 (v0.25.4; ETag/Last-Modified, 续传比对用)。
 func (m *Manager) createTask(name, relPath string, sources []Source, outDir string, conns int, size int64, stream bool, policy, expectSHA string, startAt time.Time, hls []hlsSegment, validator string, deferStart bool) (string, error) {
+	// v0.31.0: createTask 串行化 —— 批量导入 8 路并发时, 查重/冲突改名/注册
+	// 不在同一临界区, 两个 goroutine 的 os.Stat 都落空会拿到相同 outPath,
+	// 交错写坏同一文件。创建是快路径 (探测已全部异步化), 全程互斥无碍。
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
 	if conns < 1 {
 		conns = 1
 	}
@@ -1688,7 +1702,15 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 	}
 
 	chunkSize := m.chunkSize()
+	// v0.30.5: 定号在 newTask 之前并撞号递增 —— 旧实现先 newTask 再在注册
+	// 循环里改局部 id, 不回写 t.id → 新任务顶着恢复任务的旧 ID 运行
+	// (前端全部操作错位 / 清单双 m001 / 排队永远排不到)
+	m.mu.Lock()
 	id := fmt.Sprintf("m%03d", m.counter.Add(1))
+	for m.tasks[id] != nil {
+		id = fmt.Sprintf("m%03d", m.counter.Add(1))
+	}
+	m.mu.Unlock()
 	t := m.newTask(id, name, relPath, outPath, conns, sources, size, buildChunks(size, chunkSize))
 	t.stream = stream
 	t.chunkSize = chunkSize
@@ -1713,12 +1735,7 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 		t.pinHost = sourceHost(sources[0])
 	}
 
-	// v0.30.4: 清单恢复的任务 (含 done) 可能占用同号 id —— 撞号则递增,
-	// 否则直接覆盖刚恢复的任务 (E2E ⑨: 重启后重下同链接 id2==id)。
 	m.mu.Lock()
-	for m.tasks[id] != nil {
-		id = fmt.Sprintf("m%03d", m.counter.Add(1))
-	}
 	m.tasks[id] = t
 	m.order = append(m.order, id)
 	m.mu.Unlock()

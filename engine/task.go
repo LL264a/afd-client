@@ -787,7 +787,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		t.mu.Lock()
 		t.fetchCancels = append(t.fetchCancels, ph)
 		t.mu.Unlock()
-		data, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end, t.pinHost, t.blockedSnapshot())
+		data, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end, t.pinHost, t.blockedSnapshot(), t.size)
 		cancel()
 		t.mu.Lock()
 		for i, c := range t.fetchCancels {
@@ -1385,6 +1385,17 @@ func buildHLSChunks(n int) []chunk {
 
 // hlsWorker: HLS 分段抓取循环 (并发下载, 交给按序写入者记账)。
 func (t *task) hlsWorker(m *Manager, cl *Client, gen int) {
+	// v0.30.3 的 hlsWorkers 计数只 Store 从不递减 → 写入者的"worker 全灭"
+	// 分支永不触发 (死代码), 全部 worker 失败退出后写入者永远卡 cond.Wait,
+	// 任务假死 "down" 且槽位泄漏。v0.30.3 补丁补全: 每条退出路径递减+唤醒。
+	defer func() {
+		t.hlsWorkers.Add(-1)
+		t.mu.Lock()
+		if t.hlsCond != nil {
+			t.hlsCond.Broadcast()
+		}
+		t.mu.Unlock()
+	}()
 	for {
 		if t.stale(gen) {
 			return

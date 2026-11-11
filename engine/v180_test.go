@@ -66,7 +66,7 @@ func TestV180_Integration(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 计划: 全天限 1MB/s (范围 00:00-24:00 当日不跨)
-	if err := m.SetSpeedSchedule("00:00-23:59 1"); err != nil {
+	if _, err := m.SetSpeedSchedule("00:00-23:59 1"); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.SpeedScheduleNow(); got != 1 {
@@ -97,7 +97,7 @@ func TestV180_Integration(t *testing.T) {
 		t.Fatalf("计划限速 1MB/s 下 4MB 只用了 %v —— 限速没生效", el)
 	}
 	// 清除计划 → 生效值回落 (全局 0 = 不限); 令牌桶应被撤掉
-	if err := m.SetSpeedSchedule(""); err != nil {
+	if _, err := m.SetSpeedSchedule(""); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.SpeedScheduleNow(); got != 0 {

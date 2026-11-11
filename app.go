@@ -256,7 +256,11 @@ func (a *App) SetPinEntry(on bool) error { return a.manager.SetPinEntry(on) }
 func (a *App) SetSpeedLimitMBps(n int) error { return a.manager.SetSpeedLimitMBps(n) }
 
 // SetSpeedSchedule v0.18.0: 计划限速规则文本 (每行 "HH:MM-HH:MM MB/s")。
-func (a *App) SetSpeedSchedule(text string) error { return a.manager.SetSpeedSchedule(text) }
+// v0.31.0: 返回可解析规则数 (0 = 全部坏行, 前端提示而非假成功)。
+func (a *App) SetSpeedSchedule(text string) (int, error) {
+	n, err := a.manager.SetSpeedSchedule(text)
+	return n, err
+}
 
 // SetTaskNodeBlocked v0.19.0: 任务级禁用/启用供流节点。
 func (a *App) SetTaskNodeBlocked(id, host string, blocked bool) error { return a.manager.SetTaskNodeBlocked(id, host, blocked) }

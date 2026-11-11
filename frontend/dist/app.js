@@ -47,8 +47,8 @@ function toast(msg) {
 function notify(title, body) {
   try {
     const rt = window.runtime;
-    if (rt && rt.NotificationsRequest) {
-      rt.NotificationsRequest({ id: "afd-" + Date.now(), title: title, body: body });
+    if (rt && rt.SendNotification) {
+      rt.SendNotification({ id: "afd-" + Date.now(), title: title, body: body });
     }
   } catch (e) { /* 不支持就当没通知 */ }
 }
@@ -1291,8 +1291,8 @@ function renderList() {
       try { await App.SetTaskQueue(dq.dataset.dtid, dq.value); toast("已移到队列 " + dq.value); } catch (e) { toast("失败: " + e); }
     });
   }
-  const sp = tasks.filter(t => t.status === "down").reduce((a, t) => a + t.speed, 0);
-  $("#gs-text").textContent = sp.toFixed(1) + " MB/s";
+  const sp = tasks.filter(t => t.status === "down").reduce((a, t) => a + Math.max(0, t.speed), 0);
+  $("#gs-text").textContent = Math.max(0, sp).toFixed(1) + " MB/s";
   $("#global-speed").classList.toggle("live", sp > 0);
   // 筛选行的速度显示 (v0.26.1: 速度曲线 canvas 改纯文本)
   const sn = $("#speed-now-text");
@@ -1325,7 +1325,8 @@ function renderDetail() {
     : d.status === "queued" ? "排队中"
     : d.status === "probing" ? "探测中"
     : d.status === "scheduled" ? "定时中"
-    : d.status === "error" ? "失败" : "完成";
+    : d.status === "error" ? "失败"
+    : d.hashing ? "校验中…" : "完成";
   $$(".dtab").forEach(t => {
     t.classList.toggle("active", t.dataset.dt === curTab);
     t.setAttribute("aria-selected", t.dataset.dt === curTab ? "true" : "false");
@@ -1596,7 +1597,10 @@ async function openConfirm(lines, adv) {
   try {
     const p = await App.ProbeURL(lines[0]);
     if (!confirmCtx || confirmCtx.seq !== seq) return; // 已取消/已被新复制取代
-    $("#cf-name").value = p.name;
+    // v0.31.0: 用户已输入的自定义名不被探测回填覆盖
+    if (!$("#cf-name").value.trim()) {
+      $("#cf-name").value = p.name;
+    }
     $("#cf-size").textContent = p.size > 0 ? fmtSize(p.size) : "大小未知";
     $("#cf-range").textContent = p.range_ok ? "支持分段" : "不支持分段 · 单流";
     let warn = "";
@@ -2439,8 +2443,8 @@ if (dblSel) dblSel.addEventListener("change", async () => {
 const schedEl = $("#set-speed-sched"), schedBtn = $("#btn-speed-sched");
 if (schedBtn) schedBtn.addEventListener("click", async () => {
   try {
-    await App.SetSpeedSchedule(schedEl.value);
-    toast("计划限速已应用");
+    const n = await App.SetSpeedSchedule(schedEl.value);
+    toast(n > 0 ? `计划限速已应用 (${n} 条规则)` : "没有可识别的规则 — 已回落全局限速");
     refreshSchedNow();
   } catch (err) { toast("保存失败: " + err); }
 });
@@ -2459,8 +2463,11 @@ function bindV23Settings() {
   if (sb && !sb.dataset.bound) {
     sb.dataset.bound = "1";
     sb.addEventListener("click", async () => {
-      const host = $("#siteauth-host").value.trim(), hd = $("#siteauth-headers").value.trim();
+      let host = $("#siteauth-host").value.trim(), hd = $("#siteauth-headers").value.trim();
       if (!host || !hd) { toast("host 与请求头都要填"); return; }
+      // v0.31.0: 带 scheme 自动剥掉 — 匹配端比较的是 u.Host (永不含 scheme),
+      // 带协议保存会"看似成功"但永不匹配 (防盗链站点全部 403)
+      host = host.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
       try { await App.SetSiteAuth(host, hd); toast("站点认证已保存 (新任务自动带)"); $("#siteauth-host").value = ""; $("#siteauth-headers").value = ""; renderSiteAuths(); } catch (e) { toast("失败: " + e); }
     });
     $("#siteauth-list").addEventListener("click", async (e) => {
@@ -2488,7 +2495,11 @@ function bindV23Settings() {
     }
 
     $("#btn-tasks-import").addEventListener("click", async () => {
-      try { const n = await App.ImportTasksDialog(); if (n > 0) { toast("已导入 " + n + " 个任务 (暂停态, 点继续开始)"); pollTasks(); } } catch (e) { toast("导入失败: " + e); }
+      try {
+        const n = await App.ImportTasksDialog();
+        if (n > 0) { toast("已导入 " + n + " 个任务 (暂停态, 点继续开始)"); pollTasks(); }
+        else { toast("没有新任务 (全部已存在或条目无效)"); }
+      } catch (e) { toast("导入失败: " + e); }
     });
   }
 }
@@ -2623,9 +2634,12 @@ document.body.addEventListener("click", async (e) => {
     // v0.25.0: ZIP 内容预览
     try {
       const items = await App.ZipPreview(b.dataset.path);
-      const rows = items.map(z => `<div style="display:flex;gap:8px;padding:4px 8px;border-bottom:1px solid var(--border);font-size:12px">
+      const MAX_SHOWN = 1200; // v0.31.0: 大压缩包几万条目一次性 innerHTML 卡死 UI
+      const shown = items.slice(0, MAX_SHOWN);
+      const rows = shown.map(z => `<div style="display:flex;gap:8px;padding:4px 8px;border-bottom:1px solid var(--border);font-size:12px">
         <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr">${esc(z.name)}</span>
-        <span style="color:var(--muted);flex:none">${fmtSize(z.size)}</span></div>`).join("");
+        <span style="color:var(--muted);flex:none">${fmtSize(z.size)}</span></div>`).join("") +
+        (items.length > MAX_SHOWN ? `<div style="padding:8px;text-align:center;color:var(--muted);font-size:12px">仅显示前 ${MAX_SHOWN} 项 (共 ${items.length} 项)</div>` : "");
       showToastDialog("ZIP 内容 (" + items.length + " 个条目)", rows || "空压缩包");
     } catch (err) { toast("预览失败: " + err); }
     return;
@@ -2874,8 +2888,8 @@ $("#sched-q-add").addEventListener("click", async () => {
 });
 $("#sched-speed-apply").addEventListener("click", async () => {
   try {
-    await App.SetSpeedSchedule($("#sched-speed").value);
-    toast("计划限速已应用");
+    const n = await App.SetSpeedSchedule($("#sched-speed").value);
+    toast(n > 0 ? `计划限速已应用 (${n} 条规则)` : "没有可识别的规则 — 已回落全局限速");
     renderSched();
   } catch (err) { toast("保存失败: " + err); }
 });

@@ -441,6 +441,21 @@ func (m *Manager) RenameLocalFile(oldPath, newName string) error {
 	if _, err := os.Stat(dst); err == nil {
 		return errors.New("同名文件已存在")
 	}
+	// v0.31.0: 活动任务占用该文件 → 拒绝改名 (旧版放行: 任务照旧路径
+	// 继续写 → 改名产物成孤儿副本 + 断点错位 + 重启后从零重下旧名字)。
+	// 完成态任务不拦 (文件已完封)。
+	m.mu.Lock()
+	for _, other := range m.tasks {
+		other.mu.Lock()
+		samePath := strings.EqualFold(other.outPath, abs)
+		st := other.status()
+		other.mu.Unlock()
+		if samePath && st != "done" {
+			m.mu.Unlock()
+			return errors.New("该文件正被下载任务使用 — 请先移除任务再改名")
+		}
+	}
+	m.mu.Unlock()
 	if err := os.Rename(abs, dst); err != nil {
 		return err
 	}

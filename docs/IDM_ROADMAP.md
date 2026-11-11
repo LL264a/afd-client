@@ -40,6 +40,51 @@
 面板 `/api/files` 目前不返回 sha256 (`/api/adopt` 有返回), 等服务端在文件
 列表/详情 API 里暴露指纹后, 客户端 `task.expectSHA256` 字段一接即通。
 
+## 二·二十七、v0.31.0 —— 第三轮全盘扫描 (竞态检测器 + 三路子代理, 17 项)
+
+新武器: go test -race 全量竞态检测 (exit 0, 测试覆盖内无竞态) + 三路子代理
+(竞态锁序代码级 / HLS·FTP·update 管线 / 前端深层交互 + 边界输入)。
+
+**P1**
+1. createTask 撞号不回写 t.id — 上轮撞号递增只改局部变量, 新任务顶着恢复
+   任务的旧 ID 运行 (前端操作错位/清单双 m001/排队永远排不到)。定号挪到
+   newTask 之前。
+2. 暂停取消在途请求的 Canceled 身份被 fetchRange 折叠进 errShortRead →
+   pausedByUser 分支永不触发, 一次暂停触发拆段+源速率减半 (大段红利持久
+   退化)。双 %w 保留身份, 暂停取消原样上抛。
+3. hlsWorkers 计数只 Store 从不递减 → "worker 全灭"分支死代码, HLS 全部
+   worker 失败退出后写入者永远卡 cond.Wait (任务假死)。每条退出路径递减
+   +唤醒; 写盘失败路径补 Broadcast。
+4. SetQueueLimit 绑定 v0.23.0 起没暴露 (调度面板改队列并发整体失效)。
+**P2**
+5. createTask 串行化 (createMu): 并发批量导入同名镜像, 查重/冲突改名/注册
+   不在同一临界区 → 两个任务拿到相同 outPath 交错写坏同一文件。
+6. loadManifest 路径穿越: 导入的清单 rel 含 ../ 或绝对路径 → 半截文件写
+   任意位置 (实现文件即执行)。cleanRelPath 守卫。
+7. sanitizeFileName Windows 加固: 保留设备名 (CON/NUL/COM1.. 写盘字节
+   静默丢弃)/尾点尾空格 (落盘名错位)/超长截断 (保留扩展名)。
+8. fetchRange Content-Range 总长漂移守卫 (运行中 302 换节点副本大小不同 →
+   版本混杂损坏文件静默落盘; 旧版只比起点)。
+9. RenameLocalFile 拒绝活动任务占用的文件 (旧版放行: 任务照旧路径写 →
+   改名产物孤儿 + 断点错位 + 重启从零重下)。
+10. SetSpeedSchedule 返回可解析规则数 — 全部坏行不再假成功"已应用"。
+11. 系统通知 API 修正 (NotificationsRequest 是 v3 命名 → SendNotification,
+    下载完成/失败通知从未弹过)。
+12. config.save 序列化挪进 c.mu (上轮漏修, 本轮落地)。
+**P3**
+13. 清空历史两步确认 (旧版一键清 500 条不可恢复) + await。
+14. cf-name 探测回填不覆盖用户输入的自定义名。
+15. ZIP 预览 1200 上限 (大压缩包几万行 innerHTML 卡死 UI)。
+16. 历史 SHA 复制走带降级的 copyText (clipboard 失败不再假成功)。
+17. 导入 n=0 提示 (全部已存在/无效不再无反应)。
+18. 站点认证 host 带 scheme 自动剥 (保存成功但永不匹配的静默 403)。
+19. 详情页哈希中状态胶囊 ("校验中…"不再与 SHA 行矛盾)。
+20. 速度负数守卫 (单流重试清零 doneBytes 的 -x.x MB/s) / pct 钳制。
+21. 详情"链接"页签显示真实 URL (旧版两列都是标签) + Remove 清排队残留 +
+    task.go removed 快照 + pinHost 耗尽文案。
+
+**回归**: 引擎全量 ok + 契约全绿 + E2E 旅程十步。竞态检测器全量跑 exit 0。
+
 ## 二·二十六、v0.30.4 补记 —— 旅程测试升级为"暂停→重启→恢复"
 
 E2E 旅程测试补充第 ⑤ 步: 暂停 → 重启 → 恢复续传到完成 (你最早踩的

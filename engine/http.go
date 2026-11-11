@@ -769,7 +769,7 @@ func (c *Client) maybeSideProbe(loc string, blocked map[string]bool) {
 // 只认 206: 服务器回 200 说明它忽略了 Range, 把整份 body 按偏移写盘会
 // 写坏文件 —— 这种情况返回 errRangeUnsupported, 由上层改走单流。
 // pinHost 非空 = 锁定入口节点 (见 redirectClient)。
-func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pinHost string, blocked map[string]bool) ([]byte, string, error) {
+func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pinHost string, blocked map[string]bool, expectTotal int64) ([]byte, string, error) {
 	// v0.24.0: FTP 源 — REST 偏移 + RETR (服务端断点)
 	if s.Kind == "ftp" || strings.HasPrefix(s.URL, "ftp://") {
 		want := end - start + 1
@@ -831,6 +831,14 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 		if got := contentRangeStart(cr); got >= 0 && got != start {
 			return nil, host, fmt.Errorf("%w: 期望 %d 实得 %d", errBadContentRange, start, got)
 		}
+		// v0.31.0: 运行中副本漂移守卫 —— 302 把段调度到另一台节点, 该节点
+		// 副本被替换成不同大小 (集群降级常态) → 起点正确但总长不同, 旧版
+		// 无人检查, 版本混杂的损坏文件静默落盘。
+		if expectTotal > 0 {
+			if total := contentRangeTotal(cr); total > 0 && total != expectTotal {
+				return nil, host, fmt.Errorf("%w: 文件总长漂移 期望 %d 实得 %d (源副本已变更)", errBadContentRange, expectTotal, total)
+			}
+		}
 	}
 	want := end - start + 1
 	// 看门狗观测点在限速器内侧 (socket 层) —— 见 stallReader 注释。
@@ -843,12 +851,18 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 	buf := make([]byte, want)
 	nr, err := io.ReadFull(body, buf)
 	if err != nil {
+		// v0.30.4: 保留取消/超时身份 (双 %w) —— Pause 取消在途请求时,
+		// runChunk 的 pausedByUser 分支靠 errors.Is(err, context.Canceled)
+		// 识别; 旧版折叠进 errShortRead 后身份丢失 → 暂停被当成传输失败,
+		// 触发拆段 + 源速率减半 (一次暂停摧毁大段红利且持久退化)。
 		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
 			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			// 传输中途断开 —— 大概率是"段太大 / 链路太慢 / 连接僵死 (看门狗)"。
-			// 交给上层拆段重试; 同时衰减该 host 的吞吐 EWMA (自适应避让的输入)。
 			c.decayHostThroughput(host)
-			return nil, host, fmt.Errorf("%w: 短读 %d/%d", errShortRead, nr, want)
+			if errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				// 用户暂停的取消: 原样上抛 (paused 分支收尾), 不拆段不罚速
+				return nil, host, err
+			}
+			return nil, host, fmt.Errorf("%w: 短读 %d/%d (%w)", errShortRead, nr, want, err)
 		}
 		return nil, host, err
 	}

@@ -451,7 +451,7 @@ setTimeout(() => {
     check(ovHtmlV1312.includes("afd.ll264a.xyz"), "概览来源行列出 302 节点 HK");
     check(ovHtmlV1312.includes("afd.ll264a.xin"), "概览来源行列出配置源 SZ");
 
-    check(appjs.includes("NotificationsRequest"), "app.js 调用系统通知 API (下载完成)");
+    check(appjs.includes("rt.SendNotification"), "app.js 调用系统通知 API (Wails v2 SendNotification)");
 
     // --- 设置页 ---
     global.__renderSettings();
