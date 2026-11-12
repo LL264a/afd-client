@@ -1,4 +1,4 @@
-# afd-client 项目交接说明 (v0.35.0, 2026-11-12)
+# afd-client 项目交接说明 (v0.35.1, 2026-11-13)
 
 > 给新会话的完整交接: 项目是什么 / 现在什么状态 / 改代码前必读的约束 /
 > 测试防线怎么用 / 遗留清单。新会话开场把本文件喂给 AI 即可续上。
@@ -18,11 +18,11 @@ Go 引擎 (纯标准库) + 手写 JS 前端 (无框架, `frontend/dist/app.js` �
   跑 `build\installer\build-installer.ps1`)
 - 相关仓库: `E:\Work\DeepSeek\afd` (服务端, 不常动)
 
-## 二、当前状态 (v0.35.0)
+## 二、当前状态 (v0.35.1)
 
-- 运行中: 客户端含 v0.26→v0.35.0 全部修复
-- **四轮全盘扫描共修复 90+ 项 bug**, 全部清单在 `docs/IDM_ROADMAP.md`
-  二·二十二 ~ 二·三十一 节
+- 运行中: 客户端含 v0.26→v0.35.1 全部修复
+- **四轮全盘扫描 + 一轮真机 GUI 扫描共修复 95+ 项 bug**, 全部清单在
+  `docs/IDM_ROADMAP.md` 二·二十二 ~ 二·三十二 节
 - **v0.34.0 逻辑审计** (三路子代理, 2×P1+8×P2+13×P3): HLS 跨重启恢复
   (此前半成品续传会被 m3u8 文本覆写) / HLS 写盘失败 worker 无限重下挂死 /
   queued 僵尸 / Pause 复活 / qActive 错位 / writeErr 虚账 / 200 漂移守卫 /
@@ -32,6 +32,10 @@ Go 引擎 (纯标准库) + 手写 JS 前端 (无框架, `frontend/dist/app.js` �
 - **v0.35.0 收尾批**: FTP 流式化 (流式不变量覆盖全部协议) / States 减负
   (日志+段表拆 TaskDetail 按需拉) / Esc 显式对话框栈 / 206 缺 Content-Range
   严守 / versionLess dev / 导入 OutDir 钳制 / 设置页绑定解耦
+- **v0.35.1 真机 GUI 驱动扫描** (Computer Use 跑真实客户端):
+  探测定型后不落状态→崩溃恢复降级单流重下整个文件 (已修) / 清单不记未完成
+  任务 size→状态文件缺失时恢复降级 (已修) / 本地文件行内删除无确认框
+  (v0.34.0 半修, 已补全)
 - **真机 GUI 测试已做** (Computer Use): 剪贴板旅程/暂停续传/批量/删除
   全链路逐字节校验通过 (测试床脚本在 E:\Work\DeepSeek\tools\gui-test\)
 - 测试防线三层 (全部绿): 契约测试 (`node frontend/guest_task_render_test.js`)
