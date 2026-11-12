@@ -164,6 +164,8 @@ export function StartURLAsAdvanced(arg1:string,arg2:string,arg3:string,arg4:numb
 
 export function StartURLBatch(arg1:Array<string>,arg2:string,arg3:number):Promise<Array<engine.BatchResult>>;
 
+export function TaskDetail(arg1:string):Promise<engine.TaskDetailView>;
+
 export function TaskStates():Promise<Array<engine.TaskView>>;
 
 export function Unauthorized():Promise<boolean>;

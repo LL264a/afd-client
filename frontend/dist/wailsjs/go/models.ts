@@ -555,6 +555,40 @@ export namespace engine {
 	        this.id = source["id"];
 	    }
 	}
+	export class TaskDetailView {
+	    id: string;
+	    logs: string[];
+	    chunks: ChunkView[];
+	
+	    static createFrom(source: any = {}) {
+	        return new TaskDetailView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.logs = source["logs"];
+	        this.chunks = this.convertValues(source["chunks"], ChunkView);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class TaskView {
 	    id: string;
 	    name: string;
@@ -571,7 +605,6 @@ export namespace engine {
 	    per_node: NodeStatView[];
 	    sources?: string[];
 	    health?: SourceHealthView[];
-	    chunks: ChunkView[];
 	    sha256?: string;
 	    hashing?: boolean;
 	    verify?: string;
@@ -582,7 +615,6 @@ export namespace engine {
 	    retry_in?: number;
 	    start_at?: string;
 	    queue?: string;
-	    logs?: string[];
 	
 	    static createFrom(source: any = {}) {
 	        return new TaskView(source);
@@ -605,7 +637,6 @@ export namespace engine {
 	        this.per_node = this.convertValues(source["per_node"], NodeStatView);
 	        this.sources = source["sources"];
 	        this.health = this.convertValues(source["health"], SourceHealthView);
-	        this.chunks = this.convertValues(source["chunks"], ChunkView);
 	        this.sha256 = source["sha256"];
 	        this.hashing = source["hashing"];
 	        this.verify = source["verify"];
@@ -616,7 +647,6 @@ export namespace engine {
 	        this.retry_in = source["retry_in"];
 	        this.start_at = source["start_at"];
 	        this.queue = source["queue"];
-	        this.logs = source["logs"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

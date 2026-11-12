@@ -326,6 +326,10 @@ export function StartURLBatch(arg1, arg2, arg3) {
   return window['go']['main']['App']['StartURLBatch'](arg1, arg2, arg3);
 }
 
+export function TaskDetail(arg1) {
+  return window['go']['main']['App']['TaskDetail'](arg1);
+}
+
 export function TaskStates() {
   return window['go']['main']['App']['TaskStates']();
 }
