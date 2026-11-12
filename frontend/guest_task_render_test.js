@@ -548,6 +548,15 @@ setTimeout(() => {
     check(appjs.includes("已移除任务记录 (文件保留)"), "不勾选的 toast (文件保留)");
     check(appjs.includes("已为你定位任务"), "点下载遇到进行中任务 → 跳转定位 (不再只是拒绝)");
 
+    // --- 本地文件删除一律确认 (v0.35.1: 行内垃圾桶/批量 曾是单击即删) ---
+    check(appjs.includes("此操作不可恢复 — 文件直接从磁盘删除, 不进回收站"),
+      "本地文件删除有不可恢复警示 (行内/批量/右键 三路统一)");
+    const delSeg = appjs.slice(appjs.indexOf('closest("[data-lib-delfile]")'), appjs.indexOf('closest("[data-lib-delsrv]")'));
+    check(delSeg.includes("askDeleteConfirm"),
+      "行内垃圾桶删除走确认框 (旧版单击即删)");
+    check(appjs.includes('$(\"#loc-delbatch\").addEventListener("click", () => {'),
+      "本地批量删除不再 async 即点即删 (走确认框)");
+
     // --- 详情页状态胶囊不再带速度 (v0.28.1: 大进度条里已有, 头部重复) ---
     check(appjs.includes('$("#dt-status").textContent = d.status === "down" ? "下载中"'),
       "详情页头部状态胶囊只报状态不带速度");

@@ -959,6 +959,10 @@ func (m *Manager) saveManifest() {
 			e.Done = true
 			e.Size = t.size
 			e.SHA = t.sha256Hex
+		} else if t.size > 0 {
+			// v0.35.1: 未完成任务也记 size —— 状态文件缺失/损坏时, 恢复靠
+			// 清单里的真实大小, 不会因"大小未知"降级成单流重下整个文件。
+			e.Size = t.size
 		}
 		// v0.30.1: sources/nameMap 快照进锁内 —— t.sources 是 finalizeProbing
 		// 在 t.mu 下整体替换的切片, 锁外读 = slice 头撕裂读 (可越界)
@@ -1117,6 +1121,23 @@ func (m *Manager) loadManifest() {
 		//    (size 未知, 用户点继续即下载; 多源能力本就来自单 URL 场景不损失)。
 		if size == 0 {
 			size = st.Size
+		}
+		// v0.35.1: 清单里的 size 兜底 —— 状态文件缺失/损坏时, 用清单记录
+		// 的真实大小重建段表 (不再因"大小未知"降级单流, 整文件重下)。
+		if size == 0 && e.Size > 0 && !e.HLS {
+			size = e.Size
+			st.Chunks = make([]chunkState, 0, 1)
+			st.Size = e.Size
+			// 段表按清单里的段长重建 (下面统一走 newTask 路径, 不重复建任务代码)
+			if e.ChunkSize > 0 {
+				for off := int64(0); off < size; off += e.ChunkSize {
+					end := off + e.ChunkSize - 1
+					if end > size-1 {
+						end = size - 1
+					}
+					st.Chunks = append(st.Chunks, chunkState{Start: off, End: end})
+				}
+			}
 		}
 		if size == 0 && !e.Stream && !e.HLS {
 			e.Stream = true
@@ -2175,6 +2196,12 @@ func (m *Manager) finalizeProbing(t *task, sources []Source, relPath string) {
 	// v0.34.0: 探测定型结果回写清单 —— 旧版 Stream/Conns/ChunkSize 停在
 	// 创建时的值, 单流任务重启被当成"1 字节分段任务"恢复 (审计 P2)。
 	m.saveManifest()
+	// v0.35.1: 定型后立刻落一次断点状态 —— 段表与真实大小此前只在**首个段
+	// 完成**时才写盘 (saveStateDebounced), 大文件慢速下这个窗口可达十几秒:
+	// 期间崩溃 → 状态文件仍是创建时的 {size:0, chunks:[]} → 重启恢复按
+	// "大小未知" 降级成**单流** (分段续传信息全丢, 整文件重下)。这里补
+	// 一次同步写, 成本一次小文件写盘。
+	t.saveState()
 	m.finishProbingAndStart(t)
 }
 

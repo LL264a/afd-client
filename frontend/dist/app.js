@@ -972,15 +972,22 @@ $("#dl-delbatch").addEventListener("click", () => {
     true);
 });
 
-// 本地批量删除: 即点即删 (管理本机文件, 无需弹窗)
-$("#loc-delbatch").addEventListener("click", async () => {
+// 本地批量删除: 弹确认框 (v0.35.1 —— 旧版即点即删, 误选即永久丢失;
+// 与右键/行内路径统一)
+$("#loc-delbatch").addEventListener("click", () => {
   if (!locSel.size) return;
   const paths = Array.from(locSel);
-  const results = await Promise.allSettled(paths.map(p => App.DeleteLocalFile(p)));
-  const fail = results.filter(r => r.status === "rejected").length;
-  locSel.clear();
-  await refreshLibrary(libPath);
-  toast(fail ? `已删除 ${paths.length - fail} 个 · ${fail} 个失败` : `已删除 ${paths.length} 个本地文件`);
+  askDeleteConfirm(
+    `将永久删除所选的 ${paths.length} 个本地文件。`,
+    async () => {
+      const results = await Promise.allSettled(paths.map(p => App.DeleteLocalFile(p)));
+      const fail = results.filter(r => r.status === "rejected").length;
+      locSel.clear();
+      await refreshLibrary(libPath);
+      toast(fail ? `已删除 ${paths.length - fail} 个 · ${fail} 个失败` : `已删除 ${paths.length} 个本地文件`);
+    },
+    "⚠ 此操作不可恢复 — 文件直接从磁盘删除, 不进回收站",
+    false);
 });
 
 // 服务器批量删除: 弹窗确认 (连同集群所有节点)
@@ -1038,13 +1045,22 @@ document.body.addEventListener("click", async (e) => {
     setTimeout(pollTasks, 300);
     return;
   }
-  // 删除 (两步确认: 首次点击变「确认删除」, 3 秒内再点执行)
+  // 删除 (本地/服务器: 均弹确认框 —— 家规「破坏性操作一律确认」)
   const delfile = e.target.closest("[data-lib-delfile]");
   if (delfile) {
-    // 本地删除: 点击即删 (管理本机文件)
-    App.DeleteLocalFile(delfile.dataset.libDelfile)
-      .then(() => { toast("本地文件已删除"); locSel.delete(delfile.dataset.libDelfile); refreshLibrary(libPath); })
-      .catch(err => { toast("删除失败: " + err); });
+    // v0.35.1: 行内垃圾桶此前是**单击即删** (注释写着"两步确认"但代码里没有)
+    // —— 误点即永久丢失, 且与右键/批量路径的确认框不一致。统一走确认框。
+    const p = delfile.dataset.libDelfile;
+    const nm = String(p).split(/[\\/]/).pop() || p;
+    askDeleteConfirm(
+      `将永久删除本地文件「${nm}」。`,
+      () => {
+        App.DeleteLocalFile(p)
+          .then(() => { toast("本地文件已删除"); locSel.delete(p); refreshLibrary(libPath); })
+          .catch(err => { toast("删除失败: " + err); });
+      },
+      "⚠ 此操作不可恢复 — 文件直接从磁盘删除, 不进回收站",
+      false);
     return;
   }
   const delsrv = e.target.closest("[data-lib-delsrv]");
