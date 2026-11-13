@@ -245,6 +245,11 @@ func (s *syncMapStringBytes) put(k string, v []byte) {
 	if s.m == nil {
 		s.m = map[string][]byte{}
 	}
+	// v0.35.5: 上限防泄漏 —— 长会话跨多站点缓存的 key 只增不删 (单条 16B
+	// 级无感, 但无界); 超 256 条整体清空, key 可随时重拉, 语义无损。
+	if len(s.m) >= 256 {
+		s.m = map[string][]byte{}
+	}
 	s.m[k] = v
 }
 

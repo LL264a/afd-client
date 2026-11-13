@@ -141,6 +141,24 @@ func (rr *rateReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// rateWriter: 限速写封装 —— FTP 源的数据不走 HTTP reader (fetchRange/
+// streamSource 的 rateReader 挂不上), 数据从控制流读出后经此落盘计量。
+// v0.35.5: FTP 此前完全绕过全局限速 (限速开着 FTP 照样满速)。
+type rateWriter struct {
+	w   io.Writer
+	l   *RateLimiter
+	ctx context.Context
+}
+
+func (rw *rateWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		if werr := rw.l.Wait(rw.ctx, int64(len(p))); werr != nil {
+			return 0, werr
+		}
+	}
+	return rw.w.Write(p)
+}
+
 // NewClient: 创建客户端。
 func NewClient() *Client {
 	return &Client{
@@ -303,7 +321,12 @@ func (c *Client) Login(base, user, pass string) (Server, error) {
 		OK    bool   `json:"ok"`
 		Token string `json:"token"`
 	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&lr)
+	// v0.35.5: 200 但 body 不是 JSON → 显式报错 —— 旧版静默吞掉, token
+	// 缺失仅靠 cookie 续命 (中间盒劫持/反代异常时无从察觉)。非 200 的
+	// 解析失败不拦截, 保住下方按状态码的报错语义。
+	if derr := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&lr); derr != nil && resp.StatusCode == http.StatusOK {
+		return Server{}, fmt.Errorf("登录响应解析失败 (HTTP %d): %v", resp.StatusCode, errText(derr))
+	}
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
 		return Server{}, errors.New("用户名或密码错误")
@@ -781,7 +804,13 @@ func (c *Client) fetchRange(ctx context.Context, s Source, start, end int64, pin
 	// runChunk 切完成前缀, FTP 部分进度不再丢失)。
 	if s.Kind == "ftp" || strings.HasPrefix(s.URL, "ftp://") {
 		want := end - start + 1
-		delivered, ferr := ftpFetchRangeStream(s.URL, start, want, w)
+		// v0.35.5: FTP 挂全局限速桶 (数据不走 HTTP reader, rateReader
+		// 够不着 —— 经 rateWriter 落盘前计量, ctx 取消即断)
+		dst := w
+		if l := c.limiter.Load(); l != nil {
+			dst = &rateWriter{w: w, l: l, ctx: ctx}
+		}
+		delivered, ferr := ftpFetchRangeStream(s.URL, start, want, dst)
 		if ferr != nil {
 			return delivered, sourceHostOf(s.URL), ferr
 		}
@@ -944,7 +973,12 @@ func isTransferError(err error) bool {
 func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProgress func(int64), pinHost string, blocked map[string]bool) (int64, string, error) {
 	// v0.24.0: FTP 源分派 (单流, REST 支持服务端断点)
 	if strings.HasPrefix(s.URL, "ftp://") {
-		n, ferr := ftpStream(s.URL, w, onProgress)
+		// v0.35.5: FTP 挂全局限速桶 (同 fetchRange)
+		dst := w
+		if l := c.limiter.Load(); l != nil {
+			dst = &rateWriter{w: w, l: l, ctx: ctx}
+		}
+		n, ferr := ftpStream(s.URL, dst, onProgress)
 		return n, "", ferr
 	}
 	// v0.16.0 卡死看门狗 (同 fetchRange)。
@@ -1002,6 +1036,16 @@ func (c *Client) streamSource(ctx context.Context, s Source, w io.Writer, onProg
 			c.decayHostThroughput(host)
 			return total, host, rerr
 		}
+	}
+	// v0.35.5: 短收守卫 (对齐 fetchRange 的 delivered<want 检查) —— 服务器
+	// 声明了 Content-Length 却少给字节, 不许把半截当完整 (单流降级任务
+	// t.size=0 时, 调用方的短收校验够不着这里)。实测: 优雅 FIN 提前断开时
+	// Go 客户端 body.Read 已回 unexpected EOF (上方错误路径兜底), 本检查
+	// 是对干净 EOF 残留路径的显式封口。gzip 自动解压时 transport 把 CL 抹
+	// 成 -1 (长度跨编码不可比), Uncompressed 响应跳过。
+	if resp.ContentLength > 0 && !resp.Uncompressed && total != resp.ContentLength {
+		c.decayHostThroughput(host)
+		return total, host, fmt.Errorf("%w: 单流短收 %d/%d (Content-Length 不符)", errShortRead, total, resp.ContentLength)
 	}
 	c.noteHostThroughput(host, total, time.Since(streamStart))
 	return total, host, nil

@@ -880,3 +880,64 @@ P3-1 (当时被降级) 的完整闭环, 本轮全部修掉:
   客户端的表现全部正确: 重试 6 次 → 错误文案 → 排程自动重试 → 服务器恢复
   后手动 ↻ 从断点接续。失败自愈旅程首次真机闭环。
 - 测试床加固: bed/ftp-server 补 error 处理器 (进程不再被客户端断连带崩)。
+
+### 二·三十七 补记 (v0.35.5) —— 第五轮全盘扫描: 引擎 P1 收口 + 持久化诚实化
+
+子代理三路深扫 (引擎 / 前端 / 测试构建链) 后逐条核实修复, 每项带回归
+(`engine/v355_test.go` 9 条 + 契约测试新增 9 条断言):
+
+**引擎 P1 (3 条)**
+
+1. **rebuildHLS 失败早退留僵尸** —— pump 在临界区里已置 running+占槽,
+   launch 在重建播放列表失败时直接 return: running/slotHeld 永久残留,
+   后续 requestStart 命中 running==true 只记 resumeReq (无 worker 可消费),
+   任务永久卡死 + 并发槽泄漏。修: 早退路径补 running/queued/resumeReq
+   清理 + releaseSlot (对齐 removed 早退)。
+2. **登录后凭证不回挂** —— reattachSources 只在清单恢复时调; 会话过期→
+   重新登录后, 已有任务的 afd 源仍带旧 Cookie/Token, 401 循环直至源停用,
+   只能删任务重加。修: Login 成功后 refreshAfdCreds 回挂全部存量任务;
+   配套把 runChunk/streamWorker 的源读取改为 t.mu 下取快照传值 (凭证
+   并发写不再竞态)。
+3. **maybeAfterDone 漏 probing/scheduled/待重试** —— "完成后关机/退出"
+   的 blocked 判定只看 down/queued/paused: 定时任务还没开始跑进程就被
+   关掉。修: 补 probing / scheduled / 待自动重试 (retryAt 非零) 三态。
+
+**引擎 P2/P3 (5 条)**
+
+4. **FTP 绕过全局限速** —— fetchRange/streamSource 的 FTP 分派不挂
+   rateReader; 新增 rateWriter 落盘前计量, 限速开着 FTP 不再满速。
+5. **pump→launch 窗口暂停被复活** —— 授予与 launch 临界区之间 (HLS 重建
+   最长 20s) 用户按暂停, launch 无条件 paused=false 抹掉。修: pauseSeq
+   世代计数 (Pause +1, 授予方快照, 临界区比对) —— 区分"用户暂停"与
+   "队列停车标记"。
+6. **降级单流短收封口** —— streamSource 补 Content-Length 守卫 (对齐
+   fetchRange 的 delivered<want): t.size=0 的降级单流任务, 服务器短给
+   不再标完成。Uncompressed 响应跳过 (gzip 解压后长度跨编码不可比)。
+7. **持久化诚实化** —— 全部清单/历史/断点写入挂 writeFileAtomicRetry
+   (一次重试吃掉 Windows AV 瞬时占用); 断点写盘仍失败记任务日志;
+   ImportTasksFrom 落盘失败如实报错并停止导入 (计数不虚高);
+   Login 200+非 JSON 显式报错 (token 缺失不再仅靠 cookie 续命)。
+8. **锁序收口** —— States 的 statMu→t.mu 嵌套 (全库唯一) 改
+   blockedSnapshot 快照, 两锁零嵌套; splitProgressPrefix 尾段追加补
+   maxChunks 闸 (到闸保留原段重拉, 绝不丢尾段); hlsKeyCache 256 条上限。
+
+**前端 (5 条)**
+
+9. **右键/卡片删除假成功** —— 右键 `forEach(RemoveTask)` 不 await 即
+   toast 成功 (批量路径 v0.34.0 修过, 这里是残留版); 卡片 ✕ 同。修:
+   对齐批量路径 allSettled 等结果, 文件删除失败如实提示。
+10. pollTasks 挂起保护 (15s 兜底放行, 防任务列表静默冻结) + 连续失败
+    可见提示 + errorNotified 残留键修剪。
+11. Esc 返回批量页同步清自动解析定时器 (与 batch-back 对齐)。
+12. m3u8 链接徽标识别 (与引擎 isHLSURL 同判) —— 此前显示"直链下载"。
+13. session:expired 事件接前端 (轮询兜底保留, 谁先到谁生效);
+    session:login/logout 死事件删除; 关机命令先 Start 后通知, 失败如实
+    告知 (旧版"60 秒后关机"通知与事实脱节)。
+
+**诚实备注**: 降级单流短收实测 —— Go 客户端对带 Content-Length 的提前
+断流本身会报 unexpected EOF (错误路径已兜住), 新守卫是对"干净 EOF 残留
+路径"的显式封口; 真正协议级无解的是 HTTP/1.0 关闭定界 (无任何长度信息,
+IDM 也无解)。测试 `TestV355_StreamShortReadNeverDone` 钉的是行为契约。
+
+**验证**: go build / go vet 全绿; 引擎全量 + 9 条新回归 (~7.5s);
+契约测试全部通过; 每项修复均在旧代码上验证过测试变红 (防假修)。

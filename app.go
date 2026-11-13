@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.35.4"
+const appVersion = "v0.35.5"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -61,9 +61,14 @@ func (a *App) startup(ctx context.Context) {
 				wailsruntime.Quit(a.ctx)
 			}
 		case "shutdown":
-			wailsEventsEmit("all-done:shutdown")
+			// v0.35.5: 先起命令再通知 —— 旧版先 emit "60 秒后关机" 再 Start,
+			// Start 失败 (被安全软件拦截/命令缺失) 用户拿着不存在的倒计时干等。
 			cmd := exec.Command("shutdown", "/s", "/t", "60")
-			_ = cmd.Start()
+			if err := cmd.Start(); err == nil {
+				wailsEventsEmit("all-done:shutdown")
+			} else {
+				wailsEventsEmitData("all-done:shutdown", map[string]any{"ok": false, "err": err.Error()})
+			}
 		}
 	})
 }
@@ -119,16 +124,14 @@ func (a *App) Session() engine.SessionView { return a.manager.Session() }
 func (a *App) Unauthorized() bool { return a.manager.Unauthorized() }
 
 // Login: 登录面板 (账号密码) → 解锁集群功能。
+// v0.35.5: session:login/logout 死事件已删 —— 前端直接消费 Login/Logout
+// 的返回值刷新界面, 事件从未被监听 (session:expired 保留, 有即时性价值)。
 func (a *App) Login(base, user, pass string) (engine.SessionView, error) {
-	v, err := a.manager.Login(base, user, pass)
-	if err == nil {
-		wailsEventsEmit("session:login")
-	}
-	return v, err
+	return a.manager.Login(base, user, pass)
 }
 
 // Logout: 登出 → 回普通下载器。
-func (a *App) Logout() { a.manager.Logout(); wailsEventsEmit("session:logout") }
+func (a *App) Logout() { a.manager.Logout() }
 
 // Disconnect: 断开指定服务器 (按地址)。
 func (a *App) Disconnect(base string) { a.manager.Disconnect(base) }

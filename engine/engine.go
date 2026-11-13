@@ -745,17 +745,29 @@ func (m *Manager) SetOnAllDone(fn func(action string)) {
 	m.onAllDoneFn = fn
 }
 
-// maybeAfterDone: 任务完成路径调用 —— 没有任何 down/queued/paused 任务时
-// 触发一次完成后动作 (有暂停中的任务视为"还没完", 用户按住的不算完)。
+// maybeAfterDone: 任务完成路径调用 —— 没有任何"还在路上"的任务时触发一次
+// 完成后动作 (暂停中的任务视为"还没完", 用户按住的不算完)。
+// v0.35.5: blocked 判定补 probing (任务先行入列, 探测未定型) / scheduled
+// (定时未到, 从未跑过) / 待自动重试的 error (下一轮会回来干活) —— 旧版
+// 这三类不挡判定, 定时任务还没开始跑进程就被关掉/退出。
 func (m *Manager) maybeAfterDone() {
 	m.mu.Lock()
 	act := m.conf.AfterDone
 	blocked := false
 	for _, t := range m.tasks {
-		st := t.status()
-		if st == "down" || st == "queued" || st == "paused" {
+		st := t.status() // t.mu (锁序 m.mu → t.mu, 与全库一致)
+		if st == "down" || st == "queued" || st == "paused" || st == "probing" || st == "scheduled" {
 			blocked = true
 			break
+		}
+		if st == "error" {
+			t.mu.Lock()
+			pending := !t.retryAt.IsZero() // 待自动重试 = 还会回来; 终态失败不挡
+			t.mu.Unlock()
+			if pending {
+				blocked = true
+				break
+			}
 		}
 	}
 	fn := m.onAllDoneFn
@@ -846,6 +858,7 @@ func (m *Manager) Login(base, user, pass string) (SessionView, error) {
 	}
 	m.cl.setSession(cur)
 	m.unauthorized.Store(false)
+	m.refreshAfdCreds() // v0.35.5: 新凭证回挂存量任务 (旧任务带旧 Cookie 只会 401 循环)
 	return m.Session(), nil
 }
 
@@ -1005,7 +1018,9 @@ func (m *Manager) saveManifest() {
 	}
 
 	b, _ := json.MarshalIndent(out, "", "  ")
-	_ = writeFileAtomic(m.manifestPath, b)
+	// v0.35.5: 写盘失败带一次重试 (Windows AV/索引器瞬时占用) —— 此前完全
+	// 静默, 磁盘满等硬失败时清单丢失无从察觉。
+	_ = writeFileAtomicRetry(m.manifestPath, b)
 }
 
 // loadManifest: 恢复上次未完成的任务 (暂停态, 等待用户点「继续」)。
@@ -1210,6 +1225,53 @@ func (m *Manager) reattachSources(sources []Source) []Source {
 	return out
 }
 
+// refreshAfdCreds: 登录成功后把最新会话凭证回挂到存量任务的 afd 源上
+// (v0.35.5: 旧版只在清单恢复时调 reattachSources —— 会话过期→重新登录后,
+// 已有任务的源仍带旧 Cookie/Token, 后续抓取 401 循环直至源停用/重试耗尽,
+// 只能删任务重加)。Cookie/Token 写在 t.mu 下; 分段/单流 worker 每轮
+// attempt 在 t.mu 下取 src 快照再传值 —— 两侧配对无竞态。pickSource/
+// servingLabel 等只读 src.URL/Label (刷新不写这两个字段), 沿用既有约定;
+// probing 任务跳过 (探测 goroutine 在锁外读 ss.src, 其凭证是创建时刻的
+// 新鲜快照, 无刷新需求)。
+func (m *Manager) refreshAfdCreds() {
+	m.mu.Lock()
+	servers := append([]Server(nil), m.conf.Servers...)
+	tasks := make([]*task, 0, len(m.order))
+	for _, id := range m.order {
+		if t := m.tasks[id]; t != nil {
+			tasks = append(tasks, t)
+		}
+	}
+	m.mu.Unlock()
+	for _, t := range tasks {
+		t.mu.Lock()
+		if t.probing {
+			t.mu.Unlock()
+			continue
+		}
+		changed := false
+		for _, ss := range t.sources {
+			if ss.src.Kind != "afd" {
+				continue
+			}
+			for _, srv := range servers {
+				if strings.HasPrefix(ss.src.URL, strings.TrimRight(srv.URL, "/")+"/") {
+					if ss.src.Cookie != srv.Cookie || ss.src.Token != srv.Token {
+						ss.src.Cookie = srv.Cookie
+						ss.src.Token = srv.Token
+						changed = true
+					}
+					break
+				}
+			}
+		}
+		t.mu.Unlock()
+		if changed {
+			t.logf("会话已刷新: afd 源凭证回挂")
+		}
+	}
+}
+
 // --- 任务 -------------------------------------------------------------------
 
 // newTask: 建一个任务 (不启动)。
@@ -1281,11 +1343,27 @@ func (t *task) status() string {
 }
 
 // launch: 起一轮 worker (分段模式或单流模式)。
-func (t *task) launch(m *Manager) {
+// launch: 起一轮 worker (分段模式或单流模式)。
+// pauseSeq: 槽位授予方的暂停世代快照 —— 用户在授予→临界区之间按了暂停
+// (HLS 重建最长 20s) 则不复活起跑, 见 pauseSeq 字段注释 (v0.35.5)。
+func (t *task) launch(m *Manager, pauseSeq int64) {
 	// v0.34.0: HLS 恢复任务先重建段表 (重拉播放列表) —— 重建失败置 error
 	// 直接返回, 绝不落进普通分段/单流路径 (那会把 m3u8 文本当文件写进
 	// .ts 覆盖半成品, P1 审计项)。此刻无存活 worker, 独占访问安全。
 	if !t.rebuildHLS(m) {
+		// v0.35.5: 重建失败早退也要收尾 —— pump 在临界区里已置 running+占槽
+		// (见 pump 内 v0.30.1 注释), 直接 return 会留僵尸: running/slotHeld
+		// 永久残留, 后续 requestStart (retryLoop 巡回/手动继续) 命中
+		// running==true 只记 resumeReq, 而此路径无 worker 退出可消费它 ——
+		// 任务永久卡死 + m.active 永占一个并发槽。对齐 removed 早退的清理;
+		// resumeReq 一并清掉 (重试已由 rebuildHLS 的 scheduleAutoRetry 安排,
+		// 或用户手动继续 —— 两者都会以 running=false 重走 launch)。
+		t.mu.Lock()
+		t.running = false
+		t.queued = false
+		t.resumeReq = false
+		t.mu.Unlock()
+		m.releaseSlot(t)
 		return
 	}
 	t.mu.Lock()
@@ -1299,6 +1377,16 @@ func (t *task) launch(m *Manager) {
 	// busy 段 = 新 worker 永远领不到它 = 任务卡在差一段且不报错不完成。
 	for i := range t.chunks {
 		t.chunks[i].busy = false
+	}
+	// v0.35.5: 窗口暂停守卫 —— 授予后用户按了暂停 (世代已变) 则不复活
+	// 起跑, 还槽保持 paused; 世代未变时这里的 paused 只可能是队列停车
+	// 标记 (acquireSlot 满) / 上一轮暂停, 启动意愿成立, 清掉。
+	if t.pauseSeq.Load() != pauseSeq {
+		t.running = false
+		t.resumeReq = false
+		t.mu.Unlock()
+		m.releaseSlot(t)
+		return
 	}
 	t.paused = false
 	t.errStr = ""
@@ -1415,13 +1503,14 @@ func (t *task) launch(m *Manager) {
 			// v0.34.0: running 复检 —— requestStart 可能已在 running=false
 			// 的间隙抢先 launch (双击继续 × finisher 接力竞态), 那一轮就是
 			// "继续"; 再 launch 一次 = 两代并存, 旧代收尾覆盖新代状态。
-			t.mu.Lock()
-			running := t.running
-			t.mu.Unlock()
-			if !running {
-				t.launch(m)
-			}
-			return
+		t.mu.Lock()
+		running := t.running
+		seq := t.pauseSeq.Load() // v0.35.5: 接力起跑的暂停世代快照
+		t.mu.Unlock()
+		if !running {
+			t.launch(m, seq)
+		}
+		return
 		}
 		m.releaseSlot(t)
 	}()
@@ -1433,7 +1522,10 @@ func (t *task) launch(m *Manager) {
 func (t *task) revalidateRemote(m *Manager) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	p, err := m.client().probeSource(ctx, t.sources[0].src)
+	t.mu.Lock()
+	src := t.sources[0].src // v0.35.5: t.mu 下取快照 (凭证刷新并发写 ss.src)
+	t.mu.Unlock()
+	p, err := m.client().probeSource(ctx, src)
 	if err != nil {
 		t.logf("续传校验: 探测失败 (%v), 按现有断点继续", errText(err))
 		return
@@ -1477,7 +1569,10 @@ func (t *task) rebuildHLS(m *Manager) bool {
 		t.mu.Unlock()
 		return true // 无源任务交给既有失败路径
 	}
-	pl, err := m.client().fetchHLSPlaylist(t.sources[0].src.URL)
+	t.mu.Lock()
+	plURL := t.sources[0].src.URL // v0.35.5: t.mu 下取快照 (凭证刷新并发写 ss.src)
+	t.mu.Unlock()
+	pl, err := m.client().fetchHLSPlaylist(plURL)
 	if err != nil {
 		t.mu.Lock()
 		t.errStr = fmt.Sprintf("HLS 播放列表拉取失败: %v (HLS 任务不按普通文件续传, 请重试或重新添加)", errText(err))
@@ -1674,7 +1769,7 @@ func (m *Manager) pump() {
 		}
 		t.queued = false
 		t.mu.Unlock()
-		t.launch(m)
+		t.launch(m, t.pauseSeq.Load()) // v0.35.5: 暂停世代快照
 	}
 }
 
@@ -1824,7 +1919,7 @@ func (m *Manager) requestStart(t *task) {
 		m.mu.Unlock()
 		return
 	}
-	t.launch(m)
+	t.launch(m, t.pauseSeq.Load()) // v0.35.5: 暂停世代快照
 }
 
 // createTask: 登记任务并启动。policy: 冲突策略 ("" = 设置默认)。
@@ -2524,6 +2619,7 @@ func (m *Manager) Pause(id string) {
 	t.paused = true
 	t.queued = false
 	t.resumeReq = false
+	t.pauseSeq.Add(1) // v0.35.5: 窗口暂停守卫世代 +1 (launch 比对快照)
 	// v0.34.0: 用户暂停压倒自动重试 —— 旧版不清 retryAt, 失败任务按暂停后
 	// 仍会被 retryLoop 到点拉起继续跑流量 (PauseAll 也拦不住 error 态)。
 	t.retryAt = time.Time{}
@@ -2779,13 +2875,16 @@ func (m *Manager) States() []TaskView {
 		// 纯属 GC 燃料)。
 		t.mu.Unlock()
 
+		// v0.35.5: 解除 statMu → t.mu 嵌套 (全库唯一的锁序嵌套点, 新增代码
+		// 最易踩 ABBA 的地方)。blockedSnapshot 在 t.mu 内取副本, statMu 单锁
+		// 遍历 perNode (写侧 statFor 也只持 statMu) —— 两锁从此零嵌套。
+		// Blocked 标志可能滞后一个轮询周期 (600ms), 展示语义无碍。
+		blockedSnap := t.blockedSnapshot()
 		t.statMu.Lock()
-		t.mu.Lock()
 		var per []NodeStatView
 		for label, s := range t.perNode {
-			per = append(per, NodeStatView{Label: label, Host: s.host, Bytes: s.bytes.Load(), Segs: s.segs.Load(), Blocked: s.host != "" && t.blocked[s.host]})
+			per = append(per, NodeStatView{Label: label, Host: s.host, Bytes: s.bytes.Load(), Segs: s.segs.Load(), Blocked: s.host != "" && blockedSnap[s.host]})
 		}
-		t.mu.Unlock()
 		t.statMu.Unlock()
 		sort.Slice(per, func(i, j int) bool { return per[i].Label < per[j].Label })
 
@@ -3237,8 +3336,17 @@ func (m *Manager) ImportTasksFrom(path string) (int, error) {
 		}
 		if !dup {
 			cur = append(cur, e)
-			b, _ := json.MarshalIndent(cur, "", "  ")
-			_ = writeFileAtomic(m.manifestPath, b)
+			// v0.35.5: 写盘失败如实报错并停止导入 —— 旧版忽略错误照常 n++,
+			// 导入计数虚高 (界面上"导入 8 条"实际落盘 3 条)。
+			b, merr := json.MarshalIndent(cur, "", "  ")
+			if merr != nil {
+				m.manifestMu.Unlock()
+				return n, fmt.Errorf("任务清单序列化失败: %v", errText(merr))
+			}
+			if werr := writeFileAtomic(m.manifestPath, b); werr != nil {
+				m.manifestMu.Unlock()
+				return n, fmt.Errorf("任务清单写入失败 (已导入 %d 条): %v", n, errText(werr))
+			}
 			n++
 		}
 		m.manifestMu.Unlock()

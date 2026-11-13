@@ -88,9 +88,10 @@ func (m *Manager) recordHistory(t *task) {
 }
 
 // saveHistoryLocked: 落盘 (histMu 必须已持有)。
+// v0.35.5: 写盘失败带一次重试 (同 saveManifest) —— 此前完全静默。
 func (m *Manager) saveHistoryLocked() {
 	b, _ := json.MarshalIndent(m.hist, "", "  ")
-	_ = writeFileAtomic(m.historyPath, b)
+	_ = writeFileAtomicRetry(m.historyPath, b)
 }
 
 // History: 全部历史 (新的在前)。

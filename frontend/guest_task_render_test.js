@@ -188,6 +188,8 @@ setTimeout(() => {
   check(html.includes('id="dl-selall"') && html.includes('id="dl-delbatch"'), "下载页工具栏有全选框与删除所选按钮");
   check(appjs.includes('id === "dl-selall"'), "app.js 接线下载页全选 (visibleTasks 范围)");
   check(appjs.includes('$("#dl-delbatch")'), "app.js 接线删除所选 (确认后循环 RemoveTask)");
+  check(appjs.includes("Promise.allSettled(sel.map(t => App.RemoveTask"), "右键删除等结果再报 (allSettled, v0.35.5)");
+  check(appjs.includes("已移除任务记录 · 文件删除失败"), "卡片删除失败如实提示 (v0.35.5)");
   check(appjs.includes("updateDlBatchUI"), "app.js 有下载页批量按钮状态同步");
   check(appjs.includes('attachRubberBand($("#dl-list")'), "下载任务列表挂了橡皮筋框选");
   check(appjs.includes("dataset.libKey || dataset.open") || appjs.includes("dataset.libKey || tr.dataset.open"), "框选行键兼容任务卡 (data-open)");
@@ -506,7 +508,14 @@ setTimeout(() => {
     check(html.includes('id="batch-probe"') && appjs.includes("batch-probe"), "有探测进度指示 (完成自动隐藏)");
     check(appjs.includes("共 ${fmtSize(psum)}"), "已选计数带勾选项聚合大小");
     check(appjs.includes("batchAnchor"), "Shift+点击范围选择 (锚点)");
-    check(appjs.includes('curView === "batch") showView("dl"'), "Esc 在批量页 = 返回下载页");
+    check(appjs.includes('clearTimeout(batchAutoTimer); batchAutoTimer = null; showView("dl")'), "Esc 在批量页 = 返回下载页 (v0.35.5: 自动解析定时器同步清理)");
+    check(appjs.includes("pollFailN"), "轮询失败可见化 (pollFailN, v0.35.5)");
+    check(appjs.includes("TaskStates 超时"), "pollTasks 有挂起保护 (v0.35.5)");
+    check(!/lets+pollTimers*=/.test(appjs), "pollTimer 死变量已清理 (v0.35.5)");
+    check(appjs.includes("自动识别: HLS 流媒体"), "m3u8 链接徽标识别 (v0.35.5)");
+  check(appjs.includes('EventsOn?.("session:expired"'), "session:expired 事件已接前端 (v0.35.5)");
+  check(appjs.includes("onSessionExpired"), "会话过期处理收敛为单函数 (v0.35.5)");
+  check(appjs.includes("data.ok === false"), "关机失败如实提示 (v0.35.5)");
     check(appjs.includes("Ctrl+Enter 立即解析"), "粘贴区支持 Ctrl+Enter 立即解析");
 
     // --- 确认框 adv 空指针修复 (v0.26.5, v0.20.0 起单链接确认下载必炸) ---

@@ -1,4 +1,4 @@
-# afd-client 项目交接说明 (v0.35.1, 2026-11-13)
+# afd-client 项目交接说明 (v0.35.5, 2026-11-14)
 
 > 给新会话的完整交接: 项目是什么 / 现在什么状态 / 改代码前必读的约束 /
 > 测试防线怎么用 / 遗留清单。新会话开场把本文件喂给 AI 即可续上。
@@ -18,11 +18,18 @@ Go 引擎 (纯标准库) + 手写 JS 前端 (无框架, `frontend/dist/app.js` �
   跑 `build\installer\build-installer.ps1`)
 - 相关仓库: `E:\Work\DeepSeek\afd` (服务端, 不常动)
 
-## 二、当前状态 (v0.35.1)
+## 二、当前状态 (v0.35.5)
 
-- 运行中: 客户端含 v0.26→v0.35.1 全部修复
+- 运行中: 客户端含 v0.26→v0.35.5 全部修复
 - **四轮全盘扫描 + 一轮真机 GUI 扫描共修复 95+ 项 bug**, 全部清单在
   `docs/IDM_ROADMAP.md` 二·二十二 ~ 二·三十二 节
+- **v0.35.5 第五轮全盘扫描** (三路子代理 + 逐条核实): rebuildHLS 失败
+  僵尸+槽位泄漏 / 登录后凭证回挂 refreshAfdCreds / maybeAfterDone 补
+  probing+scheduled+待重试 / FTP 挂限速桶 (rateWriter) / pauseSeq 窗口
+  暂停守卫 / streamSource CL 短收封口 / 持久化诚实化 (重试+导入计数+
+  登录解析) / States 锁序解嵌套 / 前端右键卡片删除假成功对齐批量 /
+  pollTasks 挂起保护 / m3u8 徽标 / session 事件收敛。回归
+  `engine/v355_test.go` 9 条, 清单见 roadmap 二·三十七
 - **v0.34.0 逻辑审计** (三路子代理, 2×P1+8×P2+13×P3): HLS 跨重启恢复
   (此前半成品续传会被 m3u8 文本覆写) / HLS 写盘失败 worker 无限重下挂死 /
   queued 僵尸 / Pause 复活 / qActive 错位 / writeErr 虚账 / 200 漂移守卫 /

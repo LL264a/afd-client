@@ -18,8 +18,8 @@ let curTab = "ov";
 let defaultDir = "";
 let saveDir = "";                 // 实际使用的下载目录
 let libPath = "";                 // 文件库当前目录 (相对下载根)
-let pollTimer = null;
 let pollBusy = false;             // 任务轮询互斥 (v0.23.0 误删 → 任务列表永远不刷新)
+let pollFailN = 0;                // 连续轮询失败计数 (v0.35.5: 失败可见化)
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
@@ -1301,7 +1301,7 @@ document.addEventListener("keydown", (e) => {
     hideCtxMenu();
     // v0.35.0: 关栈顶对话框 (显式栈), 没有对话框才切整页
     if (closeTopDialog()) return;
-    if (curView === "batch") showView("dl"); // 批量整页: Esc = 返回下载页
+    if (curView === "batch") { clearTimeout(batchAutoTimer); batchAutoTimer = null; showView("dl"); } // 批量整页: Esc = 返回下载页 (v0.35.5: 与 batch-back 对齐, 自动解析定时器不跨视图)
   }
 });
 if (typeof window.addEventListener === "function") window.addEventListener("blur", hideCtxMenu);
@@ -1339,8 +1339,17 @@ function buildCtxMenu(sel) {
     askDeleteConfirm(
       `将移除所选的 ${sel.length} 个任务。`,
       (delFile) => {
-        sts.forEach(t => App.RemoveTask(t.id, delFile));
-        toast(delFile ? `已删除 ${sel.length} 个任务及文件` : `已移除 ${sel.length} 个任务记录 (文件保留)`);
+        // v0.35.5: 等结果再报 (对齐 #dl-delbatch 批量路径) —— 旧版先 toast
+        // 成功后发 Promise (未 await), 文件被占用删除失败被吞, 半截文件留在盘上。
+        Promise.allSettled(sel.map(t => App.RemoveTask(t.id, delFile))).then(rs => {
+          const fails = rs.filter(r => r.status === "rejected").map(r => String(r.reason));
+          pollTasks();
+          if (fails.length) {
+            toast(`已移除 ${sel.length - fails.length} 个任务 · ${fails.length} 个文件删除失败: ${fails[0].slice(0, 60)}`);
+          } else {
+            toast(delFile ? `已删除 ${sel.length} 个任务及文件` : `已移除 ${sel.length} 个任务记录 (文件保留)`);
+          }
+        });
       },
       "⚠ 此操作不可恢复 — 移除后任务的下载进度/断点将丢失",
       true,
@@ -1623,7 +1632,14 @@ $("#dlg-urls").addEventListener("input", function () {
   if (v.startsWith("magnet:")) badge.textContent = "暂不支持: BT / 磁力 (规划中)";
   else if (v.startsWith("ftp://")) badge.textContent = "自动识别: FTP 单源 + 断点续传";
   else if (v.startsWith("sftp://")) badge.textContent = "暂不支持: SFTP (规划中)";
-  else if (v.startsWith("http")) badge.textContent = "自动识别: 直链下载";
+  else if (v.startsWith("http")) {
+    // v0.35.5: 徽标与引擎 isHLSURL 同判 (去 query/hash 后看 .m3u8 后缀) ——
+    // 实际路由 StartURLAsAdvanced 会自动进 HLS 引擎, 徽标只负责说准
+    const first = v.split(/\s+/)[0].toLowerCase();
+    const qi = first.search(/[?#]/);
+    const bare = qi >= 0 ? first.slice(0, qi) : first;
+    badge.textContent = bare.endsWith(".m3u8") ? "自动识别: HLS 流媒体 (.m3u8)" : "自动识别: 直链下载";
+  }
   else badge.textContent = "无法识别的协议";
   // v0.27.1: 粘贴的链接如果已经被剪贴板自动建过任务, 当场告知 ——
   // 别等用户点了下载才说"已在下载中"
@@ -2328,7 +2344,12 @@ window.runtime?.EventsOn?.("clipboard:urls", async (urls) => {
   openBatch(others);
 });
 // 全部完成 + 设置了关机 → 提示 60 秒缓冲
-window.runtime?.EventsOn?.("all-done:shutdown", () => {
+window.runtime?.EventsOn?.("all-done:shutdown", (data) => {
+  // v0.35.5: 关机命令起不来时如实告知 (旧版通知与事实脱节)
+  if (data && data.ok === false) {
+    notify("关机失败", "下载已全部完成, 但关机命令执行失败: " + String(data.err || "").slice(0, 120));
+    return;
+  }
   notify("即将关机", "全部下载完成, 60 秒后关机 (运行 shutdown /a 可取消)");
 });
 
@@ -2866,7 +2887,13 @@ async function pollTasks() {
   if (pollBusy) return;
   pollBusy = true;
   try {
-    tasks = await App.TaskStates();
+    // v0.35.5: 轮询挂起保护 —— TaskStates 一次挂死 pollBusy 永真, 任务
+    // 列表静默冻结; 15s 兜底放行 (Go 绑定正常毫秒级)。
+    tasks = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("TaskStates 超时")), 15000);
+      App.TaskStates().then(v => { clearTimeout(timer); resolve(v); }, e2 => { clearTimeout(timer); reject(e2); });
+    });
+    pollFailN = 0;
     renderList();
     if (curView === "detail") renderDetail();
     if (curView === "batch") renderBatchDlStat(); // v0.35.3: 批量页迷你状态条跟随
@@ -2885,13 +2912,20 @@ async function pollTasks() {
     for (const k of Object.keys(lastStatus)) {
       if (!seenNow.has(k)) delete lastStatus[k];
     }
-  } catch (e) {}
-  for (const t of tasks) {
-    if (t.status === "error" && !errorNotified.has(t.id)) {
-      errorNotified.add(t.id);
-      notify("下载失败: " + (t.name || ""), (t.error || "").slice(0, 120));
+    // v0.35.5: 失败通知去重键同上修剪 (lastStatus 修了, 这里漏了)
+    for (const k of [...errorNotified]) {
+      if (!seenNow.has(k)) errorNotified.delete(k);
     }
-    if (t.status !== "error") errorNotified.delete(t.id);
+    // 失败通知 (只提示"变成失败"的那一次)
+    for (const t of tasks) {
+      if (t.status === "error" && !errorNotified.has(t.id)) {
+        errorNotified.add(t.id);
+        notify("下载失败: " + (t.name || ""), (t.error || "").slice(0, 120));
+      }
+    }
+  } catch (e) {
+    // v0.35.5: 连续失败给可见提示 (旧版空 catch 完全静默)
+    if (++pollFailN % 5 === 0) toast("任务状态刷新失败 (" + pollFailN + " 次), 稍后自动重试");
   }
   pollBusy = false;
 }
@@ -2913,9 +2947,15 @@ document.body.addEventListener("click", async (e) => {
       askDeleteConfirm(
         `将移除任务${name ? `「${name}」` : ""}。`,
         (delFile) => {
-          App.RemoveTask(id, delFile);
-          toast(delFile ? "已删除任务及文件" : "已移除任务记录 (文件保留)");
-          pollTasks();
+          // v0.35.5: 等结果再报 (对齐批量路径) —— RemoveEx 先移记录再删文件,
+          // 失败 = 文件占用删不掉, 如实提示而不是假成功。
+          App.RemoveTask(id, delFile).then(() => {
+            toast(delFile ? "已删除任务及文件" : "已移除任务记录 (文件保留)");
+            pollTasks();
+          }).catch(e => {
+            pollTasks();
+            toast(`已移除任务记录 · 文件删除失败: ${String(e).slice(0, 60)}`);
+          });
         },
         "⚠ 此操作不可恢复 — 移除后任务的下载进度/断点将丢失",
         true,
@@ -3067,17 +3107,24 @@ document.addEventListener("contextmenu", (e) => {
     if (curView === "cluster" && session.mode === "cluster" && (++clusterTick % 16 === 0)) {
       refreshCluster();
     }
-    // 401 → 会话过期 → 弹登录页
+    // 401 → 会话过期 → 弹登录页 (轮询兜底; 事件路径见 onSessionExpired)
     try {
       const expired = await App.Unauthorized();
-      if (expired && session.mode === "cluster") {
-        session = { mode: "empty" };
-        applyMode();
-        toast("服务器会话已过期, 请在设置里重新连接");
-      }
+      if (expired) onSessionExpired();
     } catch (e) {}
   }, 600);
 })();
+
+// v0.35.5: session:expired 事件式处理 (Go 侧每次会话只发一次) —— 与轮询
+// 兜底同一语义, 谁先到谁生效; session:login/logout 死事件已删 (调用方
+// 直接拿 Login/Logout 返回值刷新界面)。
+function onSessionExpired() {
+  if (session.mode !== "cluster") return; // 已处理过 / 本就未登录
+  session = { mode: "empty" };
+  applyMode();
+  toast("服务器会话已过期, 请在设置里重新连接");
+}
+window.runtime?.EventsOn?.("session:expired", onSessionExpired);
 
 // ---- 下载历史页 (v0.20.0): done 任务归档, 新的在前 ----
 async function renderHist() {

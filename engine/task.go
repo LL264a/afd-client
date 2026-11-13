@@ -264,6 +264,13 @@ type task struct {
 	// fetchCancels (t.mu): 在途段请求的 cancel 注册表 —— Pause 时统一取消,
 	// 实现 IDM 的"暂停即断流" (v0.29.1 大段后一个 16MB 在途请求能多跑几十秒)。
 	fetchCancels []*pauseHandle
+
+	// pauseSeq (atomic): v0.35.5 窗口暂停守卫的世代计数 —— 每次 Pause 递增。
+	// 槽位授予方 (pump/requestStart/finisher 接力) 在调 launch 前快照,
+	// launch 临界区比对: 不一致 = 授予→launch 之间用户按了暂停 (HLS 重建
+	// 拉播放列表最长 20s), 不复活起跑。区分"用户暂停"与"队列停车标记"
+	// (acquireSlot 满时置 paused=true 入 pending, 不递增本计数)。
+	pauseSeq atomic.Int64
 	// hlsWorkers (atomic): 存活的 HLS 抓取 worker 数 —— 写入者据此判断
 	// "还没到货是因为在飞" 还是 "worker 全死光 (失败) 该收尾了"。
 	hlsWorkers atomic.Int64
@@ -707,6 +714,12 @@ func (t *task) splitProgressPrefix(idx int, ch chunk, n int64, label string) int
 	if idx < 0 || idx >= len(t.chunks) || n <= 0 || ch.start+n-1 > ch.end {
 		return -1
 	}
+	// v0.35.5: 尾段追加同样受 maxChunks 闸 (对齐 splitChunk/shrinkPending)。
+	// 到闸时保留原段整体待重拉 —— 前缀 n 字节已落盘, 全段重拉按同偏移
+	// 覆盖写, 内容幂等; 绝不能丢弃尾段 (段表少一段 = 缺一块还标完成)。
+	if len(t.chunks) >= maxChunks {
+		return -1
+	}
 	t.chunks[idx] = chunk{start: ch.start, end: ch.start + n - 1, done: true, by: label}
 	if ch.start+n > ch.end {
 		return -1
@@ -862,11 +875,12 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		ph := &pauseHandle{cancel: cancel}
 		t.mu.Lock()
 		t.fetchCancels = append(t.fetchCancels, ph)
+		src := ss.src // v0.35.5: t.mu 下取源快照 (凭证刷新并发写 ss.src, 见 refreshAfdCreds)
 		t.mu.Unlock()
 		// v0.32.0: 边拉边写 —— chunkWriter 逐块落盘并推进 doneBytes,
 		// fetchRange 返回已交付字节数 (中断时 > 0 = 部分进度)。
 		cw := &chunkWriter{t: t, start: ch.start}
-		n, host, err := cl.fetchRange(ctx, ss.src, ch.start, ch.end, t.pinHost, t.blockedSnapshot(), t.size, cw)
+		n, host, err := cl.fetchRange(ctx, src, ch.start, ch.end, t.pinHost, t.blockedSnapshot(), t.size, cw)
 		cancel()
 		t.mu.Lock()
 		for i, c := range t.fetchCancels {
@@ -879,7 +893,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		fetchElapsed := time.Since(fetchStart)
 		// 侦察结算: 数据来自入口自身 = 有效基线, 开门; 被调度指去别的
 		// 节点 = 样本无效, 换人再来 (那个段已完成落盘, 不浪费)。
-		t.endRecon(amScout, err == nil && (host == "" || host == sourceHost(ss.src)))
+		t.endRecon(amScout, err == nil && (host == "" || host == sourceHost(src)))
 
 		if err == nil {
 			// v0.30.1: RemoveEx 已删文件/正在删 → 丢弃数据不落盘
@@ -893,7 +907,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			}
 			// v0.32.0: 数据已由 chunkWriter 边拉边写落盘 (doneBytes 写入时
 			// 已逐块计入), 这里只做来源记账与段完成标记。
-			label := t.servingLabel(ss.src, host)
+			label := t.servingLabel(src, host)
 			t.recordSuccess(ss, label, host, n, fetchElapsed)
 			t.mu.Lock()
 			t.chunks[idx].done = true
@@ -913,7 +927,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			// v0.32.0 部分进度保留: 已写盘的 n 字节切成完成前段, 尾段交回
 			// 段池由任一 worker 续抓。本 claim 到此终结 —— 重试循环的 ch
 			// 还是旧范围, 继续用会把前缀整段重拉 (覆盖写, 白传)。
-			label := t.servingLabel(ss.src, host)
+			label := t.servingLabel(src, host)
 			pendingIdx := t.splitProgressPrefix(idx, ch, n, label)
 			// v0.34.0: 前缀字节记入来源账 (doneBytes 已由 chunkWriter 写入
 			// 时计; 段数不计 —— 部分不是完整段)。不记则来源均衡与慢源降级
@@ -942,7 +956,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 			// 传输中断 (段太大 / 链路不稳) → 对齐旧规则: 首次中断把剩余
 			// 尾段拆小 (WriteTimeout 悬崖), 该源吞吐 EWMA 减半。只对入口
 			// 直连生效 (v0.8.8: 调度目标节点慢 ≠ 段太大, 见下注)。
-			if isTransferError(err) && attempt == 0 && (host == "" || host == sourceHost(ss.src)) {
+			if isTransferError(err) && attempt == 0 && (host == "" || host == sourceHost(src)) {
 				ss.speed.Store(ss.speed.Load() / 2)
 				half := (ch.end - (ch.start + n) + 1) / 2
 				if pendingIdx >= 0 && t.splitChunk(pendingIdx) {
@@ -997,7 +1011,7 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 		// 超时说明的是"那台节点慢", 不是"段太大" —— 旧逻辑照样全局
 		// 拆段, 段数曾从 781 级联爆炸到 3612, 碎段放大每请求的调度
 		// 开销, 整任务速度崩掉。旁路探测 (maybeSideProbe) 会把它降级。
-		if isTransferError(err) && attempt == 0 && (host == "" || host == sourceHost(ss.src)) {
+		if isTransferError(err) && attempt == 0 && (host == "" || host == sourceHost(src)) {
 			ss.speed.Store(ss.speed.Load() / 2)
 			half := (ch.end - ch.start + 1) / 2
 			if t.splitChunk(idx) {
@@ -1027,16 +1041,16 @@ func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 				continue
 			}
 		} else if errors.As(err, &he) && he.Code == http.StatusNotFound &&
-			host != "" && host != sourceHost(ss.src) {
+			host != "" && host != sourceHost(src) {
 			lastErr = fmt.Errorf("%v (302 目标节点暂无此文件, 重连调度 URL 另挑一台)", err)
 		} else {
 			ss.fails.Add(1)
 			if ss.fails.Load() >= int64(MaxChunkRetry) {
 				ss.down.Store(true) // 该源连续失败超限 → 停用
-				t.logf("源 %s 连续失败停用", sourceHost(ss.src))
+				t.logf("源 %s 连续失败停用", sourceHost(src))
 			}
 			var he *HTTPError
-			if errors.As(err, &he) && he.Code == http.StatusUnauthorized && ss.src.Kind == "afd" {
+			if errors.As(err, &he) && he.Code == http.StatusUnauthorized && src.Kind == "afd" {
 				m.markUnauthorized()
 			}
 		}
@@ -1173,11 +1187,14 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 				}
 			}
 		}()
-		total, host, err := cl.streamSource(pctx, ss.src, f, func(delta int64) { t.doneBytes.Add(delta) }, t.pinHost, t.blockedSnapshot())
+		t.mu.Lock()
+		src := ss.src // v0.35.5: t.mu 下取源快照 (凭证刷新并发写 ss.src, 见 refreshAfdCreds)
+		t.mu.Unlock()
+		total, host, err := cl.streamSource(pctx, src, f, func(delta int64) { t.doneBytes.Add(delta) }, t.pinHost, t.blockedSnapshot())
 		pcancel()
 		<-pauseWatchDone
 		f.Close()
-		t.endRecon(amScout, err == nil && (host == "" || host == sourceHost(ss.src)))
+		t.endRecon(amScout, err == nil && (host == "" || host == sourceHost(src)))
 		if errors.Is(err, errDispatchPinned) && pinRetries < 32 {
 			// 锁定入口: 拒跟到其它节点的 302, 重连直至命中 (不消耗预算)。
 			// 注意 doneBytes 已被清零重开, 无需额外处理。
@@ -1208,7 +1225,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 				lastErr = fmt.Errorf("%w: 单流短收 %d/%d", errShortRead, total, sizeKnown)
 				t.decayThroughput(cl, ss, host)
 			} else {
-				label := t.servingLabel(ss.src, host)
+				label := t.servingLabel(src, host)
 				noteThroughput(ss, total, time.Since(streamStart))
 				t.mu.Lock()
 				if t.size == 0 {
@@ -1237,7 +1254,7 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 				ss.down.Store(true)
 			}
 			var he *HTTPError
-			if errors.As(err, &he) && he.Code == http.StatusUnauthorized && ss.src.Kind == "afd" {
+			if errors.As(err, &he) && he.Code == http.StatusUnauthorized && src.Kind == "afd" {
 				m.markUnauthorized()
 			}
 		}
@@ -1483,7 +1500,11 @@ func (t *task) writeStateLocked() bool {
 	t.mu.Unlock()
 
 	b, _ := json.Marshal(st)
-	_ = writeFileAtomic(t.outPath+stateSuffix, b)
+	// v0.35.5: 断点写盘失败不再静默 —— 带一次重试, 仍失败记入任务日志
+	// (详情页可见), 进度丢失至少有迹可循。
+	if err := writeFileAtomicRetry(t.outPath+stateSuffix, b); err != nil {
+		t.logf("断点状态写入失败 (续传可能回退): %v", errText(err))
+	}
 	return true
 }
 
@@ -1501,6 +1522,17 @@ func writeFileAtomic(path string, b []byte) error {
 		return os.WriteFile(path, b, 0o600)
 	}
 	return nil
+}
+
+// writeFileAtomicRetry: writeFileAtomic + 一次重试 —— Windows 杀毒/索引器
+// 短暂占用目标文件时改名失败很常见, 重试一次吃掉绝大多数瞬时失败
+// (v0.35.5: 持久化写入此前全量忽略错误, 占用/磁盘满时静默丢失)。
+func writeFileAtomicRetry(path string, b []byte) error {
+	if err := writeFileAtomic(path, b); err == nil {
+		return nil
+	}
+	time.Sleep(50 * time.Millisecond)
+	return writeFileAtomic(path, b)
 }
 
 // loadState: 读断点状态 (不存在/损坏 → 空状态)。
