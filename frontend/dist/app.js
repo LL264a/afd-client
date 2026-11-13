@@ -360,6 +360,9 @@ function renderLibrary() {
     (inlineOff ? "" :
     '<button class="btn primary" data-lib-openfile="' + esc(f.path) + '" data-lib-local="' + esc(f.local_path) + '" style="padding:4px 10px">' + ico("folder-open") + '打开文件</button>' +
     '<button class="btn" data-lib-opendir="' + esc(dir) + '" title="打开所在文件夹" style="padding:4px 10px">' + ico("folder") + '打开文件夹</button>' +
+    // v0.35.1: 重命名原来只在右键菜单里 → 几乎没人发现得到; 给行内一个
+    // 入口 (图标按钮, 与"打开文件夹/删除"同排)。
+    '<button class="ibtn" data-lib-rename="' + esc(key) + '" data-lib-name="' + esc(f.name || "") + '" title="重命名">' + ico("file") + '</button>' +
     '<button class="btn danger" data-lib-delfile="' + esc(key) + '" style="padding:4px 10px">' + ico("trash") + '删除</button>') +
     '</div></td></tr>';
   }).join("");
@@ -868,16 +871,27 @@ function renderCrumbs(p) {
 // warnText: 底部警告行文案 (可选; 默认 = 文件删除语义, 任务删除传自己的)。
 let delCb = null;
 // askDeleteConfirm: 通用删除确认框。
-// v0.28.2: withFileChk=true 时显示"同时删除磁盘上的文件"勾选 (默认勾上,
-// IDM 删除任务同款), 用户点确认时把勾选状态作为 cb 第一个参数传入 ——
-// 删不删文件由用户当场决定, 不再由程序按任务状态替他做主。
-function askDeleteConfirm(msg, cb, warnText, withFileChk) {
+// v0.28.2: withFileChk=true 时显示"同时删除磁盘上的文件"勾选, 用户点确认
+// 时把勾选状态作为 cb 第一个参数传入 —— 删不删文件由用户当场决定。
+// v0.35.1: 勾选框的默认状态按"这次要删的东西"决定 (opt.defaultFileChk):
+//   · 全是**已完成**的任务 → 默认不勾 (成品有价值, 家规保文件)
+//   · 含未完成任务 → 默认勾上 (IDM 同款: 取消任务 = 连半截文件一起清)
+// 危险默认改成按语义决定, 而不是一律勾上。
+function askDeleteConfirm(msg, cb, warnText, withFileChk, opt) {
   $("#del-msg").textContent = msg;
   $("#del-warn").textContent = warnText || "⚠ 此操作不可恢复 — 删除的是文件本体，不只是列表记录";
   const row = $("#del-file-row");
   if (row) {
     row.hidden = !withFileChk;
-    if (withFileChk) $("#del-file-chk").checked = true; // 每次弹出重置为勾选
+    if (withFileChk) {
+      const def = !opt || opt.defaultFileChk === undefined ? true : !!opt.defaultFileChk;
+      $("#del-file-chk").checked = def;
+      const note = $("#del-file-note");
+      if (note) {
+        note.textContent = def ? "" : "已完成的下载只删列表记录, 成品文件保留";
+        note.hidden = def;
+      }
+    }
   }
   delCb = cb;
   $("#del-dlg").hidden = false;
@@ -1038,6 +1052,13 @@ document.body.addEventListener("click", async (e) => {
     App.OpenDir(opendir.dataset.libOpendir).then(() => toast("已打开文件夹")).catch(err => toast("打开文件夹失败: " + err));
     return;
   }
+  // v0.35.1: 行内重命名按钮 (原来只有右键菜单里有, 几乎发现不了)
+  const ren = e.target.closest("[data-lib-rename]");
+  if (ren) {
+    const tr = ren.closest("tr[data-lib-row]");
+    if (tr) startInlineRename(tr, ren.dataset.libRename, ren.dataset.libName || "");
+    return;
+  }
   const retry = e.target.closest("[data-lib-retry]");
   if (retry) {
     App.ResumeTask(retry.dataset.libRetry);
@@ -1161,7 +1182,11 @@ function taskRow(d) {
   const retryTxt = d.retry_in > 0
     ? ` · <span style="color:var(--warn)">${d.retry_in >= 90 ? Math.round(d.retry_in / 60) + " 分钟" : d.retry_in + " 秒"}后自动重试</span>`
     : "";
-  const errLine = d.status === "error" ? `<div class="contrib" style="color:var(--danger)">${esc(d.error || "")} · 点继续重试${retryTxt}</div>` : "";
+  // v0.35.1: 错误行不再写"点继续重试"这种指向不明的文字 (行内已有 ↻ 重新
+  // 下载按钮, 用户点文字却点不动) → 明确指向按钮。
+  const errLine = d.status === "error"
+    ? `<div class="contrib" style="color:var(--danger)">${esc(d.error || "")}${retryTxt} · 点右侧 ↻ 立即重试</div>`
+    : "";
   const contrib = stats.length
     ? stats.map((p, i) => `<span><span class="sw ${srcColor(i)}"></span>${esc(p.label)} <b>${fmtSize(p.bytes)}</b> · ${p.segs} 段</span>`).join("") +
       (d.status === "down" ? `<span>${d.conns} 连接 · 平均 ${(d.avg_speed || d.speed).toFixed(1)} MB/s</span>` : "")
@@ -1308,6 +1333,9 @@ function buildCtxMenu(sel) {
   items.push({ sep: true });
   items.push({ ico: "trash", label: sel.length > 1 ? `移除 (${sel.length})` : "移除任务", danger: true, act: () => {
     // v0.28.2: 统一确认框 + "同时删除文件"勾选 (作用于所选全部任务)
+    // v0.35.1: 勾选框默认值按所选任务构成决定 —— 全是已完成的 → 默认不勾
+    // (成品有价值, 删记录即可); 含未完成的 → 默认勾 (IDM 同款)。
+    const allDone = sts.length > 0 && sts.every(t => t.status === "done");
     askDeleteConfirm(
       `将移除所选的 ${sel.length} 个任务。`,
       (delFile) => {
@@ -1315,7 +1343,8 @@ function buildCtxMenu(sel) {
         toast(delFile ? `已删除 ${sel.length} 个任务及文件` : `已移除 ${sel.length} 个任务记录 (文件保留)`);
       },
       "⚠ 此操作不可恢复 — 移除后任务的下载进度/断点将丢失",
-      true);
+      true,
+      { defaultFileChk: !allDone });
   } });
   return items;
 }
@@ -1350,9 +1379,24 @@ const EMPTY_ART = '<svg class="emptyart" viewBox="0 0 130 100" fill="none" strok
   '<path d="M65 14v34" opacity=".85"/><path d="m51 34 14 14 14-14" opacity=".85"/>' +
   '<circle cx="106" cy="22" r="4" opacity=".3"/><circle cx="20" cy="32" r="6" opacity=".25"/><circle cx="100" cy="48" r="3" opacity=".4"/></svg>';
 
+// v0.35.1: 恢复引导的 dismissed 标记 (用户点"稍后"后不再出现)
+let resumeHintDismissed = false;
 function renderList() {
   const el = $("#dl-list");
   const shown = visibleTasks();
+  // v0.35.1: 重启后未完成任务的一键恢复引导 —— 只在"本次启动有恢复出来的
+  // 暂停任务"时出现 (恢复后一直挂着提示条反而是噪音)。
+  const hint = $("#dl-resume-hint");
+  if (hint) {
+    const resumable = tasks.filter(t => t.status === "paused" && t.done > 0);
+    const show = !resumeHintDismissed && tasks.length > 0 && resumable.length > 0 &&
+      tasks.every(t => t.status === "paused" || t.status === "done");
+    hint.style.display = show ? "flex" : "none";
+    if (show) {
+      const c = $("#dl-resume-count");
+      if (c) c.textContent = String(resumable.length);
+    }
+  }
   // v0.30.1: 勾选集按可见集剪枝 —— 「全部」下勾 5 个 → 切「完成」筛选 →
   // 旧逻辑「删除所选」会把看不见的任务连文件一起删掉 (数据事故级)
   for (const id of Array.from(selectedIds)) {
@@ -2235,6 +2279,15 @@ window.runtime?.EventsOn?.("all-done:shutdown", () => {
 });
 
 // ---- 全局暂停/继续 (工具栏, 与托盘菜单同源) ----
+// v0.35.1: 一键恢复 (重启后的未完成任务) / 稍后
+$("#dl-resume-all").addEventListener("click", async () => {
+  const ids = tasks.filter(t => t.status === "paused" && t.done > 0).map(t => t.id);
+  for (const id of ids) App.ResumeTask(id);
+  resumeHintDismissed = true;
+  toast("已继续 " + ids.length + " 个任务");
+  await pollTasks();
+});
+$("#dl-resume-dismiss").addEventListener("click", () => { resumeHintDismissed = true; renderList(); });
 $("#btn-pauseall").addEventListener("click", async () => {
   App.PauseAllTasks();
   await pollTasks();
@@ -2798,6 +2851,8 @@ document.body.addEventListener("click", async (e) => {
     if (b.dataset.act === "remove") {
       // v0.28.2: 统一确认框 + "同时删除文件"勾选 (默认勾上) —— 删不删文件
       // 由用户勾选决定, 不再按任务状态硬编码
+      // v0.35.1: 已完成的任务默认**不勾** (成品有价值, 删记录即可); 未完成
+      // 的默认勾 (IDM 同款: 取消任务 = 连半截文件一起清)。
       const t = tasks.find(x => x.id === id);
       const name = t ? t.name : "";
       askDeleteConfirm(
@@ -2808,7 +2863,8 @@ document.body.addEventListener("click", async (e) => {
           pollTasks();
         },
         "⚠ 此操作不可恢复 — 移除后任务的下载进度/断点将丢失",
-        true);
+        true,
+        { defaultFileChk: !(t && t.status === "done") });
     }
     if (b.dataset.act === "up") { App.MoveTask(id, -1); setTimeout(pollTasks, 60); }
     if (b.dataset.act === "down") { App.MoveTask(id, +1); setTimeout(pollTasks, 60); }

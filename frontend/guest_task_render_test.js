@@ -542,7 +542,8 @@ setTimeout(() => {
     // --- IDM 取消语义 + 点下载认领任务 (v0.28.0; v0.28.2 改用户勾选决定) ---
     check(html.includes('id="del-file-row"') && html.includes('id="del-file-chk"'), "删除确认框有「同时删除文件」勾选");
     check(appjs.includes("withFileChk"), "askDeleteConfirm 支持删除文件勾选 (第 4 参)");
-    check(appjs.includes('$("#del-file-chk").checked = true'), "勾选框每次弹出重置为勾选 (清理意图居多)");
+    check(appjs.includes("defaultFileChk"), "勾选框默认值按任务构成决定 (v0.35.1: 全已完成→不勾)");
+    check(appjs.includes("已完成的下载只删列表记录, 成品文件保留"), "全为已完成任务时提示成品保留");
     check(appjs.includes('$("#del-file-chk") ? $("#del-file-chk").checked : false'), "确认时把勾选状态传给回调");
     check(appjs.includes("已删除任务及文件"), "勾选删除文件的 toast");
     check(appjs.includes("已移除任务记录 (文件保留)"), "不勾选的 toast (文件保留)");

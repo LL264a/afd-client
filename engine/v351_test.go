@@ -104,3 +104,59 @@ func TestV351_RestoreUsesManifestSize(t *testing.T) {
 		t.Fatal("状态文件缺失但清单有 size → 不应降级单流")
 	}
 }
+
+// TestV351_RemoveExRespectsExplicitChoice: 删除时**用户勾选**决定删不删
+// 文件 —— 引擎不替用户做主 (done 与未完成一视同仁, IDM 同款; 安全默认放
+// 在前端勾选框)。v0.35.2 曾让引擎强制"done 保文件", 与用户显式勾选冲突
+// (E2E 旅程⑧ 期望"删除后文件一起消失") → 撤销。
+func TestV351_RemoveExRespectsExplicitChoice(t *testing.T) {
+	useTempConfig(t)
+	useTempDownloadDir(t)
+	payload := []byte("done-file-content")
+	srv := httptest.NewServer(&slowRangeServer{payload: payload, delay: 5 * time.Millisecond})
+	defer srv.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := tmpDir(t)
+	_ = m.SetDownloadDir(dir)
+	id, err := m.StartURL(srv.URL+"/keep.bin", dir, 1)
+	if err != nil {
+		t.Fatalf("StartURL: %v", err)
+	}
+	st := waitTask(t, m, id, 30*time.Second)
+	if st.Status != "done" {
+		t.Fatalf("任务未完成: %+v", st)
+	}
+	outPath := filepath.Join(dir, "keep.bin")
+
+	// ① 用户**不勾** (deleteFile=false) → 只删记录, 文件保留
+	if err := m.RemoveEx(id, false); err != nil {
+		t.Fatalf("RemoveEx: %v", err)
+	}
+	if _, err := os.Stat(outPath); err != nil {
+		t.Fatalf("未勾选时成品应保留: %v", err)
+	}
+	if findTask(m.States(), id) != nil {
+		t.Fatal("任务记录应已移除")
+	}
+
+	// ② 用户**显式勾选** (deleteFile=true) → 文件一并删 (IDM 同款)
+	id2, err := m.StartURL(srv.URL+"/keep2.bin", dir, 1)
+	if err != nil {
+		t.Fatalf("StartURL: %v", err)
+	}
+	st2 := waitTask(t, m, id2, 30*time.Second)
+	if st2.Status != "done" {
+		t.Fatalf("任务未完成: %+v", st2)
+	}
+	out2 := filepath.Join(dir, "keep2.bin")
+	if err := m.RemoveEx(id2, true); err != nil {
+		t.Fatalf("RemoveEx(true): %v", err)
+	}
+	if _, err := os.Stat(out2); !os.IsNotExist(err) {
+		t.Fatalf("显式勾选时文件应被删除, got %v", err)
+	}
+}
