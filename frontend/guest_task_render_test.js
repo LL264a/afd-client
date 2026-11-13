@@ -527,7 +527,7 @@ setTimeout(() => {
       check(i1 >= 0 && i2 > i1 && i3 > i2, "新建对话框认领路径先收对话框再切视图");
     }
     // --- 剪贴板对齐 IDM: 复制弹添加框, 点开始才下载 (v0.29.0) ---
-    check(appjs.includes('EventsOn?.("clipboard:urls"') && appjs.includes("openConfirm(urls)"), "剪贴板单链接 → 自动弹添加框");
+    check(appjs.includes('EventsOn?.("clipboard:urls"') && appjs.includes("openConfirm(others)"), "剪贴板单链接 → 自动弹添加框 (magnet 已剔除并单独提示)");
     check(!appjs.includes("clipboard:auto-added"), "静默自动添加事件已废除");
     check(!appjs.includes("SetClipboardAuto"), "SetClipboardAuto 调用已废除");
     check(appjs.includes('添加下载任务'), "确认框标题改为「添加下载任务」(IDM Add URL 同名)");
@@ -548,6 +548,12 @@ setTimeout(() => {
     check(appjs.includes("已删除任务及文件"), "勾选删除文件的 toast");
     check(appjs.includes("已移除任务记录 (文件保留)"), "不勾选的 toast (文件保留)");
     check(appjs.includes("已为你定位任务"), "点下载遇到进行中任务 → 跳转定位 (不再只是拒绝)");
+    // --- v0.35.4 协议矩阵 ---
+    check(appjs.includes("自动识别: FTP 单源 + 断点续传"), "FTP 已对外开放 (引擎自 v0.24.0 就有完整客户端)");
+    check(appjs.includes("暂不支持: SFTP (规划中)"), "SFTP 仍是规划中 (诚实标注)");
+    check(appjs.includes("BT/磁力引擎规划中, 暂不支持"), "磁力链接明确提示 (不再静默丢弃)");
+    check(html.includes("HLS / m3u8") && html.includes("已支持"), "设置页协议清单含 HLS (引擎早已支持)");
+    check(html.includes(">FTP<") || html.includes(">FTP /"), "设置页协议清单含 FTP 行");
     // --- v0.35.3: 详情页取数不得自递归 (旧版 loadDetailExtra 调自己 → 无限 IPC) ---
     const lde = appjs.slice(appjs.indexOf('async function loadDetailExtra'), appjs.indexOf('async function loadDetailExtra') + 700);
     check(!lde.includes("{ loadDetailExtra(curTaskId)"), "loadDetailExtra 不自递归 (旧版打开详情页无限发 IPC)");

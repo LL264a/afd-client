@@ -8,8 +8,14 @@ import (
 	"strings"
 )
 
-// urlPattern: http(s) 链接 (截断于空白/常见结束标点/括号)。
-var urlPattern = regexp.MustCompile(`https?://[^\s<>"'）】\]]+`)
+// urlPattern: http(s)/ftp 链接 (截断于空白/常见结束标点/括号)。
+// v0.35.4: 加入 ftp:// —— 引擎自 v0.24.0 就有完整 FTP 客户端, 此前提取器
+// 只认 https?:// , 复制 FTP 链接毫无反应 (静默丢弃)。
+var urlPattern = regexp.MustCompile(`(?:https?|ftp)://[^\s<>"'）】\]]+`)
+
+// magnetPattern: 磁力链接 (v0.35.4) —— 提取出来只为给出"暂不支持"的
+// 明确提示, 不参与下载。
+var magnetPattern = regexp.MustCompile(`magnet:\?[^\s<>"'）】\]]+`)
 
 // bracketURLPattern: IPv6 方括号 host 的链接 (v0.33.0) —— 通用模式把 ]
 // 当截断符, http://[2001:db8::1]:8080/f.bin 会被断成 http://[2001:db8。
@@ -62,6 +68,12 @@ func ExtractURLs(text string) []string {
 	}
 	for _, loc := range urlPattern.FindAllStringIndex(rest, 200) {
 		found = append(found, located{loc[0], rest[loc[0]:loc[1]]})
+	}
+	// v0.35.4: 磁力链接也提取出来 —— 旧版只认 https?:// , 用户复制
+	// magnet:… 毫无反应 (静默丢弃, 连"不支持"都不知道)。提取后由前端
+	// 明确提示"BT/磁力规划中", 至少让用户知道原因。
+	for _, loc := range magnetPattern.FindAllStringIndex(text, -1) {
+		found = append(found, located{loc[0], text[loc[0]:loc[1]]})
 	}
 	sort.Slice(found, func(i, j int) bool { return found[i].start < found[j].start })
 	for _, f := range found {

@@ -160,3 +160,60 @@ func TestV351_RemoveExRespectsExplicitChoice(t *testing.T) {
 		t.Fatalf("显式勾选时文件应被删除, got %v", err)
 	}
 }
+
+// TestV351_ExtractURLsKeepsFtpAndMagnet: 提取器认 ftp:// (引擎有完整 FTP
+// 客户端, 此前只认 https?:// → 复制 FTP 链接静默丢弃); magnet 也提取出来
+// (只为让前端明确提示"暂不支持", 不再静默)。
+func TestV351_ExtractURLsKeepsFtpAndMagnet(t *testing.T) {
+	urls := ExtractURLs("ftp://u:p@files.example.com/pub/x.iso")
+	if len(urls) != 1 || !strings.HasPrefix(urls[0], "ftp://") {
+		t.Fatalf("应提取 ftp:// 链接, got %v", urls)
+	}
+	m := ExtractURLs("magnet:?xt=urn:btih:abcdef0123456789")
+	if len(m) != 1 || !strings.HasPrefix(m[0], "magnet:") {
+		t.Fatalf("应提取 magnet 链接 (用于明确提示), got %v", m)
+	}
+	// 顺序: 混合时按文本顺序
+	mix := ExtractURLs("http://a.com/1 magnet:?xt=1 ftp://b.com/2")
+	if len(mix) != 3 {
+		t.Fatalf("混合应提取 3 条, got %v", mix)
+	}
+	if !strings.HasPrefix(mix[0], "http://") || !strings.HasPrefix(mix[1], "magnet:") || !strings.HasPrefix(mix[2], "ftp://") {
+		t.Fatalf("应按文本顺序, got %v", mix)
+	}
+}
+
+// TestV351_FTPUsesSingleConnection: FTP 源必须单连接 —— FTP 是单源协议,
+// 8 个 worker 各发一个 REST 请求并发打同一服务器 (真机实测: 假服务器只
+// 接受一个数据连接 → 重试耗尽报错)。段模式保留 (每段一个 REST 偏移,
+// 断点续传能力不丢)。
+func TestV351_FTPUsesSingleConnection(t *testing.T) {
+	useTempConfig(t)
+	useTempDownloadDir(t)
+	f := startFakeFTPSrv(t, 1<<20, 0)
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := tmpDir(t)
+	_ = m.SetDownloadDir(dir)
+	id, err := m.StartURL("ftp://u:p@"+f.addr()+"/pub/x.bin", dir, 8)
+	if err != nil {
+		t.Fatalf("StartURL(ftp): %v", err)
+	}
+	waitStatus(t, m, id, "done")
+	tk := m.task(id)
+	if tk == nil {
+		t.Fatal("任务应在列表")
+	}
+	tk.mu.Lock()
+	conns := tk.conns
+	stream := tk.stream
+	tk.mu.Unlock()
+	if conns != 1 {
+		t.Fatalf("FTP 任务 conns = %d, 期望 1 (单源协议不并发)", conns)
+	}
+	if stream {
+		t.Fatal("FTP 应走段模式 (每段一个 REST 偏移, 保留断点续传)")
+	}
+}

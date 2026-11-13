@@ -2154,6 +2154,16 @@ func (m *Manager) finalizeProbing(t *task, sources []Source, relPath string) {
 	} else {
 		t.size = size
 		t.validator = validator
+		// v0.35.4: FTP 源强制单连接 —— FTP 是单源协议, 8 个 worker 各发一个
+		// REST 请求并发打同一个服务器 (真机实测: 8 连接 × 假服务器只接受
+		// 一个数据连接 → 6 次重试耗尽报错)。段模式保留 (每段一个 REST
+		// 偏移 → 断点续传能力不丢), 只是不并发。
+		for _, s := range t.sources {
+			if s.src.Kind == "ftp" {
+				t.conns = 1
+				break
+			}
+		}
 		// v0.29.1: 大文件自适应大段 (IDM 同款"按连接数分大块")。
 		// 实测: 每次 Range 请求服务端有 1~3s 固定开销 (代理建连/首字节),
 		// 段越小开销占比越高 —— 2MB 段实测只有 1.4-1.6 MB/s, 16MB 段 18.7
@@ -2256,8 +2266,8 @@ type URLProbeView struct {
 // ProbeURL: 下载前确认 —— 先探测文件名/大小/分段能力 (不下载)。
 func (m *Manager) ProbeURL(rawURL string) (URLProbeView, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return URLProbeView{}, errors.New("仅支持 http(s):// 链接")
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "ftp") {
+		return URLProbeView{}, errors.New("仅支持 http(s)/ftp 链接")
 	}
 	p, err := m.cl.probeSource(context.Background(), Source{URL: rawURL, Kind: "url"})
 	if err != nil {
@@ -2282,8 +2292,8 @@ func (m *Manager) StartURLAs(rawURL, name, outDir string, conns int, policy stri
 		return m.StartHLS(rawURL, name, outDir, conns, policy)
 	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", errors.New("仅支持 http(s):// 链接")
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "ftp") {
+		return "", errors.New("仅支持 http(s)/ftp 链接")
 	}
 	// 空名先回退到 URL 推断再统一 sanitize —— sanitizeFileName 对空串自带
 	// "download.bin" 兜底, 先 sanitize 会把空名判断短路 (v0.12 首build踩过)
@@ -2295,7 +2305,13 @@ func (m *Manager) StartURLAs(rawURL, name, outDir string, conns int, policy stri
 	if name == "" || name == "." || name == ".." {
 		name = "download.bin"
 	}
-	return m.startMulti("", name, []Source{{URL: rawURL, Label: u.Host, Kind: "url"}}, outDir, conns, policy, nil, time.Time{})
+	// v0.35.4: FTP 源 (引擎自 v0.24.0 就有完整客户端 —— 此前只有引擎侧
+	// 入口, 前端只认 http, 设置页还写着"规划中"; 现在正式对外开放)
+	kind := "url"
+	if u.Scheme == "ftp" {
+		kind = "ftp"
+	}
+	return m.startMulti("", name, []Source{{URL: rawURL, Label: u.Host, Kind: kind}}, outDir, conns, policy, nil, time.Time{})
 }
 
 // BatchResult: 批量导入的单条结果。

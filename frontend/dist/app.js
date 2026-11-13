@@ -1621,7 +1621,8 @@ $("#dlg-urls").addEventListener("input", function () {
   const v = this.value.trim(), badge = $("#dlg-proto");
   if (!v) { badge.textContent = "自动识别: 粘贴链接后检测"; dlgActiveQuery = ""; return; }
   if (v.startsWith("magnet:")) badge.textContent = "暂不支持: BT / 磁力 (规划中)";
-  else if (v.startsWith("ftp://") || v.startsWith("sftp://")) badge.textContent = "暂不支持: FTP / SFTP (规划中)";
+  else if (v.startsWith("ftp://")) badge.textContent = "自动识别: FTP 单源 + 断点续传";
+  else if (v.startsWith("sftp://")) badge.textContent = "暂不支持: SFTP (规划中)";
   else if (v.startsWith("http")) badge.textContent = "自动识别: 直链下载";
   else badge.textContent = "无法识别的协议";
   // v0.27.1: 粘贴的链接如果已经被剪贴板自动建过任务, 当场告知 ——
@@ -1650,8 +1651,8 @@ async function dlgOkGo() {
   // 多源: 每行一个链接 → 一个任务带多个源, 分段摊给各源并发拉
   const lines = $("#dlg-urls").value.split(/\n/).map(s => s.trim()).filter(Boolean);
   if (!lines.length) { toast("请先粘贴下载链接"); return; }
-  const bad = lines.filter(u => !u.startsWith("http"));
-  if (bad.length) { toast("仅支持 http(s) 链接 (BT/FTP 规划中)"); return; }
+  const bad = lines.filter(u => !u.startsWith("http") && !u.startsWith("ftp://"));
+  if (bad.length) { toast("仅支持 http(s)/ftp 链接 (BT/磁力 规划中)"); return; }
   // v0.27.0: 同一链接只允许一个进行中任务 —— 已在下载的行跳过并提示
   // v0.28.0: 全部都在下载 → 不再只是拒绝, 而是**认领**正在进行的任务:
   // 跳到下载页打开它的详情 (IDM 语义: 点下载看到的就是那个正在下的任务)
@@ -1878,7 +1879,7 @@ let batchAnchor = null;
 // 的二道手解析不再产出坏 URL。实现镜像 extract.go: 方括号 host 先抓占位,
 // 尾部标点剥离 + 括号配平, 按文本顺序, 上限 100。
 function extractURLs(text) {
-  const general = /https?:\/\/[^\s<>"'）】\]]+/g;
+  const general = /(?:https?|ftp):\/\/[^\s<>"'）】\]]+/g;
   const bracket = /https?:\/\/\[[^\]\s]+\](?::\d+)?[^\s<>"'）】]*/g;
   const trim = (u) => {
     u = u.replace(/[.,;:、。，'"」』]+$/, "");
@@ -2284,7 +2285,7 @@ async function batchOkGo() {
 }
 
 function batchURLs() {
-  return $("#batch-urls").value.split(/\n/).map(s => s.trim()).filter(s => /^https?:\/\//.test(s));
+  return $("#batch-urls").value.split(/\n/).map(s => s.trim()).filter(s => /^(?:https?|ftp):\/\//.test(s));
 }
 
 // 剪贴板监视 (v0.29.0, IDM 同款): 后端检测到链接 → 自动弹出「添加下载任务」框
@@ -2297,15 +2298,23 @@ function batchURLs() {
 let lastClipSig = "";
 window.runtime?.EventsOn?.("clipboard:urls", async (urls) => {
   if (!Array.isArray(urls) || !urls.length) return;
+  // v0.35.4: 磁力链接明确提示 (引擎现在会提取 magnet, 旧版静默丢弃 →
+  // 用户复制磁力链毫无反应)。BT/磁力引擎规划中, 至少说清原因。
+  const magnets = urls.filter(u => u.startsWith("magnet:"));
+  const others = urls.filter(u => !u.startsWith("magnet:"));
+  if (magnets.length) {
+    toast(`检测到 ${magnets.length} 个磁力链接 · BT/磁力引擎规划中, 暂不支持`);
+    if (!others.length) return;
+  }
   const sig = urls.join("\n");
   if (sig === lastClipSig && (curView === "batch" || !$("#confirm-dlg").hidden)) return;
   lastClipSig = sig;
-  if (urls.length === 1) {
+  if (others.length === 1) {
     // v0.34.1: 链接已有进行中任务 → 不弹框直接定位 (IDM 语义: 点开始看到
     // 的就是那个任务)。旧版弹一个"已在下载中"警示框挡在前面, 点开始也只
     // 是定位 —— 纯噪音。
     try {
-      const at = await App.ActiveTaskForURL(urls[0]);
+      const at = await App.ActiveTaskForURL(others[0]);
       if (at && at.active) {
         showView("dl");
         if (at.id) openDetail(at.id);
@@ -2313,10 +2322,10 @@ window.runtime?.EventsOn?.("clipboard:urls", async (urls) => {
         return;
       }
     } catch (e) {}
-    await openConfirm(urls);
+    await openConfirm(others);
     return;
   }
-  openBatch(urls);
+  openBatch(others);
 });
 // 全部完成 + 设置了关机 → 提示 60 秒缓冲
 window.runtime?.EventsOn?.("all-done:shutdown", () => {
