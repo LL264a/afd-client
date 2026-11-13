@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeFTPServer struct {
@@ -21,11 +22,11 @@ type fakeFTPServer struct {
 	payload []byte
 	cut     int // >0 = 传这么多字节后断 (短读模拟)
 
-	mu       sync.Mutex
-	dataSrv  net.Listener
-	pending  []net.Conn
-	rest     int64
-	restored bool
+	mu          sync.Mutex
+	dataSrv     net.Listener
+	pendingConn net.Conn
+	rest        int64
+	restored    bool
 }
 
 func startFakeFTPSrv(t *testing.T, size int, cut int) *fakeFTPServer {
@@ -103,12 +104,25 @@ func (f *fakeFTPServer) handle(c net.Conn) {
 				if aerr != nil {
 					return
 				}
-				pending = dc // 等 RETR 再发
+				f.mu.Lock()
+				f.pendingConn = dc // 等 RETR 再发
+				f.mu.Unlock()
 			}()
 			p := dsrv.Addr().(*net.TCPAddr).Port
 			send(fmt.Sprintf("227 Entering Passive Mode (127,0,0,1,%d,%d)", p>>8, p&0xff))
 		case strings.HasPrefix(up, "RETR"):
 			send("150 opening data connection")
+			// 客户端 Dial 返回 ≠ 服务器 accept 完成 —— RETR 可能先到, 等数据
+			// 连接就绪再发 (否则客户端永远等, 表现为卡在 0 B)。
+			for i := 0; i < 200; i++ {
+				f.mu.Lock()
+				pending = f.pendingConn
+				f.mu.Unlock()
+				if pending != nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 			if pending != nil {
 				f.mu.Lock()
 				off := f.rest

@@ -9,6 +9,7 @@ package engine
 //     不再降级单流。
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
@@ -215,5 +216,43 @@ func TestV351_FTPUsesSingleConnection(t *testing.T) {
 	}
 	if stream {
 		t.Fatal("FTP 应走段模式 (每段一个 REST 偏移, 保留断点续传)")
+	}
+}
+
+// TestV351_FTPDownloadContentMatches: FTP 端到端 —— 任务跑完后落盘内容
+// 必须与源逐字节一致 (假服务器 PASV 时序/数据连接竞态都能被这条抓到:
+// 上一版只断言 conns==1, 0 字节的"卡住"照样通过)。
+func TestV351_FTPDownloadContentMatches(t *testing.T) {
+	useTempConfig(t)
+	useTempDownloadDir(t)
+	const size = 1 << 20
+	f := startFakeFTPSrv(t, size, 0)
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := tmpDir(t)
+	_ = m.SetDownloadDir(dir)
+	id, err := m.StartURL("ftp://u:p@"+f.addr()+"/pub/x.bin", dir, 8)
+	if err != nil {
+		t.Fatalf("StartURL(ftp): %v", err)
+	}
+	st := waitTask(t, m, id, 60*time.Second)
+	if st.Status != "done" {
+		t.Fatalf("任务未完成: %+v", st)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "x.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != size {
+		t.Fatalf("落盘 %d 字节, 期望 %d (FTP 数据没送到位)", len(got), size)
+	}
+	want := make([]byte, size)
+	for i := range want {
+		want[i] = byte((i*7 + 13) & 0xff)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("FTP 下载内容与源不一致")
 	}
 }
