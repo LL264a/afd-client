@@ -117,6 +117,13 @@
           <span class="spacer"></span>
           <button class="btn primary" id="batch-ok" type="button">批量下载</button>
         </div>
+        <!-- v0.35.3: 批量页的下载状态迷你条 —— 整页设计保留 (大量条目浏览/
+             列头排序/框选), 但不让用户"离开下载页就看不到进度"。 -->
+        <div id="batch-dlstat" style="display:none;align-items:center;gap:8px;padding:6px 10px;margin-bottom:10px;border-radius:var(--r-sm);background:var(--surface-2);font-size:12px;cursor:pointer" title="回到下载页查看进度">
+          <span class="dot ok-dot" id="batch-dlstat-dot"></span>
+          <span id="batch-dlstat-text" style="flex:1"></span>
+          <span style="color:var(--muted)">查看下载页 ›</span>
+        </div>
         <div class="card" id="batch-scrape-zone" style="padding:12px 14px;margin-bottom:12px" hidden>
           <div class="flabel"><span>网页地址 (抓取页面里的链接 — 不是文件直链)</span></div>
           <div style="display:flex;gap:8px">
@@ -133,6 +140,11 @@
         </div>
         <div id="batch-list-zone" style="flex:1;display:flex;flex-direction:column;min-height:0" hidden>
           <div class="flabel"><span>勾选要下载的文件 — 拖选/点击行均可勾选, 列头可排序, 支持按文件名搜索</span></div>
+          <!-- v0.35.3: 剪贴板自动弹框的说明出口 (批量页是它的主要触发场景) -->
+          <div style="font-size:11.5px;color:var(--muted);margin:-4px 0 8px">
+            这些链接来自剪贴板自动检测 · 不想自动弹窗可在
+            <a href="#" id="batch-off-clip" style="color:var(--brand)">设置里关闭「监视剪贴板」</a>
+          </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
             <button class="btn" id="batch-all" type="button" style="padding:2px 10px;font-size:11px">全选</button>
             <button class="btn" id="batch-none" type="button" style="padding:2px 10px;font-size:11px">全不选</button>
@@ -471,6 +483,10 @@
         <div id="cf-warn" style="min-height:16px;margin-top:8px;font-size:11px;color:var(--danger)"></div>
       </div>
       <div class="dfoot">
+        <!-- v0.35.3: 剪贴板自动弹框的"以后不弹"出口 —— 复制带链接的文本
+             也会被打断, 用户需要一个明确的永久关闭入口 (设置页可再开启)。 -->
+        <button class="btn" id="cf-never" type="button" title="关闭剪贴板自动弹窗 (可在设置页重新开启)">以后不弹</button>
+        <span class="spacer"></span>
         <button class="btn" id="cf-cancel" type="button">取消</button>
         <button class="btn primary" id="cf-ok" type="button">开始下载</button>
       </div>

@@ -1440,7 +1440,10 @@ async function loadDetailExtra(id) {
     const dx = await App.TaskDetail(id);
     if (seq !== detailExtraSeq || curTaskId !== id) return;
     detailExtra = { id, logs: dx.logs || [], chunks: dx.chunks || [] };
-    if (curView === "detail") { loadDetailExtra(curTaskId); renderDetail(); }
+    // v0.35.3 修复: 旧版这里调 loadDetailExtra(curTaskId) —— **自递归**
+    // (打开详情页 → 无限循环发 TaskDetail IPC, 页面假死/元素引用失效)。
+    // 只重渲染即可; 轮询时的刷新走 pollTasks → loadDetailExtra。
+    if (curView === "detail") renderDetail();
   } catch (e) {}
 }
 function openDetail(id) {
@@ -1735,7 +1738,7 @@ async function openConfirm(lines, adv) {
   // v0.25.5: 任务先行 —— 立即可点 (引擎拿到任务后自己在后台探测定型),
   // 探测结果只用于回填文件名/大小; 探出磁盘不足再把按钮按住。
   $("#cf-ok").disabled = false;
-  $("#cf-size").textContent = "探测中… (可直接开始, 引擎会重新探测)";
+  $("#cf-size").textContent = "正在获取文件大小…"; // v0.35.3: 面向用户, 不说"引擎会重新探测"
   $("#cf-range").textContent = "—";
   $("#cf-name").value = "";
   $("#cf-dir").textContent = saveDir || defaultDir || "—";
@@ -1776,6 +1779,17 @@ async function openConfirm(lines, adv) {
     $("#cf-ok").disabled = false;
   }
 }
+$("#cf-never").addEventListener("click", async () => {
+  // v0.35.3: 永久关闭剪贴板自动弹窗 (设置页可再开启)
+  confirmCtx = null;
+  $("#confirm-dlg").hidden = true;
+  try {
+    await App.SetClipboardMonitor(false);
+    const cb = $("#set-clipboard");
+    if (cb) cb.checked = false;
+    toast("已关闭剪贴板自动弹窗 · 可在设置里重新开启");
+  } catch (e) { toast("关闭失败: " + e); }
+});
 $("#cf-cancel").addEventListener("click", () => { confirmCtx = null; $("#confirm-dlg").hidden = true; });
 $("#cf-ok").addEventListener("click", async () => {
   if (!confirmCtx) return;
@@ -2066,6 +2080,25 @@ function renderBatchSortInd() {
   });
 }
 
+// v0.35.3: 批量页的下载状态迷你条 —— 整页设计保留, 但不让用户
+// "离开下载页就看不到进度" (点条回下载页)。
+function renderBatchDlStat() {
+  const bar = $("#batch-dlstat");
+  if (!bar) return;
+  const act = tasks.filter(t => t.status === "down" || t.status === "queued" || t.status === "probing");
+  if (!act.length) { bar.style.display = "none"; return; }
+  const sp = act.reduce((a, t) => a + Math.max(0, t.speed), 0);
+  const down = act.filter(t => t.status === "down").length;
+  const q = act.length - down;
+  const bits = [];
+  if (down) bits.push(down + " 个正在下载");
+  if (q) bits.push(q + " 个排队中");
+  if (sp > 0) bits.push(sp.toFixed(1) + " MB/s");
+  const tx = $("#batch-dlstat-text");
+  if (tx) tx.textContent = bits.join(" · ");
+  bar.style.display = "flex";
+}
+
 function renderBatchList() {
   renderBatchFilters();
   renderBatchSortInd();
@@ -2091,6 +2124,7 @@ function renderBatchList() {
       ${it.ext ? `<span class="pill bext">${esc(it.ext)}</span>` : '<span class="bext"></span>'}
     </div>`).join("") || '<div style="padding:14px;text-align:center;color:var(--muted);font-size:12px">' +
       (batchItems.length ? "没有匹配的条目 (换个搜索词或清除类型过滤)" : "列表为空 — 点「← 返回」重新粘贴") + '</div>';
+  renderBatchDlStat();
 }
 
 // 行点击 = 切换勾选 (v0.26.2 行从 label 改 div 以支持框选; label 的整行点击语义在这里补回)
@@ -2169,6 +2203,17 @@ $("#batch-all").addEventListener("click", () => { batchItems.forEach(it => it.ch
 $("#batch-none").addEventListener("click", () => { batchItems.forEach(it => it.checked = false); renderBatchList(); });
 
 // 站点抓取 (v0.25.0): 网页 → 链接 → 勾选列表 (IDM Site Grabber 简版)
+$("#batch-dlstat").addEventListener("click", () => showView("dl"));
+// v0.35.3: 批量页的"关闭剪贴板监视"链接
+$("#batch-off-clip").addEventListener("click", async (e) => {
+  e.preventDefault();
+  try {
+    await App.SetClipboardMonitor(false);
+    const cb = $("#set-clipboard");
+    if (cb) cb.checked = false;
+    toast("已关闭剪贴板自动弹窗 · 可在设置里重新开启");
+  } catch (err) { toast("关闭失败: " + err); }
+});
 $("#btn-scrape").addEventListener("click", async () => {
   const pageURL = $("#scrape-url").value.trim();
   if (!pageURL.startsWith("http")) { toast("填网页地址 (http/https)"); return; }
@@ -2815,6 +2860,7 @@ async function pollTasks() {
     tasks = await App.TaskStates();
     renderList();
     if (curView === "detail") renderDetail();
+    if (curView === "batch") renderBatchDlStat(); // v0.35.3: 批量页迷你状态条跟随
     // 状态跃迁 → 完成提示 (只提示"变成完成"的那一次)
     const seenNow = new Set();
     tasks.forEach(t => {

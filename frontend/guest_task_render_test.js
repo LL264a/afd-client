@@ -548,6 +548,15 @@ setTimeout(() => {
     check(appjs.includes("已删除任务及文件"), "勾选删除文件的 toast");
     check(appjs.includes("已移除任务记录 (文件保留)"), "不勾选的 toast (文件保留)");
     check(appjs.includes("已为你定位任务"), "点下载遇到进行中任务 → 跳转定位 (不再只是拒绝)");
+    // --- v0.35.3: 详情页取数不得自递归 (旧版 loadDetailExtra 调自己 → 无限 IPC) ---
+    const lde = appjs.slice(appjs.indexOf('async function loadDetailExtra'), appjs.indexOf('async function loadDetailExtra') + 700);
+    check(!lde.includes("{ loadDetailExtra(curTaskId)"), "loadDetailExtra 不自递归 (旧版打开详情页无限发 IPC)");
+    check(appjs.includes('if (curView === "batch") renderBatchDlStat()'), "轮询时刷新批量页迷你状态条");
+    // --- v0.35.3 流程项 ---
+    check(html.includes('id="cf-never"') && appjs.includes("cf-never"), "剪贴板弹框有「以后不弹」出口 (关闭自动弹窗)");
+    check(appjs.includes("正在获取文件大小"), "确认框探测文案面向用户 (不说内部实现)");
+    check(html.includes('id="batch-dlstat"') && appjs.includes("renderBatchDlStat"), "批量页有下载状态迷你条 (整页设计保留, 不丢进度)");
+    check(html.includes('id="batch-off-clip"'), "批量页有「关闭剪贴板监视」的指引链接");
 
     // --- 本地文件删除一律确认 (v0.35.1: 行内垃圾桶/批量 曾是单击即删) ---
     check(appjs.includes("此操作不可恢复 — 文件直接从磁盘删除, 不进回收站"),
