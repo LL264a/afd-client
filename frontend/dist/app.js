@@ -82,7 +82,39 @@ $$(".navbtn").forEach(b => b.addEventListener("click", () => {
 }));
 
 // ---- 下载页搜索/筛选 (纯前端过滤) ----
-let dlFilter = "all", dlQuery = "";
+let dlFilter = "all", dlQuery = "", dlSort = "";
+// v0.36.0: 列表排序 (IDM 主列表同款) —— status 按进行中→排队→异常→完成的
+// 干扰度排序, 同组内保持列表顺序 (稳定)。
+const STATUS_RANK = { down: 0, probing: 0, queued: 1, scheduled: 1, paused: 2, error: 2, done: 3 };
+const DL_SORTERS = {
+  name: (a, b) => (a.name || "").localeCompare(b.name || "", "zh"),
+  size: (a, b) => (b.size || 0) - (a.size || 0),
+  speed: (a, b) => (b.speed || 0) - (a.speed || 0),
+  status: (a, b) => (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9),
+};
+$("#dl-sort").addEventListener("change", function () { dlSort = this.value; renderList(); });
+// v0.36.0: 失败一键重试 + 清除已完成 (IDM 同款)
+$("#dl-retry-failed").addEventListener("click", () => {
+  const ids = tasks.filter(t => t.status === "error").map(t => t.id);
+  ids.forEach(id => App.ResumeTask(id));
+  toast("已重试 " + ids.length + " 个失败任务");
+});
+$("#dl-clear-done").addEventListener("click", () => {
+  const ids = tasks.filter(t => t.status === "done").map(t => t.id);
+  if (!ids.length) return;
+  askDeleteConfirm(
+    `将清除 ${ids.length} 个已完成任务的记录 (磁盘文件保留)。`,
+    (delFile) => {
+      Promise.allSettled(ids.map(id => App.RemoveTask(id, delFile))).then(rs => {
+        const fails = rs.filter(r => r.status === "rejected").length;
+        pollTasks();
+        toast(fails ? `已清除 ${ids.length - fails.length} 条记录 · ${fails} 个文件删除失败` : `已清除 ${ids.length} 条记录`);
+      });
+    },
+    "文件默认保留 — 勾选后才会删除磁盘上的已完成文件",
+    true,
+    { defaultFileChk: false });
+});
 $("#dl-search").addEventListener("input", function () { dlQuery = (this.value || "").trim().toLowerCase(); renderList(); });
 $$("#dl-filters .fpill").forEach(b => b.addEventListener("click", () => {
   dlFilter = b.dataset.f;
@@ -427,28 +459,33 @@ function commonDir(paths) {
 
 // deleteLocalFiles: 删除本地文件 (v0.34.0 起过确认框 —— 旧版即点即删,
 // 与「破坏性操作一律确认」的家规冲突: 垃圾桶紧邻打开按钮, 误点即永久丢)。
+// v0.36.0: 行内/右键/批量三份近似流程收敛于此 (行为差异只有文案, allSettled
+// 等结果统一)。
 function deleteLocalFiles(keys) {
+  keys = [...keys];
+  if (!keys.length) return;
+  const nm = keys.length > 1 ? `所选的 ${keys.length} 个` : `「${String(keys[0]).split(/[\\/]/).pop() || keys[0]}」`;
   askDeleteConfirm(
-    `将永久删除 ${keys.length} 个本地文件 (含下载目录内的成品/半成品)。`,
-    () => {
-      Promise.allSettled(keys.map(k => App.DeleteLocalFile(k))).then(async (rs) => {
-        const fail = rs.filter(r => r.status === "rejected").length;
-        keys.forEach(k => locSel.delete(k));
-        await refreshLibrary(libPath);
-        toast(fail ? `已删除 ${keys.length - fail} 个 · ${fail} 个失败` : `已删除 ${keys.length} 个本地文件`);
-      });
+    `将永久删除本地文件${nm}。`,
+    async () => {
+      const rs = await Promise.allSettled(keys.map(k => App.DeleteLocalFile(k)));
+      const fail = rs.filter(r => r.status === "rejected").length;
+      keys.forEach(k => locSel.delete(k));
+      await refreshLibrary(libPath);
+      toast(fail ? `已删除 ${keys.length - fail} 个 · ${fail} 个失败` : `已删除 ${keys.length} 个本地文件`);
     },
     "⚠ 此操作不可恢复 — 文件直接从磁盘删除, 不进回收站",
     false);
 }
 
 // deleteServerFiles: 删除服务器文件 (弹窗确认 —— 会连同集群所有节点一并删)。
+// v0.36.0: 行内/批量两份收敛于此。
 function deleteServerFiles(keys) {
-  const name = keys[0].split("/").pop();
+  keys = [...keys];
+  if (!keys.length) return;
+  const nm = keys.length > 1 ? `所选的 ${keys.length} 个文件/目录` : `「${String(keys[0]).split("/").pop() || keys[0]}」`;
   askDeleteConfirm(
-    keys.length > 1
-      ? `将从服务器删除所选的 ${keys.length} 个文件/目录。删除会连同集群所有节点上的副本一并移除，本地已下载的副本不受影响。`
-      : `将从服务器删除「${name}」。删除会连同集群所有节点上的副本一并移除，本地已下载的副本不受影响。`,
+    `将从服务器删除${nm}。删除会连同集群所有节点上的副本一并移除，本地已下载的副本不受影响。`,
     async () => {
       const rs = await Promise.allSettled(keys.map(k => App.DeleteServerFile(k)));
       const fail = rs.filter(r => r.status === "rejected").length;
@@ -456,6 +493,22 @@ function deleteServerFiles(keys) {
       await refreshLibrary(libPath);
       toast(fail ? `已删除 ${keys.length - fail} 个 · ${fail} 个失败` : `已从服务器删除 ${keys.length} 个`);
     });
+}
+
+// claimActiveTask: "已在下载 → 认领定位" (v0.36.0: 确认框/剪贴板两份同形
+// 逻辑收敛) —— 切到下载页打开进行中任务的详情。返回任务 id (无 = null)。
+async function claimActiveTask(url) {
+  try {
+    const at = await App.ActiveTaskForURL(url);
+    if (at && at.active) {
+      showView("dl");
+      await pollTasks();
+      if (at.id) openDetail(at.id);
+      toast("该链接正在下载中 · 已为你定位任务");
+      return at.id;
+    }
+  } catch (e) {}
+  return null;
 }
 
 // startInlineRename: 就地行内编辑改名 (Enter 提交 / Esc 取消 / 失焦取消)。
@@ -986,38 +1039,16 @@ $("#dl-delbatch").addEventListener("click", () => {
     true);
 });
 
-// 本地批量删除: 弹确认框 (v0.35.1 —— 旧版即点即删, 误选即永久丢失;
-// 与右键/行内路径统一)
+// 本地批量删除: 确认框 (v0.35.1; v0.36.0 收敛到 deleteLocalFiles)
 $("#loc-delbatch").addEventListener("click", () => {
   if (!locSel.size) return;
-  const paths = Array.from(locSel);
-  askDeleteConfirm(
-    `将永久删除所选的 ${paths.length} 个本地文件。`,
-    async () => {
-      const results = await Promise.allSettled(paths.map(p => App.DeleteLocalFile(p)));
-      const fail = results.filter(r => r.status === "rejected").length;
-      locSel.clear();
-      await refreshLibrary(libPath);
-      toast(fail ? `已删除 ${paths.length - fail} 个 · ${fail} 个失败` : `已删除 ${paths.length} 个本地文件`);
-    },
-    "⚠ 此操作不可恢复 — 文件直接从磁盘删除, 不进回收站",
-    false);
+  deleteLocalFiles(Array.from(locSel));
 });
 
-// 服务器批量删除: 弹窗确认 (连同集群所有节点)
+// 服务器批量删除: 弹窗确认 (连同集群所有节点; v0.36.0 收敛)
 $("#srv-delbatch").addEventListener("click", () => {
   if (!srvSel.size) return;
-  askDeleteConfirm(
-    `将从服务器删除所选的 ${srvSel.size} 个文件/目录。` +
-    `删除会连同集群所有节点上的副本一并移除，本地已下载的副本不受影响。`,
-    async () => {
-      const paths = Array.from(srvSel);
-      const results = await Promise.allSettled(paths.map(p => App.DeleteServerFile(p)));
-      const fail = results.filter(r => r.status === "rejected").length;
-      srvSel.clear();
-      await refreshLibrary(libPath);
-      toast(fail ? `已删除 ${paths.length - fail} 个 · ${fail} 个失败` : `已从服务器删除 ${paths.length} 个`);
-    });
+  deleteServerFiles(Array.from(srvSel));
 });
 
 let libDlBusy = false; // v0.34.0: 文件库多源下载双击互斥
@@ -1066,35 +1097,16 @@ document.body.addEventListener("click", async (e) => {
     setTimeout(pollTasks, 300);
     return;
   }
-  // 删除 (本地/服务器: 均弹确认框 —— 家规「破坏性操作一律确认」)
+  // 删除 (本地/服务器: 均弹确认框 —— 家规「破坏性操作一律确认」;
+  // v0.36.0: 行内/右键/批量统一收敛到 deleteLocalFiles/deleteServerFiles)
   const delfile = e.target.closest("[data-lib-delfile]");
   if (delfile) {
-    // v0.35.1: 行内垃圾桶此前是**单击即删** (注释写着"两步确认"但代码里没有)
-    // —— 误点即永久丢失, 且与右键/批量路径的确认框不一致。统一走确认框。
-    const p = delfile.dataset.libDelfile;
-    const nm = String(p).split(/[\\/]/).pop() || p;
-    askDeleteConfirm(
-      `将永久删除本地文件「${nm}」。`,
-      () => {
-        App.DeleteLocalFile(p)
-          .then(() => { toast("本地文件已删除"); locSel.delete(p); refreshLibrary(libPath); })
-          .catch(err => { toast("删除失败: " + err); });
-      },
-      "⚠ 此操作不可恢复 — 文件直接从磁盘删除, 不进回收站",
-      false);
+    deleteLocalFiles([delfile.dataset.libDelfile]);
     return;
   }
   const delsrv = e.target.closest("[data-lib-delsrv]");
   if (delsrv) {
-    // 服务器删除: 弹窗确认 (连同集群所有节点)
-    const name = delsrv.dataset.libDelsrv.split("/").pop();
-    askDeleteConfirm(
-      `将从服务器删除「${name}」。删除会连同集群所有节点上的副本一并移除。`,
-      () => {
-        App.DeleteServerFile(delsrv.dataset.libDelsrv)
-          .then(() => { toast("已从服务器删除"); srvSel.delete(delsrv.dataset.libDelsrv); refreshLibrary(libPath); })
-          .catch(err => { toast("删除失败: " + err); });
-      });
+    deleteServerFiles([delsrv.dataset.libDelsrv]);
     return;
   }
   const cp = e.target.closest("[data-copy]");
@@ -1302,6 +1314,26 @@ document.addEventListener("keydown", (e) => {
     // v0.35.0: 关栈顶对话框 (显式栈), 没有对话框才切整页
     if (closeTopDialog()) return;
     if (curView === "batch") { clearTimeout(batchAutoTimer); batchAutoTimer = null; showView("dl"); } // 批量整页: Esc = 返回下载页 (v0.35.5: 与 batch-back 对齐, 自动解析定时器不跨视图)
+    return;
+  }
+  // v0.36.0: 键盘操作选中任务 (输入控件聚焦/对话框打开时不劫持按键)
+  const ae = document.activeElement;
+  const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || "");
+  if (typing || curView !== "dl" || selectedIds.size === 0 || (typeof dlgStack !== "undefined" && dlgStack.length)) return;
+  if (e.key === "Delete") {
+    // 与「删除所选」同一条确认路径 (勾选决定删不删文件)
+    const btn = $("#dl-delbatch");
+    if (btn && !btn.disabled) { e.preventDefault(); btn.click(); }
+  } else if (e.key === " ") {
+    // Space: 选中里有下载中 → 暂停; 否则 → 继续
+    e.preventDefault();
+    const sel = [...selectedIds].map(id => tasks.find(t => t.id === id)).filter(Boolean);
+    const anyDown = sel.some(t => t.status === "down");
+    sel.forEach(t => {
+      if (anyDown && t.status === "down") App.PauseTask(t.id);
+      else if (!anyDown && (t.status === "paused" || t.status === "error")) App.ResumeTask(t.id);
+    });
+    toast(anyDown ? "已暂停选中任务" : "已继续选中任务");
   }
 });
 if (typeof window.addEventListener === "function") window.addEventListener("blur", hideCtxMenu);
@@ -1392,7 +1424,21 @@ const EMPTY_ART = '<svg class="emptyart" viewBox="0 0 130 100" fill="none" strok
 let resumeHintDismissed = false;
 function renderList() {
   const el = $("#dl-list");
-  const shown = visibleTasks();
+  let shown = visibleTasks();
+  // v0.36.0: 列表排序 (筛选后应用, 默认保持引擎列表顺序)
+  if (dlSort && DL_SORTERS[dlSort]) shown = [...shown].sort(DL_SORTERS[dlSort]);
+  // v0.36.0: 筛选 chips 计数徽章 + 一键按钮显隐
+  {
+    const counts = { all: tasks.length, down: 0, queued: 0, paused: 0, done: 0, error: 0 };
+    tasks.forEach(t => { if (counts[t.status] !== undefined) counts[t.status]++; });
+    $$("#dl-filters .fpill").forEach(b => {
+      const c = $("#fc-" + b.dataset.f);
+      if (c) c.textContent = counts[b.dataset.f] !== undefined ? counts[b.dataset.f] : 0;
+    });
+    const rf = $("#dl-retry-failed"), cd = $("#dl-clear-done");
+    if (rf) rf.hidden = counts.error === 0;
+    if (cd) cd.hidden = counts.done === 0;
+  }
   // v0.35.1: 重启后未完成任务的一键恢复引导 —— 只在"本次启动有恢复出来的
   // 暂停任务"时出现 (恢复后一直挂着提示条反而是噪音)。
   const hint = $("#dl-resume-hint");
@@ -1418,7 +1464,30 @@ function renderList() {
       '</div></div></div>';
   } else if (!shown.length) {
     el.innerHTML = '<div class="card empty">没有符合筛选条件的任务</div>';
-  } else { el.innerHTML = shown.map(taskRow).join(""); }
+  } else {
+    // v0.36.0: keyed 差分渲染 —— 旧版每 600ms 全量 innerHTML 重建 (选中态/
+    // hover/滚动位置靠回写维持, 交互脆弱); 现按任务 id 复用 DOM 节点:
+    // 内容未变的卡完全不动 (保留交互态), 变了的重建, 顺序用 appendChild
+    // 重排 (逐个 append 到末尾 = 目标顺序, 已在原位的 append 是 no-op 移动)。
+    const htmls = shown.map(taskRow);
+    const byKey = new Map();
+    for (const c of [...el.children]) {
+      if (c.dataset && c.dataset.open) byKey.set(c.dataset.open, c);
+      else el.removeChild(c); // 空态残留等非卡片节点清掉
+    }
+    for (let i = 0; i < shown.length; i++) {
+      let node = byKey.get(shown[i].id);
+      byKey.delete(shown[i].id);
+      if (!node || node.__tpl !== htmls[i]) {
+        const wrap = document.createElement("div");
+        wrap.innerHTML = htmls[i];
+        node = wrap.firstElementChild || wrap;
+        node.__tpl = htmls[i];
+      }
+      el.appendChild(node);
+    }
+    for (const stale of byKey.values()) el.removeChild(stale);
+  }
   applyTaskSelection(); // 选中态同步 (.sel 高亮 + 勾选框 + 批量按钮)
   $("#nav-dl-cnt").textContent = tasks.filter(t => t.status !== "done").length;
   updateSchedBadge();
@@ -1826,14 +1895,11 @@ $("#cf-ok").addEventListener("click", async () => {
   const closeMine = () => { if (!confirmCtx) $("#confirm-dlg").hidden = true; };
   try {
     // v0.29.0: 链接已在下载 → 认领而非重复创建 (IDM 语义: 点开始看到的就是
-    // 那个正在进行的任务); 警示文案在打开时已说明这一点
-    const at = await App.ActiveTaskForURL(url);
-    if (at && at.active) {
+    // 那个正在进行的任务); 警示文案在打开时已说明这一点。
+    // v0.36.0: 定位逻辑收敛到 claimActiveTask (与剪贴板路径同形)
+    const claimed = await claimActiveTask(url);
+    if (claimed) {
       closeMine();
-      showView("dl");
-      await pollTasks();
-      if (at.id) openDetail(at.id);
-      toast("该链接正在下载中 · 已为你定位任务");
       return;
     }
     if (lines.length > 1) {
@@ -2328,16 +2394,8 @@ window.runtime?.EventsOn?.("clipboard:urls", async (urls) => {
   if (others.length === 1) {
     // v0.34.1: 链接已有进行中任务 → 不弹框直接定位 (IDM 语义: 点开始看到
     // 的就是那个任务)。旧版弹一个"已在下载中"警示框挡在前面, 点开始也只
-    // 是定位 —— 纯噪音。
-    try {
-      const at = await App.ActiveTaskForURL(others[0]);
-      if (at && at.active) {
-        showView("dl");
-        if (at.id) openDetail(at.id);
-        toast("该链接正在下载中 · 已为你定位任务");
-        return;
-      }
-    } catch (e) {}
+    // 是定位 —— 纯噪音。v0.36.0: 收敛到 claimActiveTask。
+    if (await claimActiveTask(others[0])) return;
     await openConfirm(others);
     return;
   }
@@ -3125,6 +3183,50 @@ function onSessionExpired() {
   toast("服务器会话已过期, 请在设置里重新连接");
 }
 window.runtime?.EventsOn?.("session:expired", onSessionExpired);
+
+// ---- v0.36.0: 窗口尺寸/位置记忆 (IDM 同款) ----
+// Wails 无窗口移动/缩放事件 → 3s 巡回检测, 有变才写 localStorage; 启动时
+// 恢复 (尺寸/坐标做屏幕越界防御, 最大化状态不记 —— 解除最大化后会重新记)。
+(function initWindowMemory() {
+  const KEY = "afd-win-geom";
+  function remember() {
+    try {
+      const rt = window.runtime;
+      if (!rt || !rt.WindowGetSize) return;
+      Promise.resolve(rt.WindowGetSize()).then((size) => {
+        const posP = rt.WindowGetPosition ? Promise.resolve(rt.WindowGetPosition()).catch(() => null) : Promise.resolve(null);
+        const maxP = rt.WindowIsMaximised ? Promise.resolve(rt.WindowIsMaximised()).catch(() => false) : Promise.resolve(false);
+        return Promise.all([size, posP, maxP]);
+      }).then(([size, pos, maxed]) => {
+        if (!size || maxed) return;
+        localStorage.setItem(KEY, JSON.stringify({
+          w: Math.round(size.w || size.width || 0), h: Math.round(size.h || size.height || 0),
+          x: pos ? Math.round(pos.x) : null, y: pos ? Math.round(pos.y) : null,
+        }));
+      }).catch(() => {});
+    } catch (e) {}
+  }
+  function restore() {
+    try {
+      const raw = localStorage.getItem(KEY);
+      if (!raw) return;
+      const g = JSON.parse(raw);
+      const rt = window.runtime;
+      if (!rt || !g) return;
+      const W = window.screen ? (window.screen.width || 0) : 0;
+      const H = window.screen ? (window.screen.height || 0) : 0;
+      const wOk = g.w >= 420 && g.h >= 300 && (!W || g.w <= W + 80) && (!H || g.h <= H + 80);
+      if (!wOk) return;
+      if (rt.WindowSetSize) rt.WindowSetSize(g.w, g.h);
+      if (g.x !== null && g.y !== null && rt.WindowSetPosition) {
+        const onScreen = !W || (g.x > -W + 100 && g.x < W - 100 && g.y > -H + 60 && g.y < H - 60);
+        if (onScreen) rt.WindowSetPosition(g.x, g.y);
+      }
+    } catch (e) {}
+  }
+  restore();
+  setInterval(remember, 3000);
+})();
 
 // ---- 下载历史页 (v0.20.0): done 任务归档, 新的在前 ----
 async function renderHist() {

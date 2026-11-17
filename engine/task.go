@@ -34,6 +34,9 @@ const (
 	// maxChunks: 分段总数上限 (自适应拆分会增加段数, 得有个闸)。
 	maxChunks   = 4096
 	stateSuffix = ".afdstate.json"
+	// minDiskFree: 磁盘剩余空间预留线 (v0.36.0 中途预检) —— 低于此值任务
+	// 提前报错, 不再等写满盘后 O_TRUNC/写失败把半成品搞坏。
+	minDiskFree = int64(256 << 20)
 	// MaxConnsPerTask v0.25.4: 单任务连接数上限 (IDM 默认 8, 上限 24/32 ——
 	// 旧版无钳制, UI 传多大就开多少 worker, 打服务器没商量)。
 	MaxConnsPerTask = 32
@@ -821,10 +824,50 @@ func (t *task) shrinkPending(size int64) {
 }
 
 // runChunk: 抓一个分段 (失败时换源重试)。返回 false = 该 worker 收工。
+// diskFreeFnHook: 磁盘余量函数的测试钩子 (nil = 用真 DiskFree; atomic 防
+// race 检测器报读写竞态)。
+var diskFreeFnHook atomic.Pointer[func(string) int64]
+
+// diskSpaceCheck: 落盘前磁盘余量预检 (v0.36.0) —— 中途写满盘 = 写失败 +
+// 段表回退 + 半成品损坏风险; 提前报错用户还来得及清理。free < 0 = 平台
+// 未知 (非 Windows) → 跳过。
+func (t *task) diskSpaceCheck() (int64, bool) {
+	free := int64(-1)
+	if f := diskFreeFnHook.Load(); f != nil {
+		free = (*f)(t.outPath)
+	} else {
+		free = DiskFree(t.outPath)
+	}
+	if free < 0 {
+		return -1, true
+	}
+	return free, free >= minDiskFree
+}
+
+// failDiskFull: 磁盘空间不足的任务级失败 (不罚源不重试 —— 换源/重拉都
+// 解不了空间问题), 对齐 writeErr 的短路语义。
+func (t *task) failDiskFull(free int64) {
+	t.mu.Lock()
+	t.errStr = fmt.Sprintf("磁盘空间不足 (剩余 %s, 需预留 %s), 请清理磁盘后重试", humanBytes(free), humanBytes(minDiskFree))
+	t.paused = true
+	t.mu.Unlock()
+	t.logf("磁盘空间不足: 剩余 %s", humanBytes(free))
+}
+
 func (t *task) runChunk(m *Manager, cl *Client, idx int, gen int) bool {
 	t.mu.Lock()
 	ch := t.chunks[idx]
 	t.mu.Unlock()
+
+	// v0.36.0: 磁盘余量预检 (每次领段一次, syscall µs 级) —— 提前于任何
+	// 落盘动作, 不给"写满盘"的机会。
+	if free, ok := t.diskSpaceCheck(); !ok {
+		t.mu.Lock()
+		t.chunks[idx].busy = false
+		t.mu.Unlock()
+		t.failDiskFull(free)
+		return false
+	}
 
 	maxAttempts := MaxChunkRetry
 	if len(t.sources) > 0 {
@@ -1150,6 +1193,12 @@ func (t *task) streamWorker(m *Manager, cl *Client, gen int) {
 			lastErr = errors.New("所有源均不可用")
 			break
 		}
+		// v0.36.0: 磁盘余量预检 —— 必须在 O_TRUNC 重开文件**之前** (不足时
+		// 终止且不碰已有半成品)
+		if free, ok := t.diskSpaceCheck(); !ok {
+			t.failDiskFull(free)
+			return
+		}
 		if err := os.MkdirAll(filepath.Dir(t.outPath), 0o755); err != nil {
 			lastErr = err
 			break
@@ -1360,13 +1409,19 @@ func (t *task) startHashing(m *Manager) {
 		}
 		t.sha256Hex = hex.EncodeToString(h.Sum(nil))
 		t.hashState = "done"
+		// v0.36.0: expectSHA256/removed 一并在 t.mu 下取快照 —— 旧版
+		// `if !t.removed` 是**无锁读**, 与 Remove 的 t.mu 写构成数据竞争
+		// (race 检测器在"完成后立即移除"场景稳定触发; 防抖时序变化后暴露)。
+		expect := t.expectSHA256
+		removed := t.removed
 		t.mu.Unlock()
 		// v0.20.0: 指纹算完回填历史 (recordHistory 入账时指纹还在后台算)
-		m.historyBackfill(t.id, t.sha256Hex, t.expectSHA256)
+		m.historyBackfill(t.id, t.sha256Hex, expect)
 		// v0.30.1: 指纹回写清单 —— done 任务已在清单里, 哈希算完不回写的话
 		// 重启后 ✓/✗ 校验徽标永久丢失 (finisher 先于哈希完成落清单, SHA 为空)
-		if !t.removed {
-			m.saveManifest()
+		// v0.36.0: 防抖 (合并窗口崩溃只丢 ✓/✗ 徽标, 非关键)
+		if !removed {
+			m.saveManifestDebounced()
 		}
 	}()
 }
@@ -1572,6 +1627,11 @@ func (t *task) hlsWorker(m *Manager, cl *Client, gen int) {
 		}
 		t.mu.Unlock()
 	}()
+	// v0.36.0: 源快照 —— 段/key 请求带源凭证与站点认证头 (worker 存活期
+	// sources[0] 不变, t.mu 下取一次即可)。
+	t.mu.Lock()
+	src := t.sources[0].src
+	t.mu.Unlock()
 	for {
 		if t.stale(gen) {
 			return
@@ -1599,30 +1659,58 @@ func (t *task) hlsWorker(m *Manager, cl *Client, gen int) {
 		t.mu.Lock()
 		seg := t.hls[idx]
 		t.mu.Unlock()
+		// v0.36.0: 磁盘余量预检 (按段, µs 级)
+		if free, ok := t.diskSpaceCheck(); !ok {
+			t.failDiskFull(free)
+			return
+		}
 		amScout := t.awaitRecon()
-		ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout)
-		// v0.34.0: 注册进 fetchCancels —— Pause 的"暂停即断流" (取消在途
-		// 请求) 此前对 HLS 不生效, 在途段要跑满 chunkTimeout 才停。
-		ph := &pauseHandle{cancel: cancel}
-		t.mu.Lock()
-		t.fetchCancels = append(t.fetchCancels, ph)
-		t.mu.Unlock()
-		data, err := cl.fetchHLSSegment(ctx, seg, int64(idx))
-		cancel()
-		t.mu.Lock()
-		for i, c := range t.fetchCancels {
-			if c == ph {
-				t.fetchCancels = append(t.fetchCancels[:i], t.fetchCancels[i+1:]...)
+		// v0.36.0: 段级重试 —— 单段瞬时失败 (网络抖动/单段 502) 退避重拉
+		// 2 次 (1s/2s), 不再一触即炸整个任务 (对齐 runChunk 的段级重试);
+		// 每次尝试都注册 fetchCancels, 暂停即断流对重试同样生效。
+		var data []byte
+		var err error
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				t.mu.Lock()
+				p := t.paused
+				t.mu.Unlock()
+				if p || t.stale(gen) || t.ctx.Err() != nil {
+					break // 暂停/移除/换代不重试
+				}
+				select {
+				case <-t.ctx.Done():
+					return
+				case <-time.After(time.Duration(attempt) * time.Second):
+				}
+			}
+			ctx, cancel := context.WithTimeout(t.ctx, chunkTimeout)
+			// v0.34.0: 注册进 fetchCancels —— Pause 的"暂停即断流" (取消在途
+			// 请求) 此前对 HLS 不生效, 在途段要跑满 chunkTimeout 才停。
+			ph := &pauseHandle{cancel: cancel}
+			t.mu.Lock()
+			t.fetchCancels = append(t.fetchCancels, ph)
+			t.mu.Unlock()
+			data, err = cl.fetchHLSSegment(ctx, seg, int64(idx), src)
+			cancel()
+			t.mu.Lock()
+			for i, c := range t.fetchCancels {
+				if c == ph {
+					t.fetchCancels = append(t.fetchCancels[:i], t.fetchCancels[i+1:]...)
+					break
+				}
+			}
+			t.mu.Unlock()
+			if err == nil {
 				break
 			}
 		}
-		t.mu.Unlock()
 		t.endRecon(amScout, err == nil)
 		if err != nil {
 			t.mu.Lock()
-			// v0.25.4: 暂停/移除引发的取消不算段失败 —— 别把用户暂停
-			// 记成 "HLS 段 N 下载失败: context canceled"。
-			if t.ctx.Err() != nil || t.stale(gen) {
+			// v0.36.0: 暂停/移除/换代不算段失败 (对齐 runChunk pausedByUser)
+			// —— 旧版暂停打断在途段会被记成 "HLS 段 N 下载失败" 误标 error。
+			if t.paused || errors.Is(err, context.Canceled) || t.ctx.Err() != nil || t.stale(gen) {
 				t.chunks[idx].busy = false
 				t.mu.Unlock()
 				return

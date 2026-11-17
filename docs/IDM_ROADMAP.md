@@ -941,3 +941,51 @@ IDM 也无解)。测试 `TestV355_StreamShortReadNeverDone` 钉的是行为契�
 
 **验证**: go build / go vet 全绿; 引擎全量 + 9 条新回归 (~7.5s);
 契约测试全部通过; 每项修复均在旧代码上验证过测试变红 (防假修)。
+
+### 二·三十八 (v0.36.0) —— 十倍打磨: 引擎性能/健壮性 + IDM 级列表交互
+
+**引擎 (5 项, 全部带回归)**
+
+1. **saveManifest 防抖合并** (IO 放大治理): 批量导入 N 条此前 N 次全量
+   清单写 (含全部任务段表快照, N×M 放大) → 150ms 防抖合并, 单飞标志挂在
+   Manager 实例上 (全局标志跨实例互相吞写, 测试踩过)。**关键路径保持同步**:
+   Remove (防抖窗口崩溃 = 任务复活) / done 登记 / **探测定型** (v0.35.1 的
+   崩溃恢复保证, 防抖窗口 = 恢复退化窗口 —— 第一版踩了, TestV351 当场拦住)。
+2. **HLS 源凭证/站点认证头贯穿**: m3u8/变体列表/段/key 请求全部带
+   Cookie/Bearer/自定义头 (此前裸奔 —— AFD 私有面板 m3u8 / 需 Referer 的
+   站点走不了 HLS)。fetchTextAuth/fetchHLSPlaylistSrc/带 Source 的
+   fetchHLSSegment, 无凭证入口保持旧行为 (包装)。
+3. **HLS 段级重试**: 单段瞬时失败退避重拉 2 次 (1s/2s), 不再一触即炸整个
+   任务; 顺带修一个语义 bug —— **暂停打断在途段不再误标 error** (旧版
+   errStr 记 "context canceled", 界面闪红; 对齐 runChunk 的 pausedByUser)。
+4. **限速热更保留余量**: 改限速/计划跨边界改走 SetRate (tokens 保留钳到
+   新 burst), 不再重建桶白送满桶突发。
+5. **磁盘余量中途预检**: runChunk 每领段/streamWorker 每轮 (O_TRUNC 前!)/
+   hlsWorker 每段各查一次 DiskFree (µs 级), 低于 256MB 预留线提前报
+   "磁盘空间不足", 不等写满盘损坏半成品。非 Windows (-1) 跳过。
+
+**前端 (6 项)**
+
+6. **下载列表 keyed 差分渲染**: 600ms 轮询此前全量 innerHTML 重建 (交互态
+   靠回写维持) → 按任务 id 复用 DOM 节点: 内容未变的卡完全不动 (hover/
+   焦点/滚动保留), 变了的重建, 顺序 appendChild 重排。契约测试 stub 补齐
+   appendChild 移动语义 / removeChild / firstElementChild / innerHTML
+   子节点合成 (读侧 outerHTML 拼装, 断言子串兼容)。
+7. **列表排序** (IDM 主列表同款): 默认/名称/大小/速度/状态 (状态按
+   进行中→排队→异常→完成干扰度排)。
+8. **筛选 chips 计数徽章** + 失败/完成分布一眼可见。
+9. **重试失败 / 清除已完成** 一键按钮 (按需显隐; 清除走确认框, 文件默认
+   保留可勾选删除)。
+10. **窗口尺寸/位置记忆**: 3s 巡回检测有变才写 localStorage, 启动恢复
+    (越界防御 + 最大化不记)。
+11. **键盘 Del / Space** 操作选中任务 (Del 走删除所选同一条确认路径;
+    Space 选中含下载中→暂停否则继续; 输入框聚焦/对话框打开不劫持)。
+
+**代码收敛**: 本地/服务器文件删除六份近似流程 → deleteLocalFiles/
+deleteServerFiles 两函数; 确认框/剪贴板的"已在下载→认领定位"两份同形
+逻辑 → claimActiveTask; 死 CSS 3 条清理 (.st-local/.hist-actions/
+.emptywrap .btn)。
+
+**验证**: 引擎全量 + 7 条新回归 (v360_test.go) 全绿; 契约测试全绿;
+防抖批次专测 (合并生效/无丢失/删除同步)。版本节奏说明: 打磨批次含行为
+改进 (限速余量/HLS 段重试), 升 minor → v0.36.0。

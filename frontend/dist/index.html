@@ -66,14 +66,23 @@
         <div class="filterrow">
           <input class="tinput" id="dl-search" placeholder="搜索任务名称…" style="width:190px;height:30px;font-size:12px" spellcheck="false">
           <div class="fpills" id="dl-filters">
-            <button class="fpill active" data-f="all" type="button">全部</button>
-            <button class="fpill" data-f="down" type="button">下载中</button>
-            <button class="fpill" data-f="queued" type="button">排队</button>
-            <button class="fpill" data-f="paused" type="button">已暂停</button>
-            <button class="fpill" data-f="done" type="button">完成</button>
-            <button class="fpill" data-f="error" type="button">失败</button>
+            <button class="fpill active" data-f="all" type="button">全部<span class="fcount" id="fc-all">0</span></button>
+            <button class="fpill" data-f="down" type="button">下载中<span class="fcount" id="fc-down">0</span></button>
+            <button class="fpill" data-f="queued" type="button">排队<span class="fcount" id="fc-queued">0</span></button>
+            <button class="fpill" data-f="paused" type="button">已暂停<span class="fcount" id="fc-paused">0</span></button>
+            <button class="fpill" data-f="done" type="button">完成<span class="fcount" id="fc-done">0</span></button>
+            <button class="fpill" data-f="error" type="button">失败<span class="fcount" id="fc-error">0</span></button>
           </div>
           <span class="spacer"></span>
+          <select class="tselect" id="dl-sort" title="列表排序 (IDM 主列表同款)" style="width:118px;height:30px;font-size:12px">
+            <option value="">默认顺序</option>
+            <option value="name">按名称</option>
+            <option value="size">按大小</option>
+            <option value="speed">按速度</option>
+            <option value="status">按状态</option>
+          </select>
+          <button class="btn" id="dl-retry-failed" type="button" hidden title="重试全部失败的任务 (断点续传)"><svg class="ic"><use href="#i-refresh"/></svg>重试失败</button>
+          <button class="btn" id="dl-clear-done" type="button" hidden title="清除全部已完成任务的记录 (磁盘文件保留)"><svg class="ic"><use href="#i-trash"/></svg>清除已完成</button>
           <label class="selall" title="全选当前可见任务 (配合筛选: 如「完成」筛选下全选 = 清已完成)"><input type="checkbox" id="dl-selall">全选</label>
           <button class="btn danger" id="dl-delbatch" type="button" disabled title="移除所选任务 (已下载的文件保留)"><svg class="ic"><use href="#i-trash"/></svg>删除所选</button>
           <span class="pill speedpill" id="speed-now" title="所有下载中任务的合计速度"><span class="dot ok-dot"></span>速度 <b id="speed-now-text">0.0 MB/s</b></span>

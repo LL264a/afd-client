@@ -193,6 +193,9 @@ type Manager struct {
 
 	// manifestMu: 串行化任务清单的落盘 (见 saveManifest)。
 	manifestMu sync.Mutex
+	// manifestDebPending (atomic): saveManifestDebounced 单飞标志 —— 本实例
+	// 已有防抖定时器在飞 (见 saveManifestDebounced)。
+	manifestDebPending atomic.Bool
 	// createMu: 串行化任务创建 (查重→冲突改名→注册的原子性, v0.31.0)。
 	createMu sync.Mutex
 
@@ -431,7 +434,10 @@ func (m *Manager) SetSpeedLimitMBps(n int) error {
 
 // applyRateLimit: 把配置里的限速换算成令牌桶挂到下载客户端 (0 = 不限)。
 // 计划限速 (v0.18.0) 非空时完全接管: 生效值 = 当前钟点命中的规则速率,
-// 无命中 = 不限; 只有生效值变化才换令牌桶 (重建桶会重置余量 → 突发)。
+// 无命中 = 不限; 只有生效值变化才换令牌桶。
+// v0.36.0: 已有桶时改走 SetRate 热更 —— 重建桶会重置余量 (tokens=burst),
+// 每次改限速都白送一个满桶突发; SetRate 保留余量 (钳到新 burst), 限速
+// 计划跨边界切换 (如 0→2MB/s) 不再瞬间超发。
 func (m *Manager) applyRateLimit() {
 	m.mu.Lock()
 	n := m.conf.SpeedLimitMBps
@@ -443,6 +449,12 @@ func (m *Manager) applyRateLimit() {
 	}
 	if m.appliedLimit.Swap(int64(effective)) == int64(effective) {
 		return // 生效值没变, 别动在飞的令牌桶
+	}
+	if old := m.cl.limiter.Load(); old != nil {
+		if effective > 0 {
+			old.SetRate(int64(effective) << 20)
+			return
+		}
 	}
 	if effective > 0 {
 		m.cl.setRateLimiter(NewRateLimiter(int64(effective) << 20))
@@ -1020,7 +1032,31 @@ func (m *Manager) saveManifest() {
 	b, _ := json.MarshalIndent(out, "", "  ")
 	// v0.35.5: 写盘失败带一次重试 (Windows AV/索引器瞬时占用) —— 此前完全
 	// 静默, 磁盘满等硬失败时清单丢失无从察觉。
+	if hook := manifestWriteHook.Load(); hook != nil {
+		(*hook)() // 测试钩子: 统计实际落盘次数 (生产 nil)
+	}
 	_ = writeFileAtomicRetry(m.manifestPath, b)
+}
+
+// manifestWriteHook: 测试钩子 (saveManifest 每次实际落盘前调用; 生产 nil)。
+var manifestWriteHook atomic.Pointer[func()]
+
+// saveManifestDebounced: 高频路径的清单写合并 (v0.36.0) —— 批量导入 100
+// 条任务此前每条触发一次全量清单写 (含全部任务的段表快照), IO 放大 N×M。
+// 防抖 150ms 合并, 单飞定时器醒来时读到的一定是最新状态; 唤醒后到达的
+// 新调用会重新起定时器 (swap 在写之后 → 不丢)。崩溃窗口 ≤150ms, 只影响
+// 非关键路径 —— 关键路径 (Remove/done 登记) 保持同步 saveManifest。
+// 单飞标志挂在 Manager 上 (全局标志会跨 Manager 实例互相吞写 —— 测试里
+// 多实例并存踩过)。
+func (m *Manager) saveManifestDebounced() {
+	if m.manifestDebPending.Swap(true) {
+		return
+	}
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		m.saveManifest()
+		m.manifestDebPending.Store(false)
+	}()
 }
 
 // loadManifest: 恢复上次未完成的任务 (暂停态, 等待用户点「继续」)。
@@ -1570,9 +1606,10 @@ func (t *task) rebuildHLS(m *Manager) bool {
 		return true // 无源任务交给既有失败路径
 	}
 	t.mu.Lock()
-	plURL := t.sources[0].src.URL // v0.35.5: t.mu 下取快照 (凭证刷新并发写 ss.src)
+	src := t.sources[0].src // v0.35.5: t.mu 下取快照 (凭证刷新并发写 ss.src)
 	t.mu.Unlock()
-	pl, err := m.client().fetchHLSPlaylist(plURL)
+	// v0.36.0: 播放列表请求带源凭证/站点认证头
+	pl, err := m.client().fetchHLSPlaylistSrc(src)
 	if err != nil {
 		t.mu.Lock()
 		t.errStr = fmt.Sprintf("HLS 播放列表拉取失败: %v (HLS 任务不按普通文件续传, 请重试或重新添加)", errText(err))
@@ -1821,7 +1858,7 @@ func (m *Manager) MoveTask(id string, dir int) {
 	}
 	m.order[idx], m.order[swap] = m.order[swap], m.order[idx]
 	m.mu.Unlock()
-	m.saveManifest()
+	m.saveManifestDebounced() // v0.36.0: ▲▼ 连点合并写 (顺序变化崩溃窗口 ≤150ms 无碍)
 	m.pump()
 }
 
@@ -2028,7 +2065,9 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 	m.tasks[id] = t
 	m.order = append(m.order, id)
 	m.mu.Unlock()
-	m.saveManifest()
+	// v0.36.0: 批量导入 N 条 = N 次全量清单写 → 防抖合并 (IO 放大治理);
+	// 新任务另有 t.saveState 断点文件兜底, 150ms 合并窗口崩溃丢失可再建。
+	m.saveManifestDebounced()
 	t.saveState()
 	// v0.30.1: deferStart = 调用方 (startMulti) 要先置 probing 再请求启动。
 	// 旧顺序里 requestStart 在 probing 置位前跑, 0 段任务空 launch 一轮
@@ -2300,6 +2339,8 @@ func (m *Manager) finalizeProbing(t *task, sources []Source, relPath string) {
 		map[bool]string{true: "单流模式", false: "分段模式"}[stream])
 	// v0.34.0: 探测定型结果回写清单 —— 旧版 Stream/Conns/ChunkSize 停在
 	// 创建时的值, 单流任务重启被当成"1 字节分段任务"恢复 (审计 P2)。
+	// v0.36.0: 保持**同步** —— 定型落盘是崩溃恢复保证 (v0.35.1 修复的正是
+	// "定型后没落盘→崩溃降级单流重下整个文件"), 防抖窗口 = 恢复退化窗口。
 	m.saveManifest()
 	// v0.35.1: 定型后立刻落一次断点状态 —— 段表与真实大小此前只在**首个段
 	// 完成**时才写盘 (saveStateDebounced), 大文件慢速下这个窗口可达十几秒:
@@ -2590,7 +2631,7 @@ func (m *Manager) CancelTaskSchedule(id string) error {
 		t.startAt = time.Time{}
 	}
 	t.mu.Unlock()
-	m.saveManifest()
+	m.saveManifestDebounced() // v0.36.0: 定时取消非关键, 防抖
 	return nil
 }
 
@@ -2605,7 +2646,9 @@ func (m *Manager) SetTaskNodeBlocked(id, host string, blocked bool) error {
 		return errors.New("host 为空")
 	}
 	t.SetNodeBlocked(host, blocked)
-	m.saveManifest() // 禁用集合持久化 (重启恢复)
+	// v0.36.0: 保持**同步** —— 禁用集合是 v0.19.0 明确的持久化保证
+	// (TestV190 钉住"改完即重启也能恢复"), 防抖窗口 = 语义窗口。
+	m.saveManifest()
 	return nil
 }
 
@@ -2699,7 +2742,7 @@ func (m *Manager) Remove(id string) {
 	// v0.30.1: 顺手清排队残留 (Pause 同款) —— 否则 pump 空转一轮
 	m.pending = removeID(m.pending, id)
 	m.mu.Unlock()
-	m.saveManifest()
+	m.saveManifest() // 删除必须同步落盘 (防抖窗口崩溃 = 任务复活)
 }
 
 // RemoveEx: 移除任务 + 可选删除磁盘文件 (v0.28.0, IDM 的"取消任务"语义)。
@@ -3149,7 +3192,7 @@ func (m *Manager) SetTaskQueue(id, queue string) error {
 		m.qActive[queue]++
 	}
 	m.mu.Unlock()
-	m.saveManifest()
+	m.saveManifestDebounced() // v0.36.0: 换队列非关键, 防抖
 	m.pump() // 排队中的任务立即按新队列重排
 	return nil
 }

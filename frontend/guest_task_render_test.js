@@ -23,7 +23,19 @@ function mkEl(tag) {
     tag, children: [], style: {}, dataset: {}, value: "",
     hidden: false, _html: "", _text: "",
     classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
-    appendChild(c) { this.children.push(c); return c; },
+    appendChild(c) {
+      const i = this.children.indexOf(c);
+      if (i >= 0) this.children.splice(i, 1);
+      this.children.push(c);
+      return c;
+    },
+    removeChild(c) {
+      const i = this.children.indexOf(c);
+      if (i >= 0) this.children.splice(i, 1);
+      return c;
+    },
+    get firstElementChild() { return this.children[0] || null; },
+    get childElementCount() { return this.children.length; },
     querySelector() { return mkEl("div"); },
     querySelectorAll() { return []; },
     addEventListener() {}, closest() { return null; },
@@ -32,9 +44,20 @@ function mkEl(tag) {
     get firstChild() { return null; }, lastChild: null, childNodes: [],
   };
   // innerHTML / textContent 联动 — esc() 依赖: 建元素 → 设 textContent → 取 innerHTML
+  Object.defineProperty(e, "outerHTML", {
+    get() {
+      const inner = e.children.length
+        ? e.children.map((c) => c.outerHTML).join("")
+        : e._html;
+      return "<" + e.tag + ">" + inner + "</" + e.tag + ">";
+    },
+  });
   Object.defineProperty(e, "innerHTML", {
-    get() { return e._html; },
-    set(v) { e._html = String(v); },
+    get() {
+      if (e.children.length) return e.children.map((c) => c.outerHTML).join("");
+      return e._html;
+    },
+    set(v) { e._html = String(v); e.children.length = 0; },
   });
   Object.defineProperty(e, "textContent", {
     get() { return e._text; },
@@ -516,6 +539,13 @@ setTimeout(() => {
   check(appjs.includes('EventsOn?.("session:expired"'), "session:expired 事件已接前端 (v0.35.5)");
   check(appjs.includes("onSessionExpired"), "会话过期处理收敛为单函数 (v0.35.5)");
   check(appjs.includes("data.ok === false"), "关机失败如实提示 (v0.35.5)");
+  check(appjs.includes("keyed 差分渲染") && appjs.includes("node.__tpl"), "下载列表 keyed 差分渲染 (v0.36.0)");
+  check(html.includes('id="dl-sort"'), "下载列表排序下拉 (v0.36.0)");
+  check(html.includes("fc-down") && html.includes("fcount"), "筛选 chips 计数徽章 (v0.36.0)");
+  check(html.includes('id="dl-retry-failed"') && html.includes('id="dl-clear-done"'), "重试失败/清除已完成一键按钮 (v0.36.0)");
+  check(appjs.includes("afd-win-geom"), "窗口尺寸/位置记忆 (v0.36.0)");
+  check(appjs.includes('e.key === "Delete"') && appjs.includes('e.key === " "'), "键盘 Del/Space 操作选中 (v0.36.0)");
+  check(appjs.includes("function claimActiveTask"), "认领定位收敛为单函数 (v0.36.0)");
     check(appjs.includes("Ctrl+Enter 立即解析"), "粘贴区支持 Ctrl+Enter 立即解析");
 
     // --- 确认框 adv 空指针修复 (v0.26.5, v0.20.0 起单链接确认下载必炸) ---
@@ -577,8 +607,8 @@ setTimeout(() => {
     check(appjs.includes("此操作不可恢复 — 文件直接从磁盘删除, 不进回收站"),
       "本地文件删除有不可恢复警示 (行内/批量/右键 三路统一)");
     const delSeg = appjs.slice(appjs.indexOf('closest("[data-lib-delfile]")'), appjs.indexOf('closest("[data-lib-delsrv]")'));
-    check(delSeg.includes("askDeleteConfirm"),
-      "行内垃圾桶删除走确认框 (旧版单击即删)");
+    check(delSeg.includes("deleteLocalFiles(") && appjs.includes("deleteLocalFiles(keys) {") && appjs.includes("askDeleteConfirm"),
+      "行内垃圾桶删除走确认框 (v0.36.0 收敛到统一入口 deleteLocalFiles)");
     check(appjs.includes('$(\"#loc-delbatch\").addEventListener("click", () => {'),
       "本地批量删除不再 async 即点即删 (走确认框)");
 

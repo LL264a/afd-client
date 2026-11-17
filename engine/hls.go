@@ -162,8 +162,16 @@ func isHLSURL(raw string) bool {
 }
 
 // fetchHLSPlaylist: 拉取并解析播放列表 (多码率主列表自动选最高带宽流)。
+// 无凭证形态 (剪贴板/直链粘贴入口)。
 func (c *Client) fetchHLSPlaylist(rawURL string) (*hlsPlaylist, error) {
-	body, _, err := c.fetchText(rawURL)
+	return c.fetchHLSPlaylistSrc(Source{URL: rawURL, Label: sourceHostOf(rawURL), Kind: "url"})
+}
+
+// fetchHLSPlaylistSrc: 带 Source 的播放列表拉取 —— Cookie/Bearer/站点认证头
+// 一并生效 (v0.36.0: 此前 m3u8 请求裸奔, AFD 私有面板的 m3u8 / 需 Referer
+// 的站点走不了 HLS)。
+func (c *Client) fetchHLSPlaylistSrc(s Source) (*hlsPlaylist, error) {
+	body, _, err := c.fetchTextAuth(s)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +193,7 @@ func (c *Client) fetchHLSPlaylist(rawURL string) (*hlsPlaylist, error) {
 				}
 				if bw > bestBW {
 					bestBW = bw
-					bestURI = absURL(rawURL, nl)
+					bestURI = absURL(s.URL, nl)
 				}
 				break
 			}
@@ -193,22 +201,30 @@ func (c *Client) fetchHLSPlaylist(rawURL string) (*hlsPlaylist, error) {
 		if bestURI == "" {
 			return nil, errors.New("主列表里没有可用的流")
 		}
-		if body, _, err = c.fetchText(bestURI); err != nil {
+		// 变体列表沿用同一源的凭证, 仅换 URL
+		if body, _, err = c.fetchTextAuth(Source{URL: bestURI, Label: s.Label, Cookie: s.Cookie, Token: s.Token, Kind: s.Kind, Headers: s.Headers}); err != nil {
 			return nil, err
 		}
 	}
-	return parseHLS(body, rawURL)
+	return parseHLS(body, s.URL)
 }
 
-// fetchText: GET 文本 (下载客户端, 带 UA/认证; 30s 超时)。
+// fetchText: GET 文本 (下载客户端, 带 UA; 30s 超时)。站点抓取用 (无源凭证)。
 func (c *Client) fetchText(rawURL string) (string, string, error) {
+	return c.fetchTextAuth(Source{URL: rawURL, Kind: "url"})
+}
+
+// fetchTextAuth: fetchText + 源凭证/站点认证头 (Cookie/Bearer/自定义头;
+// 显式 UA 覆盖默认 UA —— applySourceAuth 语义)。
+func (c *Client) fetchTextAuth(s Source) (string, string, error) {
 	ctx, cancel := contextWithTimeout(30 * time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
 	if err != nil {
 		return "", "", err
 	}
 	req.Header.Set("User-Agent", userAgent)
+	applySourceAuth(req, s)
 	resp, err := c.dl.Do(req)
 	if err != nil {
 		return "", "", err
@@ -258,12 +274,14 @@ func defaultIV(seq int64) string {
 	return fmt.Sprintf("%032x", seq)
 }
 
-// fetchHLSKey: 下载并缓存解密 key。
-func (c *Client) fetchHLSKey(uri string) ([]byte, error) {
+// fetchHLSKey: 下载并缓存解密 key (带源凭证 —— key URI 常与 m3u8 同源同保护)。
+func (c *Client) fetchHLSKey(uri string, s Source) ([]byte, error) {
 	if k, ok := hlsKeyCache.get(uri); ok {
 		return k, nil
 	}
-	body, _, err := c.fetchText(uri)
+	ks := s
+	ks.URL = uri
+	body, _, err := c.fetchTextAuth(ks)
 	if err != nil {
 		return nil, fmt.Errorf("拉取解密 key: %w", err)
 	}
@@ -355,13 +373,14 @@ func decryptHLS(data []byte, key []byte, ivHex string, seq int64) ([]byte, error
 	return out, nil
 }
 
-// fetchHLSSegment: 下载一个媒体分段 (含自动解密)。
-func (c *Client) fetchHLSSegment(ctx context.Context, seg hlsSegment, seq int64) ([]byte, error) {
+// fetchHLSSegment: 下载一个媒体分段 (含自动解密; 源凭证/站点认证头随行)。
+func (c *Client) fetchHLSSegment(ctx context.Context, seg hlsSegment, seq int64, s Source) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, seg.URL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", userAgent)
+	applySourceAuth(req, s)
 	resp, err := c.dl.Do(req)
 	if err != nil {
 		return nil, err
@@ -392,7 +411,7 @@ func (c *Client) fetchHLSSegment(ctx context.Context, seg hlsSegment, seq int64)
 		return nil, err
 	}
 	if seg.KeyURI != "" {
-		key, kerr := c.fetchHLSKey(seg.KeyURI)
+		key, kerr := c.fetchHLSKey(seg.KeyURI, s)
 		if kerr != nil {
 			return nil, kerr
 		}

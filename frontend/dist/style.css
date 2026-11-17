@@ -281,12 +281,10 @@ svg.ic { width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-width
 /* 状态列 (IDM 词汇, v0.13.2) */
 .st { font-size: 11px; font-weight: 500; white-space: nowrap; }
 .st-done { color: var(--ok); }
-.st-local { color: var(--brand); }
 .st-down { color: var(--brand); }
 .st-error { color: var(--danger); }
 .st-queue, .st-paused { color: var(--muted); }
 .st-none { color: var(--muted); opacity: .55; }
-.hist-actions { display: flex; gap: 5px; justify-content: flex-end; flex-wrap: wrap; }
 
 /* ---- 集群页 (v0.14): 统计迷你卡 / 服务器卡片 / 节点卡片 ---- */
 .clu-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--sp-3); margin-bottom: var(--sp-3); }
@@ -323,6 +321,12 @@ svg.ic { width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-width
 }
 .fpill:hover { color: var(--text); background: var(--surface-2); }
 .fpill.active { background: var(--brand); border-color: var(--brand); color: #fff; }
+.fcount {
+  display: inline-block; min-width: 16px; margin-left: 5px; padding: 0 4px;
+  font-size: 10px; font-weight: 600; line-height: 14px; text-align: center;
+  border-radius: 8px; background: var(--surface-2); color: var(--muted);
+}
+.fpill.active .fcount { background: rgba(255,255,255,.22); color: #fff; }
 
 /* ---- 任务卡 ---- */
 .drow { cursor: pointer; transition: border-color .15s, box-shadow .15s, background .15s; }
@@ -387,7 +391,6 @@ svg.ic { width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-width
 .emptyart { width: 130px; height: 100px; opacity: .8; margin-bottom: 8px; }
 .emptytitle { font-size: 14px; font-weight: 600; color: var(--text-2); }
 .emptyhint { font-size: 12px; color: var(--muted); margin-top: 2px; }
-.emptywrap .btn { margin-top: var(--sp-4); }
 
 /* ---- 详情页 ---- */
 .tabs { display: flex; gap: 2px; margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); }
