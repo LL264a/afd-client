@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 // NodeView: 集群节点 (v0.14.0 扩展: 磁盘/延迟/负载/区域)。
@@ -194,11 +195,47 @@ type rawWebAuthCheck struct {
 	} `json:"user"`
 }
 
-// ServerCards: 逐台已登录服务器拉 用户/版本 → 卡片列表。
+// serverCardsTTL: 服务器卡片缓存有效期 (v0.36.1 —— 文件库/设置页铺开身份
+// 展示后, 卡片数据被多界面共用; 每次调用全量重探 = 每台 2 个请求的流量
+// 不可接受)。昵称/头像/版本变化频率低, 30s 足够。
+const serverCardsTTL = 30 * time.Second
+
+// ServerCards: 逐台已登录服务器拉 用户/版本 → 卡片列表 (30s 缓存)。
 // 单台失败不影响其它 (OK=false, 用户名回退配置里的账号)。
 // v0.33.0 并发化 (SpeedTestAll 同款): 旧版逐台串行, 一台黑洞 (服务端挂住
 // 等 panelTimeout 60s × 2 个请求) 拖住整个卡片列表。
 func (m *Manager) ServerCards() []ServerCardView {
+	if c := m.serverCardsCache.Load(); c != nil &&
+		time.Since(time.Unix(0, m.serverCardsAt.Load())) < serverCardsTTL {
+		return *c
+	}
+	return m.serverCardsProbe(false)
+}
+
+// ServerCardsRefresh: 绕过缓存强制探测 (集群页手动刷新 / 前端登录后主动取新)。
+func (m *Manager) ServerCardsRefresh() []ServerCardView {
+	return m.serverCardsProbe(true)
+}
+
+// serverCardsProbe: single-flight 探测并回填缓存; force=false 时拿锁后
+// 复查缓存 (并发调用可能已在等锁期间完成探测)。
+func (m *Manager) serverCardsProbe(force bool) []ServerCardView {
+	m.serverCardsMu.Lock()
+	defer m.serverCardsMu.Unlock()
+	if !force {
+		if c := m.serverCardsCache.Load(); c != nil &&
+			time.Since(time.Unix(0, m.serverCardsAt.Load())) < serverCardsTTL {
+			return *c
+		}
+	}
+	out := m.serverCardsFetch()
+	m.serverCardsCache.Store(&out)
+	m.serverCardsAt.Store(time.Now().UnixNano())
+	return out
+}
+
+// serverCardsFetch: 实际探测 (serverCardsMu 持有中)。
+func (m *Manager) serverCardsFetch() []ServerCardView {
 	servers := m.loggedServers()
 	out := make([]ServerCardView, len(servers))
 	var wg sync.WaitGroup

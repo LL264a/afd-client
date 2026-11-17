@@ -989,3 +989,26 @@ deleteServerFiles 两函数; 确认框/剪贴板的"已在下载→认领定位"
 **验证**: 引擎全量 + 7 条新回归 (v360_test.go) 全绿; 契约测试全绿;
 防抖批次专测 (合并生效/无丢失/删除同步)。版本节奏说明: 打磨批次含行为
 改进 (限速余量/HLS 段重试), 升 minor → v0.36.0。
+
+### 二·三十九 补记 (v0.36.1) —— 服务器头像/身份铺开: 文件库 + 设置页
+
+用户反馈"根据链接的服务器信息进行展示, 服务器的图标、头像"——现状盘点:
+头像只有集群页在用, 文件库服务器层只有 "N 源" 计数 (连服务器名都不显示),
+设置页纯文字行。
+
+- **前置: ServerCards 30s 缓存** (cluster.go) —— 卡片数据铺开后被多界面
+  共用, 不允许"调用即全量重探" (每台 2 请求); single-flight 防并发重探;
+  新增 `ServerCardsRefresh` 绑定 (集群页手动刷新按钮改走它, 绕过缓存);
+  Login/Disconnect/Logout 使缓存失效。
+- **前端身份缓存层**: `srvProfiles` (base → 卡片) + `refreshSrvProfiles`
+  (in-flight 互斥; applyMode 强制 / 进入 set-lib 触发 / 60s 巡回) +
+  `srvAvatarHTML` (img 直挂面板公开端点, 加载失败经 `srvAvaFallback` 切
+  首字母圆块 —— 修掉集群页式"onerror 只隐藏留白"模式)。
+- **文件库服务器行**: "N 源" pill → 每源一个身份 chip (16px 头像 + 昵称
+  || 用户名 || 库显示名, 悬停看服务器地址)。
+- **设置页服务器行**: 头像 (26px) + 昵称 · URL + 探测失败警示
+  (ok=false, 服务端离线可见)。
+- 集群页渲染逻辑未动 (仅手动刷新按钮改走 Refresh 通道)。
+
+验证: TestV360_ServerCardsCache (首探/缓存零请求/Refresh 重探/Login 失效),
+契约测试 stub 补 ServerCards*, "2 源"断言改判两个身份 chip。

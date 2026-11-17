@@ -62,6 +62,11 @@ function applyMode() {
   // 连接状态展示收口到集群页 (v0.14): 标题栏徽章/侧栏绿点已删
   $$('[data-view="lib"]').forEach(b => { b.hidden = !cluster; });
   $$('[data-view="cluster"]').forEach(b => { b.hidden = !cluster; });
+  // v0.36.1: 模式切换 = 服务器集合变化 → 强制取新身份 (登录/断开/登出都过这里)
+  refreshSrvProfiles(true).then(() => {
+    if (curView === "set") renderSettings();
+    if (curView === "lib") renderLibrary();
+  });
   renderSettings();
 }
 
@@ -71,6 +76,14 @@ function showView(v) {
   $$(".navbtn").forEach(b => b.classList.toggle("active", b.dataset.view === v));
   ["dl", "cluster", "lib", "hist", "set", "batch"].forEach(x => { $("#view-" + x).hidden = (x !== v); });
   if (v === "hist") renderHist();
+  // v0.36.1: 进入 设置/文件库 前刷服务器身份 (头像/昵称到了就重渲染一次)
+  if (v === "set" || v === "lib") {
+    refreshSrvProfiles().then(() => {
+      if (curView !== v) return;
+      if (v === "set") renderSettings();
+      if (v === "lib") renderLibrary();
+    });
+  }
   $("#view-detail").hidden = true;
   hideCtxMenu();
 }
@@ -300,6 +313,49 @@ async function refreshLibrary(relPath) {
   renderLibrary();
 }
 
+// ---- v0.36.1: 服务器身份缓存 (base → ServerCardView) ----
+// 文件库 chip / 设置页行 共用的身份数据源; 引擎侧 ServerCards 有 30s 缓存,
+// 这里再做 in-flight 互斥 + 界面触发 (进入 set/lib) + 60s 巡回。
+let srvProfiles = {};      // base → {base, username, nickname, avatar_url, ok, version}
+let srvProfilesBusy = false;
+async function refreshSrvProfiles(force) {
+  if (session.mode !== "cluster") {
+    if (Object.keys(srvProfiles).length) srvProfiles = {};
+    return;
+  }
+  if (srvProfilesBusy) return;
+  srvProfilesBusy = true;
+  try {
+    const cards = (force && App.ServerCardsRefresh) ? await App.ServerCardsRefresh() : await App.ServerCards();
+    const next = {};
+    (cards || []).forEach(c => { if (c && c.base) next[c.base] = c; });
+    srvProfiles = next;
+  } catch (e) {} finally { srvProfilesBusy = false; }
+}
+// srvDisplayName: base 的展示名 —— 昵称 || 用户名 || 库显示名兜底。
+function srvDisplayName(base, fallback) {
+  const p = srvProfiles[base];
+  return (p && (p.nickname || p.username)) || fallback || "服务器";
+}
+// srvAvatarHTML: 头像 (img 直挂面板公开端点) / 首字母彩色圆块兜底。
+// 加载失败经 srvAvaFallback 切换 (集群页那种 onerror 只隐藏的留白模式不复用)。
+function srvAvatarHTML(base, name, cls) {
+  const p = srvProfiles[base];
+  const nm = srvDisplayName(base, name);
+  if (p && p.avatar_url) {
+    return `<img class="${cls}" src="${esc(p.avatar_url)}" alt="" data-name="${esc(nm)}" onerror="srvAvaFallback(this)" title="${esc(base)}">`;
+  }
+  return `<span class="${cls} srv-ava-fallback" title="${esc(base)}">${esc((nm || "?").slice(0, 1).toUpperCase())}</span>`;
+}
+function srvAvaFallback(img) {
+  const nm = (img.dataset && img.dataset.name) || "?";
+  img.outerHTML = `<span class="${img.className} srv-ava-fallback">${esc(nm.slice(0, 1).toUpperCase())}</span>`;
+}
+// srvChipHTML: 文件库服务器行的身份 chip (小头像 + 显示名, title = base)。
+function srvChipHTML(base, name) {
+  return `<span class="srv-chip" title="${esc(base)}">${srvAvatarHTML(base, name, "srv-ava-xs")}<span class="srv-chip-name">${esc(srvDisplayName(base, name))}</span></span>`;
+}
+
 // renderLibrary: 渲染当前目录 (带搜索过滤; 服务器/本地两层分开显示 + 勾选批量删除, v0.14.6)。
 function renderLibrary() {
   const tb = $("#lib-body");
@@ -329,10 +385,8 @@ function renderLibrary() {
     tb.innerHTML = `<tr><td colspan="6" class="empty">${q ? "没有匹配的文件" : "此目录为空"}</td></tr>`;
   } else {
     tb.innerHTML = files.map(f => {
-    const srcs = (f.sources || []).map(s => s.server);
-    const tag = srcs.length > 1
-      ? '<span class="proto" style="color:var(--ok)">' + srcs.length + ' 源</span>'
-      : '<span class="proto">1 源</span>';
+    // v0.36.1: "N 源" 计数 pill → 服务器身份 chip (小头像 + 显示名, 悬停看地址)
+    const tag = '<span class="srv-chips">' + (f.sources || []).map(s => srvChipHTML(s.url, s.server)).join("") + '</span>';
     // 状态列 (IDM 逻辑: 状态是一等公民) + 操作列只给一个上下文按钮
     let stCell = '<span class="st st-none">—</span>';
     let act = "";
@@ -2433,13 +2487,15 @@ $("#btn-resumeall").addEventListener("click", async () => {
 
 // ---- 集群页 (v0.14): 服务器卡片 + 集群统计 + 节点状态 ----
 let clusterBusy = false;
-async function refreshCluster() {
+async function refreshCluster(force) {
   if (session.mode !== "cluster" || clusterBusy) return;
   clusterBusy = true;
   $("#cluster-sub").textContent = "加载中…";
   try {
+    // v0.36.1: 手动刷新按钮走 ServerCardsRefresh (绕过引擎 30s 缓存取即时数据)
+    const cardsP = force && App.ServerCardsRefresh ? App.ServerCardsRefresh() : App.ServerCards();
     const [status, nodes, cards] = await Promise.all([
-      App.ClusterStatus(), App.ClusterNodes(), App.ServerCards()
+      App.ClusterStatus(), App.ClusterNodes(), cardsP
     ]);
     renderCluster(status, nodes, cards);
   } catch (err) {
@@ -2499,7 +2555,7 @@ function renderCluster(status, nodes, cards) {
   }).join("") : '<div class="card empty">集群未启用或没有节点</div>';
 }
 $("#btn-cluster-files").addEventListener("click", () => { showView("lib"); refreshLibrary(libPath); });
-$("#cluster-refresh").addEventListener("click", () => refreshCluster());
+$("#cluster-refresh").addEventListener("click", () => refreshCluster(true));
 
 // ---- 下载目录 ----
 function renderSaveDir() {
@@ -2755,9 +2811,17 @@ $("#set-bgdim").addEventListener("input", async function () {
 // ---- 设置 ----
 function renderSettings() {
   const servers = session.servers || [];
+  // v0.36.1: 服务器行头像化 —— 昵称 || URL + 探测状态 (身份来自 srvProfiles)
   $("#set-servers").innerHTML = servers.length
-    ? servers.map((s, i) => `<div class="setrow"><div><div class="lab">${esc(s.url)}</div><div class="desc">账号 ${esc(s.user || "")} · 会话 7 天</div></div>
-       <button class="btn" type="button" data-disc="${esc(s.url)}">断开</button></div>`).join("")
+    ? servers.map((s, i) => {
+        const p = srvProfiles[s.url];
+        const nick = p && p.nickname ? esc(p.nickname) + " · " : "";
+        const bad = p && p.ok === false ? ' · <span style="color:var(--warn)">探测失败 (服务端可能离线)</span>' : "";
+        return `<div class="setrow"><div style="display:flex;align-items:center;gap:10px;min-width:0">
+       ${srvAvatarHTML(s.url, s.user || "", "srv-ava-sm")}
+       <div style="min-width:0"><div class="lab">${nick}${esc(s.url)}</div><div class="desc">账号 ${esc(s.user || "")} · 会话 7 天${bad}</div></div></div>
+       <button class="btn" type="button" data-disc="${esc(s.url)}">断开</button></div>`;
+      }).join("")
     : '<div class="empty">未连接服务器 — 下面的表单可添加 AFD 服务器</div>';
   $$("#set-servers [data-disc]").forEach(b => b.addEventListener("click", async () => {
     try { await App.Disconnect(b.dataset.disc); } catch (e) {}
@@ -3172,6 +3236,14 @@ document.addEventListener("contextmenu", (e) => {
     } catch (e) {}
   }, 600);
 })();
+
+// v0.36.1: 服务器身份 60s 巡回 (引擎 30s 缓存兜底, 实际重探 ≤每 30s 一轮;
+// 昵称/头像/在线状态变化后 文件库 chip / 设置页行 / 集群页卡片自动跟随)
+setInterval(async () => {
+  await refreshSrvProfiles();
+  if (curView === "set") renderSettings();
+  if (curView === "lib") renderLibrary();
+}, 60000);
 
 // v0.35.5: session:expired 事件式处理 (Go 侧每次会话只发一次) —— 与轮询
 // 兜底同一语义, 谁先到谁生效; session:login/logout 死事件已删 (调用方

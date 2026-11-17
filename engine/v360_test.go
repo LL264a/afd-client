@@ -269,3 +269,81 @@ func TestV360_DiskFullPrecheck(t *testing.T) {
 	m.Resume(id)
 	waitStatus(t, m, id, "done")
 }
+
+// TestV360_ServerCardsCache: 服务器卡片 30s 缓存 (v0.36.1 —— 文件库/设置页
+// 铺开身份展示后, 卡片数据被多界面共用, 不允许"调用即全量重探")。
+// 验证: 首次探测 → 缓存窗口内零新增请求 → Refresh 强制重探 → Login 失效重探。
+func TestV360_ServerCardsCache(t *testing.T) {
+	useTempConfig(t)
+	var checkHits, versionHits atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/web-auth/login", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "sess-sc", Path: "/"})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true, "token": "tok-sc",
+			"user": map[string]any{"username": "alice", "nickname": "Alice 的面板", "avatarV": 7},
+		})
+	})
+	mux.HandleFunc("/api/web-auth/check", func(w http.ResponseWriter, r *http.Request) {
+		checkHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"user": map[string]any{"username": "alice", "nickname": "Alice 的面板", "avatarV": 7},
+		})
+	})
+	mux.HandleFunc("/api/version", func(w http.ResponseWriter, r *http.Request) {
+		versionHits.Add(1)
+		_, _ = w.Write([]byte(`{"version":"3.19.78"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	m, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Login(srv.URL, "u", "p"); err != nil {
+		t.Fatal(err)
+	}
+	base := checkHits.Load()
+
+	// 首次调用 → 探测 (check 1 次)
+	cards := m.ServerCards()
+	if len(cards) != 1 || !cards[0].OK || cards[0].Nickname != "Alice 的面板" {
+		t.Fatalf("首次探测结果异常: %+v", cards)
+	}
+	if !strings.Contains(cards[0].AvatarURL, "/api/web-auth/avatar?v=7") {
+		t.Fatalf("avatar URL 拼法异常: %q", cards[0].AvatarURL)
+	}
+	first := checkHits.Load()
+	if first != base+1 {
+		t.Fatalf("首次应探测 1 次 check, got %d (基线 %d)", first, base)
+	}
+
+	// 缓存窗口内重复调用 → 零新增请求
+	for i := 0; i < 3; i++ {
+		_ = m.ServerCards()
+	}
+	if checkHits.Load() != first {
+		t.Fatalf("缓存窗口内不应重探: %d → %d", first, checkHits.Load())
+	}
+
+	// Refresh → 强制重探
+	cards2 := m.ServerCardsRefresh()
+	if len(cards2) != 1 || checkHits.Load() != first+1 {
+		t.Fatalf("Refresh 应强制重探: hits=%d", checkHits.Load())
+	}
+	if versionHits.Load() < 2 {
+		t.Fatalf("两次探测应各带一次 version 请求, got %d", versionHits.Load())
+	}
+
+	// Login 使缓存失效 → 下次调用重探
+	if _, err := m.Login(srv.URL, "u", "p"); err != nil {
+		t.Fatal(err)
+	}
+	_ = m.ServerCards()
+	if checkHits.Load() != first+2 {
+		t.Fatalf("Login 后缓存应失效重探: hits=%d", checkHits.Load())
+	}
+}

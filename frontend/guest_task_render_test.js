@@ -118,6 +118,8 @@ const App = {
   FileLibrary: async (p) => Object.assign({}, LIBRARY, { path: p || "" }),
   History: async () => [],
   ClusterNodes: async () => [],
+  ServerCards: async () => [],
+  ServerCardsRefresh: async () => [],
   StartTask: async () => "t1",
   StartURL: async () => "u1",
   StartMultiTask: async () => "u1",
@@ -271,7 +273,7 @@ setTimeout(() => {
     check(lb.includes("movie.mp4"), "文件库列出文件");
     check(lb.includes('data-lib-dl="movie.mp4"'), "未下载文件有下载按钮");
     check(lb.includes(">多源下载<"), "未下载文件按钮文案为「多源下载」");
-    check(lb.includes("2 源"), "同名文件在两台服务器上 → 标记 2 源");
+    check(lb.includes("srv-chip") && lb.includes(">SZ<") && lb.includes(">HK<"), "同名文件在两台服务器上 → 两个服务器身份 chip (v0.36.1)");
     check(lb.includes("data-lib-open=\"sub\""), "目录条目有打开按钮");
     const crumbs = el("lib-crumbs")._html;
     check(crumbs.includes("下载根"), "面包屑含下载根");
@@ -546,6 +548,11 @@ setTimeout(() => {
   check(appjs.includes("afd-win-geom"), "窗口尺寸/位置记忆 (v0.36.0)");
   check(appjs.includes('e.key === "Delete"') && appjs.includes('e.key === " "'), "键盘 Del/Space 操作选中 (v0.36.0)");
   check(appjs.includes("function claimActiveTask"), "认领定位收敛为单函数 (v0.36.0)");
+  check(appjs.includes("function srvAvatarHTML") && appjs.includes("function srvAvaFallback"), "服务器头像 helper (img+fallback 切换, v0.36.1)");
+  check(appjs.includes("function srvChipHTML") && appjs.includes("srv-chips"), "文件库服务器行身份 chip (v0.36.1)");
+  check(appjs.includes("refreshSrvProfiles"), "服务器身份缓存层 (v0.36.1)");
+  check(appjs.includes('srvAvatarHTML(s.url, s.user || "", "srv-ava-sm")'), "设置页服务器行头像化 (v0.36.1)");
+  check(appjs.includes("ServerCardsRefresh"), "引擎强制刷新绑定已接前端 (v0.36.1)");
     check(appjs.includes("Ctrl+Enter 立即解析"), "粘贴区支持 Ctrl+Enter 立即解析");
 
     // --- 确认框 adv 空指针修复 (v0.26.5, v0.20.0 起单链接确认下载必炸) ---

@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.36.0"
+const appVersion = "v0.36.1"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -209,8 +209,11 @@ func (a *App) ClusterNodes() ([]engine.NodeView, error) { return a.manager.Clust
 // ClusterStatus: 集群统计 (在线数/磁盘/版本/降级, 仅登录态)。
 func (a *App) ClusterStatus() (engine.ClusterStatusView, error) { return a.manager.ClusterStatus() }
 
-// ServerCards: 服务器卡片 (头像/用户名/版本, 逐台已登录服务器)。
+// ServerCards: 服务器卡片 (头像/用户名/版本, 逐台已登录服务器; 30s 缓存)。
 func (a *App) ServerCards() []engine.ServerCardView { return a.manager.ServerCards() }
+
+// ServerCardsRefresh: 强制重探服务器卡片 (绕过缓存; 集群页手动刷新/登录后取新)。
+func (a *App) ServerCardsRefresh() []engine.ServerCardView { return a.manager.ServerCardsRefresh() }
 
 // OpenDir: 资源管理器打开目录。
 func (a *App) OpenDir(path string) error {

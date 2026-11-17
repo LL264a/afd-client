@@ -96,6 +96,8 @@ export function ScrapePage(arg1:string):Promise<Array<string>>;
 
 export function ServerCards():Promise<Array<engine.ServerCardView>>;
 
+export function ServerCardsRefresh():Promise<Array<engine.ServerCardView>>;
+
 export function Session():Promise<engine.SessionView>;
 
 export function SetAfterDone(arg1:string):Promise<void>;

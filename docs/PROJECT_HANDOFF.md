@@ -1,4 +1,4 @@
-# afd-client 项目交接说明 (v0.36.0, 2026-11-18)
+# afd-client 项目交接说明 (v0.36.1, 2026-11-18)
 
 > 给新会话的完整交接: 项目是什么 / 现在什么状态 / 改代码前必读的约束 /
 > 测试防线怎么用 / 遗留清单。新会话开场把本文件喂给 AI 即可续上。
@@ -18,7 +18,7 @@ Go 引擎 (纯标准库) + 手写 JS 前端 (无框架, `frontend/dist/app.js` �
   跑 `build\installer\build-installer.ps1`)
 - 相关仓库: `E:\Work\DeepSeek\afd` (服务端, 不常动)
 
-## 二、当前状态 (v0.36.0)
+## 二、当前状态 (v0.36.1)
 
 - 运行中: 客户端含 v0.26→v0.36.0 全部修复
 - **四轮全盘扫描 + 一轮真机 GUI 扫描共修复 95+ 项 bug**, 全部清单在
@@ -180,3 +180,15 @@ FTP 数据连接 deadline (#2) 确认 v0.25.4 已修, 注销。
 前端: 列表 keyed 差分渲染 (stub 已支持移动语义) / 排序 + 计数徽章 /
 重试失败+清除已完成 / 窗口记忆 / Del+Space 快捷键 / 删除与认领逻辑收敛。
 回归 `engine/v360_test.go` 6 条, 清单见 roadmap 二·三十八。
+
+## 九、v0.36.1 服务器身份展示 (2026-11-18)
+
+ServerCards 30s 缓存 + ServerCardsRefresh 绑定 (Login/Disconnect/Logout
+失效); 前端 srvProfiles 缓存层 + srvAvatarHTML/srvChipHTML; 文件库服务器
+行 chip 化 ("N 源"→身份 chip), 设置页服务器行头像化 (昵称+探测状态)。
+集群页渲染未动 (手动刷新按钮改走 Refresh)。回归 TestV360_ServerCardsCache。
+
+**注意 (wails 2.17.1 实测)**: `wails build` / `generate module` 对**新增的
+Go 绑定方法不重新生成** `wailsjs/go/main/App.js|d.ts` (runtime/* 会重生成;
+v0.36.1 的 ServerCardsRefresh 是手工补的 shim —— 运行时按方法名动态解析,
+Go 方法在二进制里即生效; 未来 wails 升级若恢复生成会幂等一致)。

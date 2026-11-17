@@ -190,6 +190,10 @@ export function ServerCards() {
   return window['go']['main']['App']['ServerCards']();
 }
 
+export function ServerCardsRefresh() {
+  return window['go']['main']['App']['ServerCardsRefresh']();
+}
+
 export function Session() {
   return window['go']['main']['App']['Session']();
 }

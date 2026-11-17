@@ -211,6 +211,12 @@ type Manager struct {
 	// 节点显示名缓存 (见 nodeNamesFor): key = 服务器 URL, TTL 5 分钟。
 	nodeNameMu    sync.Mutex
 	nodeNameCache map[string]*nodeNamesEntry
+
+	// 服务器卡片缓存 (见 ServerCards, v0.36.1): 每次探测 = 每台 2 个请求,
+	// 文件库/设置页铺开身份展示后不再允许"调用即全量重探"。
+	serverCardsCache atomic.Pointer[[]ServerCardView]
+	serverCardsAt    atomic.Int64 // 最近一次探测的 UnixNano (0 = 失效)
+	serverCardsMu    sync.Mutex   // single-flight: 并发调用只发一轮探测
 }
 
 // nodeNamesEntry: 一台服务器的 "调度目标 host → 节点显示名" 快照。
@@ -871,6 +877,7 @@ func (m *Manager) Login(base, user, pass string) (SessionView, error) {
 	m.cl.setSession(cur)
 	m.unauthorized.Store(false)
 	m.refreshAfdCreds() // v0.35.5: 新凭证回挂存量任务 (旧任务带旧 Cookie 只会 401 循环)
+	m.serverCardsAt.Store(0) // v0.36.1: 卡片缓存失效 (新会话的昵称/头像可能不同)
 	return m.Session(), nil
 }
 
@@ -899,6 +906,7 @@ func (m *Manager) Disconnect(base string) {
 	}
 	m.cl.setSession(cur)
 	_ = m.conf.save()
+	m.serverCardsAt.Store(0) // v0.36.1: 服务器列表变了, 卡片缓存失效
 }
 
 // Logout: 断开全部服务器 (逐台通知服务器撤销会话)。
@@ -918,6 +926,7 @@ func (m *Manager) Logout() {
 	}
 	m.cl.setSession(Server{})
 	_ = m.conf.save()
+	m.serverCardsAt.Store(0) // v0.36.1: 缓存失效
 }
 
 // Unauthorized: 会话是否已过期 (UI 轮询据此弹回登录页)。
