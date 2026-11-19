@@ -2,7 +2,11 @@
 ;
 ; 构建: build\installer\build-installer.ps1 一键出包 (wails build → ISCC)。
 ; 设计:
-;   - 每用户安装 (%LOCALAPPDATA%\Programs\afd-client), 不需要管理员权限
+;   - 安装模式可选: 默认每用户 (%LOCALAPPDATA%\Programs\afd-client, 不需要
+;     管理员权限); 安装时对话框可切换"为所有用户" (管理员, Program Files)
+;     —— PrivilegesRequiredOverridesAllowed (v0.36.2)
+;   - WebView2 运行时缺失检测 + 内置官方引导器静默安装 (v0.36.2): Win10
+;     LTSC/干净系统装完即可用, 不再"装完起不来"
 ;   - 客户端正在运行 (托盘下载中) 时: 检测命名互斥量, 提示先退出再装,
 ;     绝不静默杀进程打断下载
 ;   - 可选任务: 桌面快捷方式 (默认勾选) / 开机自启 (默认不勾)
@@ -20,8 +24,9 @@ AppId={{24FA633A-DEFD-4F48-9826-B391B09E4DDA}}
 AppName={#MyAppName}
 AppVersion={#AppVersion}
 AppPublisher=AFD
-DefaultDirName={localappdata}\Programs\afd-client
+DefaultDirName={code:DefaultDir}
 PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog commandline
 DisableProgramGroupPage=yes
 OutputDir=output
 OutputBaseFilename=AFD-Client-Setup-v{#AppVersion}
@@ -42,6 +47,8 @@ Name: "autostart"; Description: "开机自动启动 (托盘常驻, 后台下载)
 
 [Files]
 Source: "..\bin\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; WebView2 Evergreen 引导器 (官方签名 ~1.9MB, 在线安装运行时)
+Source: "MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -54,3 +61,59 @@ Filename: "{app}\{#MyAppExeName}"; Description: "立即运行 {#MyAppName}"; Fla
 [UninstallRun]
 ; 兜底: 卸载前确保进程退出 (正常路径是 AppMutex 提示用户手动退出)
 Filename: "{cmd}"; Parameters: "/C taskkill /IM {#MyAppExeName} /F 2>nul & exit 0"; Flags: runhidden; RunOnceId: "KillApp"
+
+[Code]
+const
+  WebView2Guid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  WebView2SetupExe = 'MicrosoftEdgeWebview2Setup.exe';
+
+// DefaultDir: 按安装模式给默认目录 (管理员=Program Files, 用户=LOCALAPPDATA)
+function DefaultDir(Param: string): string;
+begin
+  if IsAdminLoggedOn() then
+    Result := ExpandConstant('{autopf}\afd-client')
+  else
+    Result := ExpandConstant('{localappdata}\Programs\afd-client');
+end;
+
+// WebView2Installed: 检测 Evergreen 运行时 (pv 非空且非 0.0.0.0 即已装;
+// 三个注册表视图全查 —— HKLM 64/32 + HKCU, 见 MS 官方判定文档)
+function WebView2Installed(): Boolean;
+var
+  pv: string;
+begin
+  Result := False;
+  if RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\' + WebView2Guid, 'pv', pv) or
+     RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\' + WebView2Guid, 'pv', pv) or
+     RegQueryStringValue(HKCU, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\' + WebView2Guid, 'pv', pv) then
+    Result := (pv <> '') and (pv <> '0.0.0.0');
+end;
+
+// CurStepChanged(ssPostInstall): 装完客户端后检测 WebView2 —— 缺失则用
+// 内置官方引导器静默安装。管理员上下文直接 Exec; 每用户安装走 'runas'
+// 弹 UAC (WebView2 运行时只支持每机安装), 用户拒绝 UAC → 给手动安装指引。
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  rc: Integer;
+  ok: Boolean;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  if WebView2Installed() then Exit;
+  if MsgBox('系统缺少 WebView2 运行时 (客户端界面依赖它, 约 2MB)。现在自动安装吗? (可能弹出管理员授权)',
+            mbConfirmation, MB_YESNO) = IDNO then
+    Exit;
+  ok := False;
+  if IsAdminLoggedOn() then
+  begin
+    if Exec(ExpandConstant('{tmp}\') + WebView2SetupExe, '/silent /install', '', SW_SHOW, ewWaitUntilTerminated, rc) then
+      ok := (rc = 0) and WebView2Installed();
+  end
+  else
+  begin
+    if ShellExec('runas', ExpandConstant('{tmp}\') + WebView2SetupExe, '/silent /install', '', SW_SHOW, ewWaitUntilTerminated, rc) then
+      ok := WebView2Installed();
+  end;
+  if not ok then
+    MsgBox('WebView2 运行时未能自动安装, 客户端启动需要它。请手动安装: https://developer.microsoft.com/microsoft-edge/webview2/',
+           mbError, MB_OK);
+end;

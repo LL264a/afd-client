@@ -1,4 +1,4 @@
-# afd-client 项目交接说明 (v0.36.1, 2026-11-18)
+# afd-client 项目交接说明 (v0.36.2, 2026-11-20)
 
 > 给新会话的完整交接: 项目是什么 / 现在什么状态 / 改代码前必读的约束 /
 > 测试防线怎么用 / 遗留清单。新会话开场把本文件喂给 AI 即可续上。
@@ -192,3 +192,12 @@ ServerCards 30s 缓存 + ServerCardsRefresh 绑定 (Login/Disconnect/Logout
 Go 绑定方法不重新生成** `wailsjs/go/main/App.js|d.ts` (runtime/* 会重生成;
 v0.36.1 的 ServerCardsRefresh 是手工补的 shim —— 运行时按方法名动态解析,
 Go 方法在二进制里即生效; 未来 wails 升级若恢复生成会幂等一致)。
+
+## 十、v0.36.2 Windows 兼容性 + 打包 (2026-11-20)
+
+sanitizeFileName 补保留设备名/结尾点空格/DEL (回归
+TestV360_SanitizeWindowsNames); 安装包补 WebView2 检测+内置官方引导器
+(~1.9MB 随包) + 安装模式可选 (每用户/全用户); 出包脚本加便携 zip;
+沙盒化安装/卸载 e2e 通过。打包命令:
+`powershell -File build/installer/build-installer.ps1` (wails build →
+ISCC → 安装包 + 便携 zip)。注意 PS5.1 读中文 ps1 必须 UTF-8 带 BOM。

@@ -28,3 +28,8 @@ if ($LASTEXITCODE -ne 0) { throw 'ISCC compile failed' }
 
 $out = Join-Path $PSScriptRoot "output\AFD-Client-Setup-v$ver.exe"
 "OK $out ($([Math]::Round((Get-Item $out).Length/1MB, 2)) MB)"
+
+# 4) 便携 zip (免安装: 单 exe, 解压即用)
+$portable = Join-Path $PSScriptRoot "output\AFD-Client-Portable-v$ver.zip"
+Compress-Archive -Force -Path (Join-Path $repoRoot 'build\bin\afd-client.exe') -DestinationPath $portable
+"OK $portable ($([Math]::Round((Get-Item $portable).Length/1MB, 2)) MB)"

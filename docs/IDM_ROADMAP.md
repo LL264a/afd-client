@@ -1012,3 +1012,31 @@ deleteServerFiles 两函数; 确认框/剪贴板的"已在下载→认领定位"
 
 验证: TestV360_ServerCardsCache (首探/缓存零请求/Refresh 重探/Login 失效),
 契约测试 stub 补 ServerCards*, "2 源"断言改判两个身份 chip。
+
+### 二·四十 (v0.36.2) —— Windows 兼容性优化 + 打包链升级
+
+**文件名兼容 (sanitizeFileName, 带回归)**
+- Windows 保留设备名 (CON/PRN/AUX/NUL/COM0-9/LPT0-9, 大小写不敏感, 首段
+  判定 —— "con.zip" 同样命中, 系统级无法创建) → 加 "_" 前缀绕开。
+- 结尾点/空格剥除 —— 系统对 "name." 静默剥成 "name", 相邻文件撞名;
+  交错尾缀全剥 (与系统同语义)。DEL (0x7F) 归入控制字符替换。
+
+**安装包 (Inno, v0.36.2 起)**
+- **WebView2 运行时缺失检测 + 内置官方引导器** (Evergreen Bootstrapper
+  ~1.9MB, Authenticode 验证通过): 装完客户端后三视图注册表判定
+  (HKLM/HKLM WOW6432Node/HKCU × pv 非空非 0.0.0.0), 缺失 → 询问后静默
+  安装 (管理员上下文直接 Exec; 每用户安装走 'runas' 弹 UAC —— WebView2
+  运行时只支持每机安装), 失败给手动安装指引。Win10 LTSC/干净系统不再
+  "装完起不来"。
+- **安装模式可选**: PrivilegesRequiredOverridesAllowed=dialog —— 默认
+  每用户 (LOCALAPPDATA), 可切"为所有用户" (Program Files), DefaultDir
+  按模式给目录。之前单用户模式在管理员场景装进错误配置文件。
+- 产物: `AFD-Client-Setup-v<ver>.exe` + `AFD-Client-Portable-v<ver>.zip`
+  (免安装单 exe, 出包脚本第 4 步新增)。
+- e2e: 沙盒化静默安装 (临时目录, 不碰真机安装副本) → 验 exe/图标/卸载器
+  → 静默卸载 → 验无残留, 闭环通过; 脚本 `e2e_install_v362.ps1` (PS5.1
+  读 UTF-8 无 BOM 会按 GBK 解析 —— 中文脚本必须带 BOM, 踩过)。
+
+**审计确认无碍项**: DPI per-monitor v2 (wails manifest) / asInvoker 权限 /
+UNC 下载目录 (GetDiskFreeSpaceExW 兼容) / 长路径 (Go os 包自动 \?\ 前缀)
+/ Explorer 调用引号 (Go exec 自动引用) / 单实例互斥量 / AV 占用重试。

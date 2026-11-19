@@ -547,22 +547,44 @@ func (m *Manager) sourcesForFile(relPath string) ([]Source, error) {
 	return out, nil
 }
 
+// winReservedNames: Windows 保留设备名 (大小写不敏感; 按文件名第一个点之前
+// 的首段判断 —— "con.zip" 同样命中, 系统级无法创建)。Win11 22H2 起连
+// COM0/LPT0 也保留, 一并覆盖。
+var winReservedNames = func() map[string]bool {
+	m := map[string]bool{}
+	for _, n := range []string{"CON", "PRN", "AUX", "NUL"} {
+		m[n] = true
+	}
+	for i := 0; i <= 9; i++ {
+		m["COM"+strconv.Itoa(i)] = true
+		m["LPT"+strconv.Itoa(i)] = true
+	}
+	return m
+}()
+
 // sanitizeFileName: 把 URL 派生的名字收拾成合法文件名。
+// v0.36.2: Windows 兼容 —— 结尾点/空格被系统静默剥掉 (创建 "name." 实际
+// 落盘 "name", 与相邻文件撞名), 保留设备名 (CON/PRN/AUX/NUL/COM0-9/LPT0-9)
+// 系统级无法创建; 前者剥掉、后者加 "_" 前缀绕开 (IDM 同款, 不丢用户语义)。
 func sanitizeFileName(name string) string {
 	repl := func(r rune) rune {
 		switch r {
 		case '/', '\\', ':', '*', '?', '"', '<', '>', '|':
 			return '_'
 		}
-		if r < 0x20 {
+		if r < 0x20 || r == 0x7f {
 			return '_'
 		}
 		return r
 	}
 	out := strings.Map(repl, name)
 	out = strings.TrimSpace(out)
+	out = strings.TrimRight(out, ". ")
 	if out == "" || out == "." || out == ".." {
 		return "download.bin"
+	}
+	if winReservedNames[strings.ToUpper(strings.SplitN(out, ".", 2)[0])] {
+		out = "_" + out
 	}
 	return out
 }

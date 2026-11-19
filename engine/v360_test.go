@@ -347,3 +347,27 @@ func TestV360_ServerCardsCache(t *testing.T) {
 		t.Fatalf("Login 后缓存应失效重探: hits=%d", checkHits.Load())
 	}
 }
+
+// TestV360_SanitizeWindowsNames: Windows 文件名兼容 (v0.36.2 —— 保留设备名
+// 系统级无法创建 (CON/NUL/COM1…), 结尾点/空格被系统静默剥掉导致撞名)。
+func TestV360_SanitizeWindowsNames(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"con.zip", "_con.zip"},           // 保留设备名 + 扩展名 (首段命中)
+		{"CON", "_CON"},                   // 大小写不敏感, 原大小写保留
+		{"com1.torrent", "_com1.torrent"}, // COM1
+		{"report.txt", "report.txt"},      // 非保留名不动
+		{"auxiliary.bin", "auxiliary.bin"}, // 首段非保留名 (auxiliary ≠ AUX)
+		{"name.", "name"},                 // 结尾点 → 剥 (系统会静默剥, 提前规整防撞名)
+		{"name  ", "name"},                // 结尾空格 → 剥
+		{"name . . ", "name"},            // 结尾点/空格交错全剥 (Windows 同语义), 内部保留
+		{"...", "download.bin"},           // 全点 → 空兜底
+		{"..", "download.bin"},
+		{"正常名字.zip", "正常名字.zip"}, // 中文不动
+		{"nul", "_nul"},                   // NUL 设备
+	}
+	for _, tc := range cases {
+		if got := sanitizeFileName(tc.in); got != tc.want {
+			t.Errorf("sanitizeFileName(%q) = %q, 期望 %q", tc.in, got, tc.want)
+		}
+	}
+}
