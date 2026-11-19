@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.36.2"
+const appVersion = "v0.36.3"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -50,8 +50,16 @@ func NewApp() (*App, error) {
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	appCtx = ctx
-	watchSecondInstance(ctx)
+	watchSecondInstance(a, ctx)
 	startClipboardWatcher(a, func(urls []string) { handleClipboardURLs(a, urls) })
+	// v0.36.3: 命令行请求下发 —— 首实例带 /d 启动时, 等前端就绪
+	// (frontend:ready) 再发 "cli:add", 免事件时序问题。第二实例经 IPC
+	// 到达的请求由 watchSecondInstance 实时 emit, 不走这里。
+	wailsruntime.EventsOn(ctx, "frontend:ready", func(...interface{}) {
+		cliMarkReady(func(req CLIRequest) {
+			wailsruntime.EventsEmit(ctx, "cli:add", req)
+		})
+	})
 	// 「下载完成后动作」: exit=退出客户端, shutdown=关机 (60s 缓冲, 可 shutdown /a 撤销)
 	a.manager.SetOnAllDone(func(action string) {
 		switch action {

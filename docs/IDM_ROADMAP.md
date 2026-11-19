@@ -1040,3 +1040,23 @@ deleteServerFiles 两函数; 确认框/剪贴板的"已在下载→认领定位"
 **审计确认无碍项**: DPI per-monitor v2 (wails manifest) / asInvoker 权限 /
 UNC 下载目录 (GetDiskFreeSpaceExW 兼容) / 长路径 (Go os 包自动 \?\ 前缀)
 / Explorer 调用引号 (Go exec 自动引用) / 单实例互斥量 / AV 占用重试。
+
+### 二·四十一 (v0.36.3) —— 命令行接口 (IDM 同款 /d /p /f /a /n)
+
+浏览器接管的最小基座 (对照报告 #1 的第一步): 脚本/其它程序/未来的浏览器
+扩展都能用 `afd-client.exe /d <url>` 调起下载。
+
+- **参数**: `/d <url>` (可多次 → 多任务) / `/p <目录>` (静默直建生效,
+  对话框路径预填) / `/f <文件名>` (仅单链接) / `/a` `/n` (免确认静默添加,
+  不唤窗, 托盘后台建任务 —— IDM 同款); 兼容 `-d` 与 `/d=url` 内联形式,
+  大小写不敏感, URL 里的 `=` 不误拆, 未知参数忽略不吞值。
+- **交付链**: 次实例解析 os.Args → 经单实例回环端口转发 `add\t<JSON>`
+  (协议从 "show" 升级, 旧行兼容; 读侧 bufio.Scanner 替代 16 字节固定
+  buffer) → 首实例 emit `cli:add` (静默不唤窗); 首实例启动携带 /d →
+  前端 ready (frontend:ready 事件) 后下发, 免时序问题。
+- **前端**: `handleCliRequest` —— 静默直建 StartURLAsAdvanced (8 连接,
+  磁力链接明确提示), 非静默唤窗走既有确认框 (单链接带探测) / 批量页
+  (多链接); /p 目录作为当前生效目录预填。
+- 无新增 Wails 绑定 (全程事件交付, 绕开 wails 2.17.1 绑定不重生成的坑)。
+
+回归: cli_test.go 7 组 (解析形态/多链接/静默/URL=保护/无请求/IPC 往返)。

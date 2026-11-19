@@ -548,6 +548,9 @@ setTimeout(() => {
   check(appjs.includes("afd-win-geom"), "窗口尺寸/位置记忆 (v0.36.0)");
   check(appjs.includes('e.key === "Delete"') && appjs.includes('e.key === " "'), "键盘 Del/Space 操作选中 (v0.36.0)");
   check(appjs.includes("function claimActiveTask"), "认领定位收敛为单函数 (v0.36.0)");
+  check(appjs.includes("function handleCliRequest") && appjs.includes('EventsOn?.("cli:add"'), "命令行请求处理 + cli:add 事件 (v0.36.3)");
+  check(appjs.includes('EventsEmit?.("frontend:ready")'), "前端就绪信号 (CLI 启动请求下发, v0.36.3)");
+  check(appjs.includes("App.StartURLAsAdvanced(u, usable.length === 1 ? (req.name || \"\") : \"\", req.dir || \"\", 8"), "CLI 静默添加直建任务 (v0.36.3)");
   check(appjs.includes("function srvAvatarHTML") && appjs.includes("function srvAvaFallback"), "服务器头像 helper (img+fallback 切换, v0.36.1)");
   check(appjs.includes("function srvChipHTML") && appjs.includes("srv-chips"), "文件库服务器行身份 chip (v0.36.1)");
   check(appjs.includes("refreshSrvProfiles"), "服务器身份缓存层 (v0.36.1)");

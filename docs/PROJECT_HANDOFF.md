@@ -1,4 +1,4 @@
-# afd-client 项目交接说明 (v0.36.2, 2026-11-20)
+# afd-client 项目交接说明 (v0.36.3, 2026-11-20)
 
 > 给新会话的完整交接: 项目是什么 / 现在什么状态 / 改代码前必读的约束 /
 > 测试防线怎么用 / 遗留清单。新会话开场把本文件喂给 AI 即可续上。
@@ -201,3 +201,11 @@ TestV360_SanitizeWindowsNames); 安装包补 WebView2 检测+内置官方引导�
 沙盒化安装/卸载 e2e 通过。打包命令:
 `powershell -File build/installer/build-installer.ps1` (wails build →
 ISCC → 安装包 + 便携 zip)。注意 PS5.1 读中文 ps1 必须 UTF-8 带 BOM。
+
+## 十一、v0.36.3 命令行接口 (2026-11-20)
+
+`afd-client.exe /d <url> [/p <目录>] [/f <名>] [/a|/n]` —— IDM 同款。
+次实例经单实例回环端口转发 `add\t<JSON>` → 首实例 emit cli:add →
+前端 handleCliRequest (静默直建/非静默预填)。解析/协议回归 cli_test.go
+(package main)。无新增绑定方法。浏览器接管的基座 (下一步: afd:// 协议
+处理器 + 浏览器扩展)。

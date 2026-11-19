@@ -41,6 +41,8 @@ func readClipboardOnce() (string, bool) {
 	defer func() { procGlobalUnlock.Call(h) }()
 
 	// UTF-16 读到 NUL (上限 64K 字符, 防异常剪贴板内容拖死轮询)
+	// (uintptr→Pointer 转换会触发 vet unsafeptr 误报: GlobalLock 期间对象
+	// 被钉住, 指针实际稳定; LazyProc.Call 结果不在 vet 白名单, 属通用误报)
 	const maxChars = 64 << 10
 	buf := make([]uint16, 0, 256)
 	for i := 0; i < maxChars; i++ {

@@ -19,8 +19,12 @@ import (
 var assets embed.FS
 
 func main() {
-	// 单实例守卫: 已有实例在跑 → 通知它唤窗, 自己退出
-	if !acquireSingleInstance() {
+	// v0.36.3: 命令行请求 (IDM 同款 /d /p /f /a /n) —— 已有实例在跑时经
+	// IPC 转发给首实例; 否则作为首实例的启动请求 (startup 后下发前端,
+	// 见 app.startup 的 "frontend:ready" 监听)。
+	cliReq := loadCliRequest()
+	// 单实例守卫: 已有实例在跑 → 转发请求/唤窗, 自己退出
+	if !acquireSingleInstance(cliReq) {
 		return
 	}
 	app, err := NewApp()

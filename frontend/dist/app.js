@@ -3245,6 +3245,48 @@ setInterval(async () => {
   if (curView === "lib") renderLibrary();
 }, 60000);
 
+// ---- v0.36.3: 命令行下载请求 (IDM 同款 /d /p /f /a /n) ----
+// 交付路径: 首实例启动 = frontend:ready 后 Go 发 "cli:add";
+// 第二实例 = IPC 转发到首实例 → 实时 "cli:add"。
+function handleCliRequest(req) {
+  if (!req || !Array.isArray(req.urls) || !req.urls.length) return;
+  const magnets = req.urls.filter(u => u.startsWith("magnet:"));
+  const usable = req.urls.filter(u => !u.startsWith("magnet:"));
+  if (magnets.length) toast(magnets.length + " 个磁力链接经命令行带入 · BT/磁力引擎规划中, 暂不支持");
+  if (!usable.length) return;
+  if (req.silent) {
+    // /a 或 /n: 免确认直接建任务 (不唤窗, 托盘后台添加 —— IDM 同款)
+    (async () => {
+      let okN = 0;
+      for (const u of usable) {
+        try {
+          await App.StartURLAsAdvanced(u, usable.length === 1 ? (req.name || "") : "", req.dir || "", 8, "", "", "");
+          okN++;
+        } catch (e) {
+          toast("命令行添加失败: " + String(e).slice(0, 80));
+        }
+      }
+      if (okN) {
+        await pollTasks();
+        if (curView === "dl") renderList();
+        toast("已从命令行添加 " + okN + " 个任务");
+      }
+    })();
+    return;
+  }
+  // 非静默: 唤窗 + 走既有确认框 (单链接, 带探测) / 批量页 (多链接)
+  showView("dl");
+  if (req.dir) { saveDir = req.dir; } // /p 目录作为当前生效目录预填
+  if (usable.length === 1) {
+    openConfirm(usable);
+  } else {
+    openBatch(usable);
+  }
+}
+window.runtime?.EventsOn?.("cli:add", (req) => handleCliRequest(req));
+// 前端就绪信号 → 首实例启动携带的命令行请求此刻下发 (Go 侧 startup 监听)
+window.runtime?.EventsEmit?.("frontend:ready");
+
 // v0.35.5: session:expired 事件式处理 (Go 侧每次会话只发一次) —— 与轮询
 // 兜底同一语义, 谁先到谁生效; session:login/logout 死事件已删 (调用方
 // 直接拿 Login/Logout 返回值刷新界面)。
