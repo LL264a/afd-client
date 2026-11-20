@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>AFD 下载助手 - 设置</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body class="tabmode options">
+  <header class="head">
+    <div class="head-title">
+      <span class="logo-dot"></span>
+      <span>AFD 下载助手 · 设置</span>
+    </div>
+  </header>
+
+  <div class="settings">
+    <div class="field">
+      <label for="defaultDir">默认保存目录（建议值）</label>
+      <input id="defaultDir" type="text" placeholder="例如：Downloads\Web" spellcheck="false">
+      <span class="tip">随每条链接一起传给 AFD 客户端，确认对话框里仍可修改。留空则由客户端决定。</span>
+    </div>
+
+    <div class="field">
+      <label for="filterExts">常用过滤扩展名（逗号分隔）</label>
+      <input id="filterExts" type="text" placeholder="zip, mp4, m3u8, …" spellcheck="false">
+      <span class="tip">抓取面板的过滤栏会优先展示这些扩展名（页面上实际存在的才显示）。可带或不带点。</span>
+    </div>
+
+    <div class="field">
+      <label for="sendDelayMs">批量发送间隔（毫秒）</label>
+      <input id="sendDelayMs" type="number" min="150" max="5000" step="50">
+      <span class="tip">每条链接都会弹 AFD 确认框，间隔给逐条取消留出时间。范围 150–5000。</span>
+    </div>
+
+    <div class="field">
+      <label for="autoCloseSec">发送页自动关闭倒计时（秒）</label>
+      <input id="autoCloseSec" type="number" min="0" max="120" step="1">
+      <span class="tip">发送桥接页完成后的自动关闭时间，0 表示不自动关闭。</span>
+    </div>
+
+    <div class="actions">
+      <button id="btnSave" class="btn primary">保存设置</button>
+      <button id="btnTest" class="btn ghost">发送测试链接到 AFD</button>
+      <span id="saveState" class="save-ok"></span>
+    </div>
+  </div>
+
+  <script src="shared.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

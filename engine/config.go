@@ -50,6 +50,10 @@ type Config struct {
 	AutoRetryMax int `json:"auto_retry_max,omitempty"`
 	// Queues v0.23.0: 下载队列 (main 内置, MaxConcurrent=0 不限)。
 	Queues []QueueConf `json:"queues,omitempty"`
+	// QueueSchedules v0.37.0: 队列级周期调度 (每队列一条, Name 对应
+	// conf.Queues 或内置 main; 启用规则到点自动恢复/暂停整队列, 支持跨
+	// 午夜, 见 queue_schedule.go)。空 = 无调度 (全部手动管理)。
+	QueueSchedules []QueueSchedule `json:"queue_schedules,omitempty"`
 	// SiteAuths v0.23.0: 站点认证库 (按 host 记请求头, 新任务自动带)。
 	SiteAuths []SiteAuth `json:"site_auths,omitempty"`
 	// AutoCategory v0.23.0: 按扩展名自动归档到下载根子目录 (默认目录时生效)。
@@ -249,4 +253,16 @@ type QueueConf struct {
 type SiteAuth struct {
 	Host    string            `json:"host"`
 	Headers map[string]string `json:"headers"`
+}
+
+// QueueSchedule v0.37.0: 队列级周期调度 (IDM Scheduler 的队列语义) ——
+// 到启动时刻自动恢复该队列的任务, 到停止时刻自动暂停。Start/Stop 为
+// "HH:MM" (本地时区); Stop < Start = 跨午夜 (22:00-06:00 = 22 点到次日
+// 6 点); Start == Stop 视为无效 (想要全天用 00:00-23:59)。
+// Enabled=false 的规则仅存档, 巡回跳过。Name 对应既有队列 (main 也允许)。
+type QueueSchedule struct {
+	Name    string `json:"name"`
+	Start   string `json:"start,omitempty"`
+	Stop    string `json:"stop,omitempty"`
+	Enabled bool   `json:"enabled"`
 }

@@ -1649,7 +1649,9 @@ function renderDetail() {
             <span>${fmtSize(p.bytes)} · ${p.segs} 段</span>${health}${nodeBtn}
             <span style="margin-left:auto;width:160px"><div class="bar" style="height:5px"><div class="seg ${srcColor(i)}" style="width:${(p.bytes / Math.max(1, d.done) * 100).toFixed(1)}%"></div></div></span></div>`;
         }).join("")
-      : `<div class="srcrow"><span class="sw one"></span><span>${srcLabels.length || 1} 源</span></div>`;
+      : d.proto === "BT/磁力"
+        ? `<div class="srcrow"><span class="sw one"></span><span>BT/磁力 · Peer/做种动态见「日志」页签</span></div>`
+        : `<div class="srcrow"><span class="sw one"></span><span>${srcLabels.length || 1} 源</span></div>`;
     $("#dt-ov").innerHTML = `<div class="card">
       <div class="pbar-lg${pct < 25 ? " pct-low" : ""}">
         <div class="pfill-lg" style="width:${pct.toFixed(1)}%"></div>
@@ -1752,7 +1754,7 @@ let dlgActiveQuery = ""; // 新建对话框: 已提示"已在下载"的链接 (�
 $("#dlg-urls").addEventListener("input", function () {
   const v = this.value.trim(), badge = $("#dlg-proto");
   if (!v) { badge.textContent = "自动识别: 粘贴链接后检测"; dlgActiveQuery = ""; return; }
-  if (v.startsWith("magnet:")) badge.textContent = "暂不支持: BT / 磁力 (规划中)";
+  if (v.startsWith("magnet:")) badge.textContent = "自动识别: BT/磁力 (单文件种子)";
   else if (v.startsWith("ftp://")) badge.textContent = "自动识别: FTP 单源 + 断点续传";
   else if (v.startsWith("sftp://")) badge.textContent = "暂不支持: SFTP (规划中)";
   else if (v.startsWith("http")) {
@@ -1788,10 +1790,11 @@ $("#dlg-ok").addEventListener("click", async () => {
 });
 async function dlgOkGo() {
   // 多源: 每行一个链接 → 一个任务带多个源, 分段摊给各源并发拉
+  // v0.37.0: 磁力链接已支持 (BT 引擎) — 与 http/ftp 同路提交
   const lines = $("#dlg-urls").value.split(/\n/).map(s => s.trim()).filter(Boolean);
   if (!lines.length) { toast("请先粘贴下载链接"); return; }
-  const bad = lines.filter(u => !u.startsWith("http") && !u.startsWith("ftp://"));
-  if (bad.length) { toast("仅支持 http(s)/ftp 链接 (BT/磁力 规划中)"); return; }
+  const bad = lines.filter(u => !u.startsWith("http") && !u.startsWith("ftp://") && !u.startsWith("magnet:"));
+  if (bad.length) { toast("无法识别的链接协议 (支持 http/ftp/磁力)"); return; }
   // v0.27.0: 同一链接只允许一个进行中任务 —— 已在下载的行跳过并提示
   // v0.28.0: 全部都在下载 → 不再只是拒绝, 而是**认领**正在进行的任务:
   // 跳到下载页打开它的详情 (IDM 语义: 点下载看到的就是那个正在下的任务)
@@ -1840,6 +1843,22 @@ function dlgAdvOpts() {
 
 async function startFromDlg(lines, adv) {
   adv = adv || { headers: "", startAt: "", used: false };
+  // v0.37.0: 磁力行 → BT 引擎 (与 http/ftp 行同路提交; 请求头/定时对
+  // 磁力无意义, 有则说明一句)。磁力与普通链接可混合提交。
+  const magnets = lines.filter(u => u.startsWith("magnet:"));
+  const others = lines.filter(u => !u.startsWith("magnet:"));
+  if (magnets.length && adv.used) toast("高级选项 (请求头/定时) 不适用于磁力任务, 已忽略");
+  for (const mg of magnets) {
+    await App.StartMagnet(mg, "", saveDir, 8);
+  }
+  if (!others.length) {
+    toast(magnets.length === 1 ? "BT/磁力任务已创建 · 正在获取种子元数据" : `已创建 ${magnets.length} 个 BT/磁力任务`);
+    $("#new-dlg").hidden = true;
+    showView("dl");
+    await pollTasks();
+    return;
+  }
+  lines = others;
   if (lines.length === 1) {
     await App.StartURLAsAdvanced(lines[0], "", saveDir, 8, "", adv.headers, adv.startAt);
     toast(adv.startAt ? "定时任务已创建 · 到点自动开始" : "任务已创建 · 分段下载已开始");
@@ -1895,6 +1914,18 @@ async function openConfirm(lines, adv) {
   if (!confirmCtx || confirmCtx.seq !== seq) return;
   const activeWarn = activeName ? `该链接正在下载中 (「${activeName}」) — 点「开始下载」将直接定位该任务, 不会重复创建` : "";
   if (activeWarn) $("#cf-warn").textContent = activeWarn;
+  // v0.37.0: 磁力链接不走 ProbeURL (BT 任务无远端文件可探 — 元数据在
+  // 开始后由 BT 引擎获取), 直接给出 BT 说明并放开按钮。
+  if (lines[0].startsWith("magnet:")) {
+    if (!$("#cf-name").value.trim()) {
+      $("#cf-name").value = magnetNameOf(lines[0]);
+    }
+    $("#cf-size").textContent = "BT/磁力任务 · 大小在开始后由种子元数据确定";
+    $("#cf-range").textContent = "BT/磁力";
+    $("#cf-warn").textContent = activeWarn;
+    $("#cf-ok").disabled = false;
+    return;
+  }
   try {
     const p = await App.ProbeURL(lines[0]);
     if (!confirmCtx || confirmCtx.seq !== seq) return; // 已取消/已被新复制取代
@@ -1957,13 +1988,25 @@ $("#cf-ok").addEventListener("click", async () => {
       return;
     }
     if (lines.length > 1) {
-      const sources = lines.map(u => {
-        let host = u;
-        try { host = new URL(u).host; } catch (e) {}
-        return { url: u, label: host, kind: "url" };
-      });
-      await App.StartMultiTask(name || "多源任务", sources, saveDir, conns);
-      toast("任务已创建 · " + sources.length + " 源并发下载");
+      // v0.37.0: 磁力行 → BT 引擎, 其余行 → 多源合并 (混合粘贴同批提交)
+      const magnets = lines.filter(u => u.startsWith("magnet:"));
+      const others = lines.filter(u => !u.startsWith("magnet:"));
+      for (const mg of magnets) {
+        await App.StartMagnet(mg, "", saveDir, conns);
+      }
+      if (others.length) {
+        const sources = others.map(u => {
+          let host = u;
+          try { host = new URL(u).host; } catch (e) {}
+          return { url: u, label: host, kind: "url" };
+        });
+        await App.StartMultiTask(name || "多源任务", sources, saveDir, conns);
+      }
+      toast("已创建 " + lines.length + " 个任务" + (magnets.length ? " · 磁力任务正在获取种子元数据" : ""));
+    } else if (url.startsWith("magnet:")) {
+      // v0.37.0: 磁力 → StartMagnet (用户在确认框改的名作为任务名, 空 = dn 兜底)
+      await App.StartMagnet(url, name, saveDir, conns);
+      toast("BT/磁力任务已创建 · 正在获取种子元数据");
     } else {
       await App.StartURLAsAdvanced(url, name, saveDir, conns, policy, adv.headers, adv.startAt);
       toast("任务已创建 · 分段下载已开始");
@@ -2008,15 +2051,17 @@ let batchSort = { key: null, dir: 1 }; // key ∈ null|"name"|"size"|"ext"; null
 let batchQuery = "";
 let batchAnchor = null;
 
-// extractURLs: 从任意文本提取 http(s) 链接 —— 段落/聊天记录/文档整段
-// 粘贴也行; 断点按常见边界字符 (引号/尖括号/中文标点/空白) 截断。
+// extractURLs: 从任意文本提取 http(s)/ftp/磁力 链接 —— 段落/聊天记录/文档
+// 整段粘贴也行; 断点按常见边界字符 (引号/尖括号/中文标点/空白) 截断。
 // v0.34.0: 与引擎 ExtractURLs 语义对齐 (此前分叉: 合法 URL 含 ()/,/; 被
 // 截断、IPv6 方括号 host 提不出、无 100 上限) —— 批量粘贴与剪贴板 prefill
 // 的二道手解析不再产出坏 URL。实现镜像 extract.go: 方括号 host 先抓占位,
 // 尾部标点剥离 + 括号配平, 按文本顺序, 上限 100。
+// v0.37.0: 增加磁力链接 (magnet:?xt=...) 提取 — BT 引擎已开放。
 function extractURLs(text) {
   const general = /(?:https?|ftp):\/\/[^\s<>"'）】\]]+/g;
   const bracket = /https?:\/\/\[[^\]\s]+\](?::\d+)?[^\s<>"'）】]*/g;
+  const magnetRe = /magnet:\?xt=urn:(?:btih|btmh):[^\s<>"'）】\]]+/gi;
   const trim = (u) => {
     u = u.replace(/[.,;:、。，'"」』]+$/, "");
     while (u.endsWith(")") && (u.match(/\(/g) || []).length < (u.match(/\)/g) || []).length) u = u.slice(0, -1);
@@ -2032,8 +2077,16 @@ function extractURLs(text) {
     found.push({ start: m.index, u: m[0] });
     rest = rest.slice(0, m.index) + " ".repeat(m[0].length) + rest.slice(m.index + m[0].length);
   }
+  magnetRe.lastIndex = 0;
+  const magnetHits = [];
+  while ((m = magnetRe.exec(rest)) !== null) {
+    magnetHits.push({ start: m.index, u: m[0] });
+    rest = rest.slice(0, m.index) + " ".repeat(m[0].length) + rest.slice(m.index + m[0].length);
+    magnetRe.lastIndex = 0; // rest 被重写, 游标复位
+  }
   general.lastIndex = 0;
   while ((m = general.exec(rest)) !== null) found.push({ start: m.index, u: m[0] });
+  for (const h of magnetHits) found.push({ start: h.start, u: h.u });
   found.sort((a, b) => a.start - b.start);
   const out = [];
   const seen = new Set();
@@ -2045,12 +2098,25 @@ function extractURLs(text) {
 }
 
 // fileNameOf: 从 URL 推断文件名 (解码 path 末段; 空回退 host)
+// v0.37.0: 磁力链接取 dn 参数, 无 dn 回退 bt-<hash 前 8 位>。
 function fileNameOf(u) {
+  if (typeof u === "string" && u.startsWith("magnet:")) return magnetNameOf(u);
   try {
     const p = new URL(u).pathname.split("/").filter(Boolean).pop() || "";
     const d = decodeURIComponent(p);
     return d && d.length <= 120 ? d : new URL(u).host;
   } catch (e) { return u; }
+}
+
+// magnetNameOf: 磁力链接的展示名 (dn 参数优先, 回退 bt-<hash8>; 解析失败返回空)。
+function magnetNameOf(u) {
+  try {
+    const q = new URLSearchParams(u.split("?")[1] || "");
+    const dn = (q.get("dn") || "").trim();
+    if (dn) return dn;
+    const m = (u.match(/urn:(?:btih|btmh):([0-9a-zA-Z]+)/) || [])[1] || "";
+    return m ? "bt-" + m.slice(0, 8) : "";
+  } catch (e) { return ""; }
 }
 
 // extOf: 小写扩展名 (无点 = ""; url 参数污染的末端忽略)
@@ -2106,7 +2172,7 @@ function batchParse() {
   const all = extractURLs($("#batch-urls").value);
   const urls = all.slice(0, 100);
   if (all.length > 100) toast(`链接过多, 已取前 100 条 (共 ${all.length} 条)`);
-  if (!urls.length) { toast("文本里没有 http/https 链接"); return; }
+  if (!urls.length) { toast("文本里没有可识别的链接 (http/ftp/磁力)"); return; }
   batchItems = urls.map(u => ({
     url: u, name: fileNameOf(u), ext: extOf(u),
     size: null, checked: true, probing: true,
@@ -2149,6 +2215,13 @@ async function startBatchProbe(seq) {
     while (cursor < list.length) {
       if (seq !== batchProbeSeq) return; // 对话框重开/重解析 → 作废
       const it = list[cursor++];
+      // v0.37.0: 磁力链接不探测 (无远端文件可探) — 名字取 dn, 大小未知
+      if (it.url.startsWith("magnet:")) {
+        it.size = 0;
+        it.probing = false;
+        if (seq === batchProbeSeq) renderBatchList();
+        continue;
+      }
       try {
         const p = await App.ProbeURL(it.url);
         it.size = p.size > 0 ? p.size : 0;
@@ -2391,7 +2464,7 @@ async function batchOkGo() {
     if (!urls.length) { toast("请先勾选要下载的文件"); return; }
   } else {
     urls = batchURLs();
-    if (!urls.length) { toast("请先粘贴下载链接 (http/https)"); return; }
+    if (!urls.length) { toast("请先粘贴下载链接 (http/https/磁力)"); return; }
   }
   // v0.27.0: 已在下载中的链接跳过不重复建
   const active = [];
@@ -2410,18 +2483,29 @@ async function batchOkGo() {
   // v0.25.5: 任务先行 —— 后端立即建任务入列 (探测转后台), 列表马上有行
   toast("正在创建 " + n + " 个任务…" + (active.length ? ` (${active.length} 条正在下载中已跳过)` : ""));
   batchProbeSeq++;
-  App.StartURLBatch(urls, saveDir, 8).then(results => {
-    const fail = results.filter(r => r.err);
-    // v0.25.5: 失败要给原因 (重名已在列表/磁盘不足), 别让用户对着空列表猜
-    const reason = fail.length ? " · " + (fail[0].err || "").slice(0, 60) + (fail.length > 1 ? ` 等 ${fail.length} 条` : "") : "";
-    toast("已创建 " + (results.length - fail.length) + " / " + results.length + " 个任务" + reason);
-    pollTasks();
-  }).catch(err => { toast("批量导入失败: " + err); });
+  // v0.37.0: 磁力行 → BT 引擎 (StartMagnet), 其余行 → 批量 HTTP 导入
+  const magnets = urls.filter(u => u.startsWith("magnet:"));
+  const others = urls.filter(u => !u.startsWith("magnet:"));
+  (async () => {
+    for (const mg of magnets) {
+      try { await App.StartMagnet(mg, "", saveDir, 8); } catch (err) { toast("磁力添加失败: " + String(err).slice(0, 80)); }
+    }
+  })();
+  if (others.length) {
+    App.StartURLBatch(others, saveDir, 8).then(results => {
+      const fail = results.filter(r => r.err);
+      // v0.25.5: 失败要给原因 (重名已在列表/磁盘不足), 别让用户对着空列表猜
+      const reason = fail.length ? " · " + (fail[0].err || "").slice(0, 60) + (fail.length > 1 ? ` 等 ${fail.length} 条` : "") : "";
+      toast("已创建 " + (results.length - fail.length) + " / " + results.length + " 个任务" + reason);
+      pollTasks();
+    }).catch(err => { toast("批量导入失败: " + err); });
+  }
   await pollTasks();
 }
 
 function batchURLs() {
-  return $("#batch-urls").value.split(/\n/).map(s => s.trim()).filter(s => /^(?:https?|ftp):\/\//.test(s));
+  // v0.37.0: 磁力链接放行 (BT 引擎) — 输入模式全量提交兜底也认磁力
+  return $("#batch-urls").value.split(/\n/).map(s => s.trim()).filter(s => /^(?:(?:https?|ftp):\/\/|magnet:\?xt=)/.test(s));
 }
 
 // 剪贴板监视 (v0.29.0, IDM 同款): 后端检测到链接 → 自动弹出「添加下载任务」框
@@ -2434,26 +2518,25 @@ function batchURLs() {
 let lastClipSig = "";
 window.runtime?.EventsOn?.("clipboard:urls", async (urls) => {
   if (!Array.isArray(urls) || !urls.length) return;
-  // v0.35.4: 磁力链接明确提示 (引擎现在会提取 magnet, 旧版静默丢弃 →
-  // 用户复制磁力链毫无反应)。BT/磁力引擎规划中, 至少说清原因。
+  // v0.37.0: 磁力链接已支持 (BT 引擎) — 与普通链接同路: 单链接确认框,
+  // 多链接批量勾选; 混合时提示一句 (不再有"规划中"拦截)。
   const magnets = urls.filter(u => u.startsWith("magnet:"));
   const others = urls.filter(u => !u.startsWith("magnet:"));
-  if (magnets.length) {
-    toast(`检测到 ${magnets.length} 个磁力链接 · BT/磁力引擎规划中, 暂不支持`);
-    if (!others.length) return;
+  if (magnets.length && others.length) {
+    toast(`检测到 ${magnets.length} 个磁力链接 · 与其它链接一起进入添加流程`);
   }
   const sig = urls.join("\n");
   if (sig === lastClipSig && (curView === "batch" || !$("#confirm-dlg").hidden)) return;
   lastClipSig = sig;
-  if (others.length === 1) {
+  if (urls.length === 1) {
     // v0.34.1: 链接已有进行中任务 → 不弹框直接定位 (IDM 语义: 点开始看到
     // 的就是那个任务)。旧版弹一个"已在下载中"警示框挡在前面, 点开始也只
     // 是定位 —— 纯噪音。v0.36.0: 收敛到 claimActiveTask。
-    if (await claimActiveTask(others[0])) return;
-    await openConfirm(others);
+    if (await claimActiveTask(urls[0])) return;
+    await openConfirm(urls);
     return;
   }
-  openBatch(others);
+  openBatch(urls);
 });
 // 全部完成 + 设置了关机 → 提示 60 秒缓冲
 window.runtime?.EventsOn?.("all-done:shutdown", (data) => {
@@ -3250,17 +3333,20 @@ setInterval(async () => {
 // 第二实例 = IPC 转发到首实例 → 实时 "cli:add"。
 function handleCliRequest(req) {
   if (!req || !Array.isArray(req.urls) || !req.urls.length) return;
-  const magnets = req.urls.filter(u => u.startsWith("magnet:"));
-  const usable = req.urls.filter(u => !u.startsWith("magnet:"));
-  if (magnets.length) toast(magnets.length + " 个磁力链接经命令行带入 · BT/磁力引擎规划中, 暂不支持");
-  if (!usable.length) return;
+  // v0.37.0: 磁力链接已支持 — 与普通链接同路 (静默直接建任务 / 非静默
+  // 走确认框与批量页)。
+  const usable = req.urls;
   if (req.silent) {
     // /a 或 /n: 免确认直接建任务 (不唤窗, 托盘后台添加 —— IDM 同款)
     (async () => {
       let okN = 0;
       for (const u of usable) {
         try {
-          await App.StartURLAsAdvanced(u, usable.length === 1 ? (req.name || "") : "", req.dir || "", 8, "", "", "");
+          if (u.startsWith("magnet:")) {
+            await App.StartMagnet(u, usable.length === 1 ? (req.name || "") : "", req.dir || "", 8);
+          } else {
+            await App.StartURLAsAdvanced(u, usable.length === 1 ? (req.name || "") : "", req.dir || "", 8, "", "", "");
+          }
           okN++;
         } catch (e) {
           toast("命令行添加失败: " + String(e).slice(0, 80));
@@ -3400,6 +3486,26 @@ async function renderSched() {
         <label style="color:var(--muted);font-size:11px">并发 <input class="tinput" data-qlimit="${esc(q.name)}" value="${q.max_concurrent || 0}" style="width:64px;height:26px;padding:0 6px"></label>
         ${q.name === "main" ? '<span class="pill">默认</span>' : '<button class="btn" data-qdel="${esc(q.name)}" style="padding:1px 8px;font-size:10px">删除</button>'}
       </div>`).join("");
+    // 队列调度规则区 (v0.37.0, IDM Scheduler 队列语义): main + 自定义队列
+    // 每队列一行 = 启用勾选 + 起止时刻 (type=time) + 保存; 已有规则可清除。
+    // 到点由引擎巡回自动恢复/暂停整队列 (窗口内自动继续 / 窗口外自动暂停)。
+    const qsch = (App.QueueSchedules ? await App.QueueSchedules() : null) || [];
+    $("#qs-count").textContent = qsch.filter(r => r.enabled).length + " 条生效";
+    const ruleOf = n => qsch.find(r => r.name === n);
+    const qnames = ["main", ...qs.filter(q => q.name && q.name !== "main").map(q => q.name)];
+    $("#qs-rules").innerHTML = qnames.map(n => {
+      const r = ruleOf(n) || {};
+      return `
+      <div style="display:flex;gap:8px;align-items:center;padding:4px 6px;border-bottom:1px solid var(--border);font-size:12px">
+        <b style="width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(n)}</b>
+        <label style="display:flex;align-items:center;gap:4px;color:var(--muted);font-size:11px;flex:none;cursor:pointer"><input type="checkbox" data-qsenabled="${esc(n)}" ${r.enabled ? "checked" : ""} style="accent-color:var(--brand);cursor:pointer">启用</label>
+        <input type="time" class="tinput qs-time" data-qsstart="${esc(n)}" value="${esc(r.start || "")}">
+        <span style="color:var(--muted);flex:none">→</span>
+        <input type="time" class="tinput qs-time" data-qsstop="${esc(n)}" value="${esc(r.stop || "")}">
+        <button class="btn" data-qssave="${esc(n)}" style="padding:1px 8px;font-size:10px;flex:none">保存</button>
+        ${ruleOf(n) ? `<button class="btn" data-qsdel="${esc(n)}" style="padding:1px 8px;font-size:10px;flex:none">清除</button>` : ""}
+      </div>`;
+    }).join("");
   } catch (e) {}
   const sched = tasks.filter(t => t.status === "scheduled");
   $("#sched-tasks-cnt").textContent = sched.length + " 个";
@@ -3445,6 +3551,30 @@ $("#sched-q-add").addEventListener("click", async () => {
   const name = $("#sched-q-name").value.trim();
   if (!name) { toast("填队列名"); return; }
   try { await App.AddQueue(name, parseInt($("#sched-q-limit").value, 10) || 0); toast("队列已添加"); $("#sched-q-name").value = ""; renderSched(); } catch (err) { toast("失败: " + err); }
+});
+// 队列调度规则: 保存 / 清除 (v0.37.0) —— 启停时刻 "HH:MM" 由 <input type=time>
+// 原生给出; 起止任一为空视为没填 (不静默当规则删)。
+$("#qs-rules").addEventListener("click", async (e) => {
+  const save = e.target.closest("[data-qssave]");
+  if (save) {
+    const name = save.dataset.qssave;
+    const row = save.closest("div");
+    const start = row.querySelector("[data-qsstart]").value;
+    const stop = row.querySelector("[data-qsstop]").value;
+    const enabled = row.querySelector("[data-qsenabled]").checked;
+    if (!start || !stop) { toast("起止时刻都要填 (HH:MM)"); return; }
+    try {
+      await App.SetQueueSchedule({ name, start, stop, enabled });
+      toast(enabled ? `队列调度已启用: ${name} ${start}-${stop} (窗口内自动继续 / 窗口外自动暂停)` : `队列调度已保存 (未启用): ${name}`);
+      renderSched();
+    } catch (err) { toast("保存失败: " + err); }
+    return;
+  }
+  const del = e.target.closest("[data-qsdel]");
+  if (del) {
+    try { await App.RemoveQueueSchedule(del.dataset.qsdel); toast("队列调度已清除 (恢复手动管理)"); renderSched(); }
+    catch (err) { toast("清除失败: " + err); }
+  }
 });
 $("#sched-speed-apply").addEventListener("click", async () => {
   try {

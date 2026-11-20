@@ -70,6 +70,8 @@ export function ProbeURL(arg1:string):Promise<engine.URLProbeView>;
 
 export function ProxyURL():Promise<string>;
 
+export function QueueSchedules():Promise<Array<engine.QueueSchedule>>;
+
 export function Queues():Promise<Array<engine.QueueConf>>;
 
 export function RebuildDownload(arg1:string,arg2:Array<string>,arg3:string,arg4:number):Promise<string>;
@@ -79,6 +81,8 @@ export function RememberedURL():Promise<string>;
 export function RemoveHistoryItem(arg1:string):Promise<void>;
 
 export function RemoveQueue(arg1:string):Promise<void>;
+
+export function RemoveQueueSchedule(arg1:string):Promise<void>;
 
 export function RemoveSiteAuth(arg1:string):Promise<void>;
 
@@ -132,6 +136,8 @@ export function SetProxyURL(arg1:string):Promise<void>;
 
 export function SetQueueLimit(arg1:string,arg2:number):Promise<void>;
 
+export function SetQueueSchedule(arg1:engine.QueueSchedule):Promise<void>;
+
 export function SetSiteAuth(arg1:string,arg2:string):Promise<void>;
 
 export function SetSpeedLimitMBps(arg1:number):Promise<void>;
@@ -153,6 +159,8 @@ export function SiteAuths():Promise<Array<engine.SiteAuth>>;
 export function SpeedTestAll():Promise<Array<engine.NodeSpeedView>>;
 
 export function StartHLS(arg1:string,arg2:string,arg3:string,arg4:number,arg5:string):Promise<string>;
+
+export function StartMagnet(arg1:string,arg2:string,arg3:string,arg4:number):Promise<string>;
 
 export function StartMultiTask(arg1:string,arg2:Array<engine.Source>,arg3:string,arg4:number):Promise<string>;
 

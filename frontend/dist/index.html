@@ -375,7 +375,7 @@
           <div class="setrow" id="set-multisrc"><div><div class="lab">HTTP 多源调度</div><div class="desc">多个来源分段并发 · 已支持</div></div><span class="badge-on"><span class="dot ok-dot"></span>已支持</span></div>
           <div class="setrow"><div><div class="lab">HLS / m3u8</div><div class="desc">点 .m3u8 链接自动按流下载 · 已支持 (直播流不支持)</div></div><span class="badge-on"><span class="dot ok-dot"></span>已支持</span></div>
           <div class="setrow"><div><div class="lab">FTP</div><div class="desc">单源 + 断点续传 (ftp:// 链接) · 已支持</div></div><span class="badge-on"><span class="dot ok-dot"></span>已支持</span></div>
-          <div class="setrow"><div><div class="lab">BT / 磁力</div><div class="desc">内嵌 BT 引擎 · 做种回馈</div></div><span class="pill">规划中</span></div>
+          <div class="setrow"><div><div class="lab">BT / 磁力</div><div class="desc">内嵌 BT 引擎 · 单文件种子 (多文件暂不支持) · 已支持</div></div><span class="badge-on"><span class="dot ok-dot"></span>已支持</span></div>
           <div class="setrow"><div><div class="lab">SFTP</div><div class="desc">SSH 通道传输 · 需额外依赖</div></div><span class="pill">规划中</span></div>
         </div>
         <div class="sec">服务器</div>
@@ -450,6 +450,9 @@
           <input class="tinput" id="sched-q-limit" placeholder="并发 (0=不限)" style="width:110px;height:30px">
           <button class="btn" id="sched-q-add" style="padding:3px 10px;font-size:11px">添加队列</button>
         </div>
+        <div class="flabel"><span>队列调度 (到点自动恢复/暂停整队列)</span><span class="pill" id="qs-count">0 条生效</span></div>
+        <div id="qs-rules" style="margin-bottom:6px"></div>
+        <div id="qs-hint" style="font-size:11px;color:var(--muted);margin-bottom:12px">窗口内自动继续该队列全部暂停任务, 窗口外自动暂停在跑/排队任务 (含跨午夜, 如 22:00-06:00 = 夜里 10 点到次日 6 点)。两次自动动作之间可随时手动暂停/继续, 下次窗口翻转按规则接管。</div>
         <div class="flabel"><span>计划限速 (每行一条: 开始-结束 速率MB/s, 支持跨午夜)</span><span class="pill" id="sched-speed-now"></span></div>
         <textarea class="tarea" id="sched-speed" rows="3" style="min-height:52px;font-family:Consolas,monospace" placeholder="09:00-18:00 2&#10;22:00-08:00 0"></textarea>
         <div style="display:flex;gap:8px;margin-top:8px;align-items:center">

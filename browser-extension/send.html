@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>AFD 发送桥</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body class="tabmode">
+  <header class="head">
+    <div class="head-title">
+      <span class="logo-dot"></span>
+      <span>AFD 发送桥</span>
+    </div>
+    <div class="head-actions">
+      <button id="btnResend" class="icon-btn">重新发送</button>
+      <button id="btnClose" class="icon-btn">关闭页面</button>
+    </div>
+  </header>
+
+  <div id="statusBar" class="status">正在准备发送…</div>
+
+  <div class="hint">
+    AFD 客户端对每条链接都会弹出确认对话框，请逐条确认；不想下载的那条直接取消即可。
+    若提示无法打开 <b>afd://</b> 链接，说明 AFD 客户端尚未运行或协议未注册。
+  </div>
+
+  <div id="progressWrap" class="progress-wrap hidden">
+    <div id="progressBar" class="progress-bar"></div>
+  </div>
+
+  <main id="itemList" class="list"></main>
+
+  <footer class="foot">
+    <span id="footInfo"></span>
+    <span id="countdown" class="countdown"></span>
+  </footer>
+
+  <script src="shared.js"></script>
+  <script src="send.js"></script>
+</body>
+</html>

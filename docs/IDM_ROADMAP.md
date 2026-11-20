@@ -1060,3 +1060,51 @@ UNC 下载目录 (GetDiskFreeSpaceExW 兼容) / 长路径 (Go os 包自动 \?\ �
 - 无新增 Wails 绑定 (全程事件交付, 绕开 wails 2.17.1 绑定不重生成的坑)。
 
 回归: cli_test.go 7 组 (解析形态/多链接/静默/URL=保护/无请求/IPC 往返)。
+
+### 二·四十二 (v0.37.0) —— 对照 IDM 全功能报告的批量补齐 (三子代理并行)
+
+对照 IDM 的功能缺口清单 (下载列表/站点抓取/队列调度/BT/命令行/浏览器接管),
+本批次四路并行交付:
+
+**1. afd:// URL 协议处理器** (浏览器接管基座)
+- `afd://download?url=<enc>&name=<enc>&dir=<enc>` → 解析为 CLIRequest。
+  **安全铁律: 永远非静默** —— 网页可触发该协议, 静默添加=变相 drive-by
+  下载; 链接里带 silent/a/n 参数一律无效 (afdproto.go)。
+- 三处注册同键幂等互覆盖: 运行时自注册 (HKCU\Software\Classes\afd,
+  每次启动重写, exe 换路径自愈) / 安装包 [Registry] (卸载自清) /
+  手动 afd-protocol.reg (便携版)。注册失败静默不影响启动。
+- 真机 e2e: 经注册表唤起 → 第二实例转发 → 首实例弹确认框 → ProbeURL
+  命中本地探针服务器 (端到端打通)。
+
+**2. 浏览器扩展** (browser-extension/, MV3 原生 JS 无构建链)
+- 右键: 链接/媒体/整页抓取; 抓取面板按扩展名 + "疑似媒体"分组过滤 +
+  勾选批量发送; options 页存默认目录/扩展名/间隔。
+- 权限最小集 (contextMenus/storage/activeTab/scripting) —— MV3 做不到
+  downloads 级接管, 明确不做; 媒体嗅探 = 扩展名 + m3u8/mpd 查询串特征 +
+  video/audio/source 标签 (IDM 视频嗅探的轻量版)。
+- selfcheck.js 静态自检 36 项通过 (manifest 结构/资源存在/JS 语法/菜单 id
+  无重复)。
+
+**3. 队列级周期调度** (IDM Scheduler 队列语义)
+- 每队列一条规则: 启用 + 起止 "HH:MM" (支持跨午夜 22:00-06:00), 持久化
+  在 config.queue_schedules; 30s 巡回, 窗口内自动继续该队列暂停任务,
+  窗口外自动暂停该队列在跑任务; lastInWindow 防巡回风暴; 非法规则惰性。
+- 调度面板新增队列规则区 (qs-* 前缀), 3 个新绑定 + 手工补 wailsjs shim。
+- 语义取舍: 翻转以队列为单位整体接管 (含用户手动暂停), error/scheduled/
+  done 不碰。
+
+**4. BT/磁力** (engine/bt.go, anacrolix/torrent v1.61.1)
+- 打破"纯标准库"惯例 (服务端同款依赖); 单文件种子 → 落盘 outPath,
+  多文件种子明确拒绝; 元数据 30s 超时; 暂停/续传复用 piece 缓存目录。
+- 共享 BT 客户端懒创建 (无 BT 任务不开 DHT, 不空跑公网流量)。
+- `-tags nobt` 提供纯标准库降级构建 (本机 w64devkit 的 cgo/COFF 不兼容
+  时 race 回归用; 镜像服务端 serve_bt_nobt.go 模式)。
+- 依赖影响: exe 12.8MB → 26MB。
+
+**顺带修复 (既有缺陷, 与本批次无关但被 race 门禁暴露)**
+- TestV060_MaxConcurrent_QueuesExtraTask 偶发红 (race 下 4/6 失败):
+  测试假设"第二个任务必然是排队的那个", 但两任务并发探测时谁先探测完
+  谁先抢槽位 → 顺序会翻转。改为先等任务1 down 再起任务2 → 8/8 绿。
+
+**验证**: 引擎全量 (141s) + race 全量 (116s, 0 DATA RACE, -tags nobt) +
+契约测试全绿 + 扩展 selfcheck 36 项 + afd:// 真机端到端 + BT 6 组回归。

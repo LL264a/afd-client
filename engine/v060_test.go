@@ -444,13 +444,26 @@ func TestV060_MaxConcurrent_QueuesExtraTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = id1
+	// v0.37.0: 等第一个任务真正开跑 (down) 再起第二个 —— 旧版两个任务
+	// 并发探测, 谁先探测完谁先抢到槽位, 第二个任务未必是"排队的那个"
+	// (race 模式下顺序会翻转 → 第二个直接开跑, 观测不到 queued → 偶发红)。
+	// 先等 task1 down, 则 task2 必然排队 (槽位已被占)。
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if tv := findTask(m.States(), id1); tv != nil && tv.Status == "down" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if tv := findTask(m.States(), id1); tv == nil || tv.Status != "down" {
+		t.Fatalf("第一个任务应进入下载中, got %+v", tv)
+	}
 	id2, err := m.StartURL(srv.URL+"/two.bin", outDir, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// 第二个任务应排队
-	deadline := time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(5 * time.Second)
 	sawQueued := false
 	for time.Now().Before(deadline) {
 		tv := findTask(m.States(), id2)

@@ -332,6 +332,24 @@ export namespace engine {
 	        this.max_concurrent = source["max_concurrent"];
 	    }
 	}
+	export class QueueSchedule {
+	    name: string;
+	    start?: string;
+	    stop?: string;
+	    enabled: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new QueueSchedule(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.start = source["start"];
+	        this.stop = source["stop"];
+	        this.enabled = source["enabled"];
+	    }
+	}
 	export class ServerCardView {
 	    base: string;
 	    username: string;

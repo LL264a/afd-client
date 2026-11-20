@@ -15,6 +15,12 @@ const path = require("path");
 const html = fs.readFileSync(path.join(__dirname, "dist", "index.html"), "utf8");
 const appjs = fs.readFileSync(path.join(__dirname, "dist", "app.js"), "utf8");
 const css = fs.readFileSync(path.join(__dirname, "dist", "style.css"), "utf8");
+// wails 2.17.1 已知坑: 新增 Go 绑定方法不重新生成 wailsjs shim —— 手工补的
+// 必须真实存在 (App.js 运行时按方法名动态解析, 缺 shim = 前端调用直接报错)。
+const wailsjs =
+  fs.readFileSync(path.join(__dirname, "dist", "wailsjs", "go", "main", "App.js"), "utf8") +
+  fs.readFileSync(path.join(__dirname, "dist", "wailsjs", "go", "main", "App.d.ts"), "utf8") +
+  fs.readFileSync(path.join(__dirname, "dist", "wailsjs", "go", "models.ts"), "utf8");
 
 // ---- 最小 DOM stub: 记录 innerHTML, 记录 querySelector 命中 ----
 const store = {};
@@ -127,6 +133,7 @@ const App = {
   TaskStates: async () => [],
   TaskDetail: async (id) => { const t = (global.__tasks || []).find(x => x.id === id) || {}; return { id, logs: t.logs || [], chunks: t.chunks || [] }; },
   PauseTask() {}, ResumeTask() {}, RemoveTask() {},
+  QueueSchedules: async () => [], SetQueueSchedule: async () => {}, RemoveQueueSchedule: async () => {},
   Disconnect: async () => {},
   ChooseDir: async () => "",
   SetDownloadDir: async () => {},
@@ -576,7 +583,8 @@ setTimeout(() => {
       check(i1 >= 0 && i2 > i1 && i3 > i2, "新建对话框认领路径先收对话框再切视图");
     }
     // --- 剪贴板对齐 IDM: 复制弹添加框, 点开始才下载 (v0.29.0) ---
-    check(appjs.includes('EventsOn?.("clipboard:urls"') && appjs.includes("openConfirm(others)"), "剪贴板单链接 → 自动弹添加框 (magnet 已剔除并单独提示)");
+    // v0.38.0: 磁力链接已支持 — 与普通链接同路 (不再剔除/单独提示)
+    check(appjs.includes('EventsOn?.("clipboard:urls"') && appjs.includes("openConfirm(urls)"), "剪贴板单链接 → 自动弹添加框 (磁力与普通链接同路)");
     check(!appjs.includes("clipboard:auto-added"), "静默自动添加事件已废除");
     check(!appjs.includes("SetClipboardAuto"), "SetClipboardAuto 调用已废除");
     check(appjs.includes('添加下载任务'), "确认框标题改为「添加下载任务」(IDM Add URL 同名)");
@@ -600,7 +608,15 @@ setTimeout(() => {
     // --- v0.35.4 协议矩阵 ---
     check(appjs.includes("自动识别: FTP 单源 + 断点续传"), "FTP 已对外开放 (引擎自 v0.24.0 就有完整客户端)");
     check(appjs.includes("暂不支持: SFTP (规划中)"), "SFTP 仍是规划中 (诚实标注)");
-    check(appjs.includes("BT/磁力引擎规划中, 暂不支持"), "磁力链接明确提示 (不再静默丢弃)");
+    // --- v0.38.0 BT/磁力已支持 (旧"规划中"文案全部退役) ---
+    check(appjs.includes("自动识别: BT/磁力"), "新建对话框磁力徽标改为已支持文案");
+    check(!appjs.includes("BT/磁力引擎规划中"), "磁力'规划中'文案全部退役");
+    check(!appjs.includes("暂不支持: BT / 磁力"), "磁力'暂不支持'徽标退役");
+    check(appjs.includes("App.StartMagnet("), "前端接线 StartMagnet 绑定 (新建/确认/批量/CLI 多入口)");
+    check(appjs.includes("magnetNameOf"), "磁力展示名解析 (dn 参数, 回退 bt-<hash8>)");
+    check(appjs.includes("urn:(?:btih|btmh)"), "extractURLs 支持磁力 (v1 btih / v2 btmh)");
+    check(html.includes("BT / 磁力") && html.includes("已支持"), "设置页协议清单 BT/磁力 行改为已支持");
+    check(wailsjs.includes("StartMagnet"), "wailsjs App.js/App.d.ts 手工补 StartMagnet shim (wails 2.17.1 不重生成)");
     check(html.includes("HLS / m3u8") && html.includes("已支持"), "设置页协议清单含 HLS (引擎早已支持)");
     check(html.includes(">FTP<") || html.includes(">FTP /"), "设置页协议清单含 FTP 行");
     // --- v0.35.3: 详情页取数不得自递归 (旧版 loadDetailExtra 调自己 → 无限 IPC) ---
@@ -636,6 +652,13 @@ setTimeout(() => {
     check(html.includes("sched-dlg") && html.includes("sched-tasks"), "调度面板含定时任务列表");
     check(appjs.includes("CancelTaskSchedule") && appjs.includes("updateSchedBadge"), "取消定时 + 徽章接线");
     check(html.includes("sched-speed") && appjs.includes("SetSpeedSchedule"), "调度面板内可编辑计划限速");
+
+    // --- 队列级周期调度 (v0.37.0, IDM Scheduler 队列语义: 启停时刻接管整队列) ---
+    check(html.includes('id="qs-rules"') && html.includes('id="qs-hint"') && html.includes('id="qs-count"'), "调度面板有队列调度规则区 (qs-rules/qs-hint/qs-count)");
+    check(html.includes("窗口内自动继续") && html.includes("窗口外自动暂停") && html.includes("跨午夜"), "队列调度文案 (含跨午夜语义说明)");
+    check(appjs.includes("App.QueueSchedules") && appjs.includes("App.SetQueueSchedule") && appjs.includes("App.RemoveQueueSchedule"), "app.js 接线队列调度三绑定 (读/存/清除)");
+    check(appjs.includes('type="time"') && appjs.includes("data-qssave") && appjs.includes("data-qsenabled"), "每队列一行: 启用勾选 + time 起止 + 保存按钮");
+    check(wailsjs.includes("QueueSchedules") && wailsjs.includes("SetQueueSchedule") && wailsjs.includes("RemoveQueueSchedule") && wailsjs.includes("engine.QueueSchedule"), "wailsjs shim 已手工补 (App.js/App.d.ts/models.ts)");
 
     console.log(fail === 0 ? "\n全部通过 ✓" : `\n${fail} 项失败`);
     process.exit(fail === 0 ? 0 : 1);

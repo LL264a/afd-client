@@ -138,6 +138,10 @@ export function ProxyURL() {
   return window['go']['main']['App']['ProxyURL']();
 }
 
+export function QueueSchedules() {
+  return window['go']['main']['App']['QueueSchedules']();
+}
+
 export function Queues() {
   return window['go']['main']['App']['Queues']();
 }
@@ -156,6 +160,10 @@ export function RemoveHistoryItem(arg1) {
 
 export function RemoveQueue(arg1) {
   return window['go']['main']['App']['RemoveQueue'](arg1);
+}
+
+export function RemoveQueueSchedule(arg1) {
+  return window['go']['main']['App']['RemoveQueueSchedule'](arg1);
 }
 
 export function RemoveSiteAuth(arg1) {
@@ -262,6 +270,10 @@ export function SetQueueLimit(arg1, arg2) {
   return window['go']['main']['App']['SetQueueLimit'](arg1, arg2);
 }
 
+export function SetQueueSchedule(arg1) {
+  return window['go']['main']['App']['SetQueueSchedule'](arg1);
+}
+
 export function SetSiteAuth(arg1, arg2) {
   return window['go']['main']['App']['SetSiteAuth'](arg1, arg2);
 }
@@ -304,6 +316,10 @@ export function SpeedTestAll() {
 
 export function StartHLS(arg1, arg2, arg3, arg4, arg5) {
   return window['go']['main']['App']['StartHLS'](arg1, arg2, arg3, arg4, arg5);
+}
+
+export function StartMagnet(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['StartMagnet'](arg1, arg2, arg3, arg4);
 }
 
 export function StartMultiTask(arg1, arg2, arg3, arg4) {

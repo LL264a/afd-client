@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "AFD 下载助手",
+  "version": "1.0.0",
+  "description": "把网页里的链接与媒体资源一键送入 AFD 客户端下载 —— IDM 浏览器集成的轻量替代。",
+  "minimum_chrome_version": "102",
+  "permissions": [
+    "contextMenus",
+    "storage",
+    "activeTab",
+    "scripting"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "AFD 下载助手",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

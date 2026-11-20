@@ -22,7 +22,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.36.3"
+const appVersion = "v0.37.0"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -52,6 +52,10 @@ func (a *App) startup(ctx context.Context) {
 	appCtx = ctx
 	watchSecondInstance(a, ctx)
 	startClipboardWatcher(a, func(urls []string) { handleClipboardURLs(a, urls) })
+	// v0.36.4: afd:// URL 协议注册 (HKCU\Software\Classes\afd, 每次启动幂等
+	// 重写, exe 换路径自愈; 与安装包 [Registry] / 手动 .reg 同键互覆盖)。
+	// goroutine 跑 + 失败静默: 注册挂了只丢协议唤起功能, 不影响启动。
+	go registerAfdProtocol()
 	// v0.36.3: 命令行请求下发 —— 首实例带 /d 启动时, 等前端就绪
 	// (frontend:ready) 再发 "cli:add", 免事件时序问题。第二实例经 IPC
 	// 到达的请求由 watchSecondInstance 实时 emit, 不走这里。
@@ -164,6 +168,12 @@ func (a *App) StartURL(rawURL, outDir string, conns int) (string, error) {
 	return a.manager.StartURL(rawURL, outDir, conns)
 }
 
+// StartMagnet v0.38.0: BT/磁力任务 (magnet:?xt=urn:btih:/btmh:, v1/v2 都
+// 接受; 单文件种子落 outDir/name, 多文件种子明确报错)。conns 仅作展示。
+func (a *App) StartMagnet(magnetURI, name, outDir string, conns int) (string, error) {
+	return a.manager.StartMagnet(magnetURI, name, outDir, conns)
+}
+
 // StartMultiTask: 自定义多源任务 (前端把多行 URL 传上来)。
 func (a *App) StartMultiTask(name string, sources []engine.Source, outDir string, conns int) (string, error) {
 	return a.manager.StartMultiTask(name, sources, outDir, conns)
@@ -195,7 +205,7 @@ func (a *App) RemoveTask(id string, deleteFile bool) error {
 }
 
 // PauseAllTasks / ResumeAllTasks: 托盘同款的全局暂停/继续 (前端工具栏用)。
-func (a *App) PauseAllTasks() { a.manager.PauseAll() }
+func (a *App) PauseAllTasks()  { a.manager.PauseAll() }
 func (a *App) ResumeAllTasks() { a.manager.ResumeAll() }
 
 // MoveTask: 调整任务在列表/队列中的位置 (-1 上移 / +1 下移, 只影响排队中的)。
@@ -281,7 +291,9 @@ func (a *App) SetSpeedSchedule(text string) (int, error) {
 }
 
 // SetTaskNodeBlocked v0.19.0: 任务级禁用/启用供流节点。
-func (a *App) SetTaskNodeBlocked(id, host string, blocked bool) error { return a.manager.SetTaskNodeBlocked(id, host, blocked) }
+func (a *App) SetTaskNodeBlocked(id, host string, blocked bool) error {
+	return a.manager.SetTaskNodeBlocked(id, host, blocked)
+}
 
 // CancelTaskSchedule v0.22.0: 取消任务定时 (调度面板用)。
 func (a *App) CancelTaskSchedule(id string) error { return a.manager.CancelTaskSchedule(id) }
@@ -470,23 +482,32 @@ func (a *App) SetAutoRetryMax(n int) error { return a.manager.SetAutoRetryMax(n)
 func (a *App) Queues() []engine.QueueConf { return a.manager.Queues() }
 
 // AddQueue / RemoveQueue / SetQueueLimit: 队列管理 (调度面板)。
-func (a *App) AddQueue(name string, n int) error      { return a.manager.AddQueue(name, n) }
-func (a *App) RemoveQueue(name string) error          { return a.manager.RemoveQueue(name) }
-func (a *App) SetTaskQueue(id, queue string) error    { return a.manager.SetTaskQueue(id, queue) }
+func (a *App) AddQueue(name string, n int) error   { return a.manager.AddQueue(name, n) }
+func (a *App) RemoveQueue(name string) error       { return a.manager.RemoveQueue(name) }
+func (a *App) SetTaskQueue(id, queue string) error { return a.manager.SetTaskQueue(id, queue) }
 
 // SetQueueLimit v0.30.3: 改队列并发上限 (调度面板) —— v0.23.0 起前端就在
 // 调用, 但绑定一直没暴露 (App.SetQueueLimit is not a function, 功能整体失效)。
 func (a *App) SetQueueLimit(name string, n int) error { return a.manager.SetQueueLimit(name, n) }
 
+// QueueSchedules / SetQueueSchedule / RemoveQueueSchedule v0.37.0: 队列级
+// 周期调度 (调度面板) —— 每队列一条启停时刻规则, 到点自动恢复/暂停整队列
+// (支持跨午夜, 见 engine.QueueSchedule / queue_schedule.go)。
+func (a *App) QueueSchedules() []engine.QueueSchedule { return a.manager.QueueSchedules() }
+func (a *App) SetQueueSchedule(rule engine.QueueSchedule) error {
+	return a.manager.SetQueueSchedule(rule)
+}
+func (a *App) RemoveQueueSchedule(name string) error { return a.manager.RemoveQueueSchedule(name) }
+
 // SiteAuths / SetSiteAuth / RemoveSiteAuth: 站点认证库 (设置页)。
-func (a *App) SiteAuths() []engine.SiteAuth             { return a.manager.SiteAuths() }
-func (a *App) SetSiteAuth(host, headers string) error   { return a.manager.SetSiteAuth(host, headers) }
-func (a *App) RemoveSiteAuth(host string) error         { return a.manager.RemoveSiteAuth(host) }
+func (a *App) SiteAuths() []engine.SiteAuth           { return a.manager.SiteAuths() }
+func (a *App) SetSiteAuth(host, headers string) error { return a.manager.SetSiteAuth(host, headers) }
+func (a *App) RemoveSiteAuth(host string) error       { return a.manager.RemoveSiteAuth(host) }
 
 // SetAutoCategory / SetProxyURL / ProxyURL: 分类与代理 (设置页)。
-func (a *App) SetAutoCategory(on bool) error  { return a.manager.SetAutoCategory(on) }
-func (a *App) SetProxyURL(u string) error     { return a.manager.SetProxyURL(u) }
-func (a *App) ProxyURL() string               { return a.manager.ProxyURL() }
+func (a *App) SetAutoCategory(on bool) error { return a.manager.SetAutoCategory(on) }
+func (a *App) SetProxyURL(u string) error    { return a.manager.SetProxyURL(u) }
+func (a *App) ProxyURL() string              { return a.manager.ProxyURL() }
 
 // ExportTasksDialog / ImportTasksDialog: 任务清单导入导出 (文件对话框)。
 func (a *App) ExportTasksDialog() (string, error) {

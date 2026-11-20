@@ -206,6 +206,13 @@ type task struct {
 	// 巡回到点自动启动; 手动「继续」= 立即开始 (清零)。
 	startAt time.Time
 
+	// BT/磁力任务 (v0.37.0, t.mu 保护; 见 bt.go): bt=true = BT 任务 —
+	// 无 sources (不走限速桶/多源/续传校验), 单 worker (btWorker) 经共享
+	// anacrolix client 下载, conns 仅作展示。magnet = 磁力 URI (清单持久化,
+	// 恢复/续传重加)。done 判定 = 占位段 allDone (status 的 t.bt 分支)。
+	bt     bool
+	magnet string
+
 	// blocked v0.19.0 (t.mu 保护): 任务级禁用的节点 host 集合 ("host:port")。
 	// 语义: 不从这些节点拿一个字节 —— 302 指过去立刻拒跟重连入口, 入口源
 	// 自身被禁则选源跳过。用户在详情页看到某节点正忙时手动排除 (区别于

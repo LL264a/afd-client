@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>AFD 下载助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="head">
+    <div class="head-title">
+      <span class="logo-dot"></span>
+      <span id="headText">AFD 下载助手</span>
+    </div>
+    <div class="head-actions">
+      <button id="btnRefresh" class="icon-btn" title="重新扫描本页">刷新</button>
+      <button id="btnOptions" class="icon-btn" title="扩展设置">设置</button>
+    </div>
+  </header>
+
+  <div id="statusBar" class="status">正在扫描本页链接…</div>
+
+  <div id="hintBar" class="hint hidden">
+    发送后每条链接都会在 AFD 客户端弹出确认框，可逐条取消。
+  </div>
+
+  <div id="filterBar" class="filters hidden">
+    <button class="chip active" data-filter="__all">全部</button>
+    <button class="chip media-chip hidden" id="mediaChip" data-filter="__media">疑似媒体</button>
+    <!-- 其余扩展名 chip 由 popup.js 动态生成 -->
+  </div>
+
+  <div id="toolbar" class="toolbar hidden">
+    <label class="select-all">
+      <input type="checkbox" id="checkAll"> 全选
+    </label>
+    <span id="selInfo" class="sel-info">已选 0</span>
+    <button id="btnSendMedia" class="btn ghost hidden" title="把所有疑似媒体加入所选并立即发送">仅发媒体</button>
+    <button id="btnSend" class="btn primary" disabled>发送所选到 AFD</button>
+  </div>
+
+  <main id="linkList" class="list" role="list"></main>
+
+  <footer class="foot">
+    <span id="footInfo"></span>
+  </footer>
+
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

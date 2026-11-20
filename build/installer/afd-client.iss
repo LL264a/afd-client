@@ -10,6 +10,8 @@
 ;   - 客户端正在运行 (托盘下载中) 时: 检测命名互斥量, 提示先退出再装,
 ;     绝不静默杀进程打断下载
 ;   - 可选任务: 桌面快捷方式 (默认勾选) / 开机自启 (默认不勾)
+;   - afd:// URL 协议注册 (v0.36.4, HKCU 每用户; 与运行时自注册/手动 .reg
+;     同键幂等互覆盖; 卸载 uninsdeletekey 自动清除)
 ;   - 卸载只删程序本体; 配置/任务清单/已下载文件在 %USERPROFILE%, 不动
 
 #define MyAppName "AFD 客户端"
@@ -34,6 +36,13 @@ SetupIconFile=..\windows\icon.ico
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+; v0.37.0: 安装器跑 64 位模式 —— 默认 32 位安装器写 HKCU\Software\Classes
+; 会被 WOW64 重定向到 32 位视图, 而 64 位浏览器 (Chrome/Edge) 读的是 64 位
+; 视图 → 协议唤起"装了却没生效"; 同理卸载时 uninsdeletekey 也清不到真身
+; (留下指向已卸载 exe 的僵尸协议项)。x64compatible = x64 + ARM64 上的
+; x64 模拟 (客户端是 amd64)。
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ; 运行中检测: 与 singleinstance_windows.go 的 CreateMutexW 同名
 AppMutex=Local\AFD-Client-v1
@@ -61,6 +70,16 @@ Filename: "{app}\{#MyAppExeName}"; Description: "立即运行 {#MyAppName}"; Fla
 [UninstallRun]
 ; 兜底: 卸载前确保进程退出 (正常路径是 AppMutex 提示用户手动退出)
 Filename: "{cmd}"; Parameters: "/C taskkill /IM {#MyAppExeName} /F 2>nul & exit 0"; Flags: runhidden; RunOnceId: "KillApp"
+
+[Registry]
+; afd:// URL 协议 (v0.36.4): 浏览器/其它程序点击 afd://download?... 唤起客户端
+; 的下载请求, 整条 URL 作为带引号的单参数传给 exe。每用户 HKCU (无需管理员,
+; 两种安装模式都适用); uninsdeletekey 写在根键上, 卸载时整树自动清除。
+; 客户端运行时每次启动也会幂等重写同一批键 (afdproto_windows.go), 便携版
+; 双击运行后同样生效 —— 三处写入值一致, 无冲突。
+Root: HKCU; Subkey: "Software\Classes\afd"; ValueType: string; ValueName: ""; ValueData: "URL:AFD 下载协议"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\afd"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\afd\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 [Code]
 const

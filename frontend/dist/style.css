@@ -574,3 +574,9 @@ body.has-bg .crumbs {
 }
 body.has-bg .crumbs { padding: 6px 10px; }
 body.has-bg .viewhead { padding: 8px 12px; }
+
+/* ---- 队列调度 (v0.37.0): 原生 time 控件 —— 宽度/高度对齐行内其它控件;
+   深色主题 (默认/black/custom) 下 color-scheme: dark 让时钟图标可见,
+   light 主题单独回落 ---- */
+.qs-time { width: 96px; flex: none; height: 26px; padding: 0 4px; line-height: 24px; color-scheme: dark; }
+body[data-theme="light"] .qs-time { color-scheme: light; }

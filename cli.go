@@ -14,6 +14,10 @@ package main
 // 单实例架构下的交付路径: 首实例启动 → os.Args 直接生效; 已有实例运行时
 // → 新进程解析参数后经本地回环端口转发给首实例 (见 singleinstance_windows.go),
 // 首实例经 "cli:add" Wails 事件交付前端 (静默=直接建任务, 非静默=预填对话框)。
+//
+// v0.36.4: 另支持 afd:// 协议链接参数 (浏览器/其它程序经 URL 协议唤起,
+// Windows 把整条链接作为单个 argv 传入) —— 解析见 afdproto.go, 安全铁律
+// 是协议链接永远非静默。
 
 import (
 	"encoding/json"
@@ -44,6 +48,12 @@ func parseCliArgs(args []string) *CLIRequest {
 	req := &CLIRequest{}
 	for i := 0; i < len(args); i++ {
 		a := strings.TrimSpace(args[i])
+		// v0.36.4: afd:// 协议链接 (协议唤起时 Windows 把整条 URL 作为单个
+		// argv 传入, 可能带引号) → 转成请求并入 (永远非静默, 见 afdproto.go)。
+		if r := parseAfdURL(a); r != nil {
+			mergeAfdReq(req, r)
+			continue
+		}
 		if a == "" || (!strings.HasPrefix(a, "/") && !strings.HasPrefix(a, "-")) {
 			continue
 		}
@@ -78,7 +88,13 @@ func parseCliArgs(args []string) *CLIRequest {
 		switch lower {
 		case "d", "url":
 			if u := takeValue(); u != "" {
-				req.URLs = append(req.URLs, u)
+				if r := parseAfdURL(u); r != nil {
+					// v0.36.4: /d 值给了 afd:// 链接 → 展开并入 (含 name/dir)
+					mergeAfdReq(req, r)
+				} else if !isAfdURL(u) {
+					req.URLs = append(req.URLs, u)
+				}
+				// 看着是 afd:// 链接但解析失败 → 丢弃 (协议链接不当下载地址)
 			}
 		case "p", "path", "dir":
 			req.Dir = takeValue()
@@ -96,6 +112,23 @@ func parseCliArgs(args []string) *CLIRequest {
 		req.Name = ""
 	}
 	return req
+}
+
+// mergeAfdReq: 把 afd:// 解析出的请求并入当前请求 (v0.36.4)。
+// dir/name 与 /p /f 同一命名空间: 后到者得, afd 链接没带的字段不覆盖。
+// r.Silent 恒 false (安全铁律) —— 不动 req.Silent: 协议链接本身永远不能
+// 置静默; 命令行 /a 是用户显式意图, 仍然生效。
+func mergeAfdReq(req, r *CLIRequest) {
+	if req == nil || r == nil {
+		return
+	}
+	req.URLs = append(req.URLs, r.URLs...)
+	if r.Dir != "" {
+		req.Dir = r.Dir
+	}
+	if r.Name != "" {
+		req.Name = r.Name
+	}
 }
 
 // cliStartupReq: 首实例启动时的命令行请求 (main 设置; app.startup 在前端

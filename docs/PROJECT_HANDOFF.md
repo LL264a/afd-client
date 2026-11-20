@@ -1,4 +1,4 @@
-# afd-client 项目交接说明 (v0.36.3, 2026-11-20)
+# afd-client 项目交接说明 (v0.37.0, 2026-11-20)
 
 > 给新会话的完整交接: 项目是什么 / 现在什么状态 / 改代码前必读的约束 /
 > 测试防线怎么用 / 遗留清单。新会话开场把本文件喂给 AI 即可续上。
@@ -209,3 +209,18 @@ ISCC → 安装包 + 便携 zip)。注意 PS5.1 读中文 ps1 必须 UTF-8 带 B
 前端 handleCliRequest (静默直建/非静默预填)。解析/协议回归 cli_test.go
 (package main)。无新增绑定方法。浏览器接管的基座 (下一步: afd:// 协议
 处理器 + 浏览器扩展)。
+
+## 十二、v0.37.0 对照 IDM 的批量补齐 (2026-11-20)
+
+afd:// 协议处理器 (运行时/安装包/手动 .reg 三处注册; 永远非静默——网页
+可触发, 静默=drive-by) + 浏览器扩展 (browser-extension/, MV3, selfcheck
+36 项) + 队列级周期调度 (config.queue_schedules, 跨午夜, 调度面板 UI) +
+BT/磁力 (anacrolix/torrent, 单文件种子, 懒创建不空跑 DHT, -tags nobt
+降级构建)。
+
+注意:
+- exe 12.8MB → 26MB (anacrolix 依赖; BT 是唯一非标准库模块)。
+- race 回归用 `go test ./engine/ -race -tags nobt` (本机 w64devkit 的
+  bigobj COFF 与 cgo 不兼容, 与服务端同一约束)。
+- 验证脚本坑: node 的 '/tmp' = C:\tmp, Git Bash 的 /tmp = 用户 Temp ——
+  写/读日志必须同侧 (本次一度误判"协议没通")。

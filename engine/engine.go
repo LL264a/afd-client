@@ -204,6 +204,9 @@ type Manager struct {
 	afterDoneFired atomic.Bool
 	// qActive v0.23.0: 各队列在跑任务数 (多队列并发; m.mu 保护)。
 	qActive map[string]int
+	// qsLastIn v0.37.0: 队列调度巡回记录的"上次窗口态" (per 规则 Name;
+	// 与本次一致不动作 = 防巡回风暴, 见 queue_schedule.go)。
+	qsLastIn map[string]bool
 	// appliedLimit v0.18.0: 当前已生效的限速值 (MB/s) —— 计划限速巡回
 	// 只在变化时换令牌桶 (重建桶重置余量 → 突发)。
 	appliedLimit atomic.Int64
@@ -217,6 +220,11 @@ type Manager struct {
 	serverCardsCache atomic.Pointer[[]ServerCardView]
 	serverCardsAt    atomic.Int64 // 最近一次探测的 UnixNano (0 = 失效)
 	serverCardsMu    sync.Mutex   // single-flight: 并发调用只发一轮探测
+
+	// 共享 BT 客户端 (v0.37.0, bt.go 管理; btMu 串行化懒创建)。
+	// 包装类型避免 engine.go 直接依赖 anacrolix 包。
+	btMu     sync.Mutex
+	btClient *btClient
 }
 
 // nodeNamesEntry: 一台服务器的 "调度目标 host → 节点显示名" 快照。
@@ -253,6 +261,9 @@ type manifestEntry struct {
 	// 段 URL 不落盘 (重启后重拉播放列表重建)。没有这个标志, 半成品 HLS 任务
 	// 恢复成普通分段任务, 续传会把 m3u8 文本当文件写进 .ts 覆盖成品 (P1)。
 	HLS bool `json:"hls,omitempty"`
+	// v0.37.0: BT/磁力任务标志 + 磁力 URI (恢复/续传时重加共享 client)。
+	BT     bool   `json:"bt,omitempty"`
+	Magnet string `json:"magnet,omitempty"`
 }
 
 // NewManager: 创建任务管理器 (加载配置 + 恢复任务清单)。
@@ -285,8 +296,9 @@ func NewManager() (*Manager, error) {
 	m.loadManifest()
 	m.loadHistory()
 	go m.retryLoop()
-	go m.speedLoop() // v0.18.0: 计划限速巡回
-	m.applyProxy()   // v0.23.0: 代理设置生效 // v0.17.0: 自动重试巡回 (进程生命周期)
+	go m.speedLoop()         // v0.18.0: 计划限速巡回
+	go m.queueScheduleLoop() // v0.37.0: 队列级周期调度巡回 (queue_schedule.go)
+	m.applyProxy()           // v0.23.0: 代理设置生效 // v0.17.0: 自动重试巡回 (进程生命周期)
 	return m, nil
 }
 
@@ -988,6 +1000,7 @@ func (m *Manager) saveManifest() {
 			ChunkSize: t.chunkSize, StartAt: t.startAt,
 			Queue: t.queue, ExpectSHA: t.expectSHA256,
 			HLS: len(t.hls) > 0,
+			BT: t.bt, Magnet: t.magnet, // v0.37.0: BT 任务标志与磁力链
 		}
 		if isDone {
 			e.Done = true
@@ -1105,6 +1118,35 @@ func (m *Manager) loadManifest() {
 			continue
 		}
 		m.mu.Unlock()
+
+		// v0.37.0: BT 任务恢复 —— 占位段形态 (size 从清单带出, GotInfo 前为
+		// 0), 暂停等用户继续; magnet 缺失 = 无法续传, 只能暂停态等用户移除
+		// 重加。done 的 BT 任务同样按占位段 done 恢复 (restoredDone 兜底)。
+		if e.BT {
+			chs := []chunk{{start: 0, end: 0}}
+			if e.Done {
+				for i := range chs {
+					chs[i].done = true
+				}
+			}
+			t := m.newTask(id, e.Name, rel, outPath, e.Conns, nil, e.Size, chs)
+			t.bt = true
+			t.magnet = e.Magnet
+			t.chunkSize = e.ChunkSize
+			t.expectSHA256 = e.ExpectSHA
+			t.launchedOnce = true
+			t.paused = true
+			if e.Done {
+				t.restoredDone = true // status() 显式 done (占位段判定兜底)
+				t.doneBytes.Store(e.Size)
+				t.sha256Hex = e.SHA
+			}
+			m.mu.Lock()
+			m.tasks[id] = t
+			m.order = append(m.order, id)
+			m.mu.Unlock()
+			continue
+		}
 
 		// v0.30.0: done 任务恢复 —— 全段 done 态, 不重下 (断点状态文件完成
 		// 时已清, size/sha 从清单带出)。paused 置真无碍: status() 的 done
@@ -1378,7 +1420,10 @@ func (t *task) status() string {
 	// 继续。流任务的占位段在下载成功时才置 done, allDone 天然覆盖; 下载
 	// 成功时若 size 未知会以实收回填 t.size, 占位段 {0,0} 只记 1 字节,
 	// 所以流任务必须走 allDone 而不是 done>=size。
-	if (t.size > 0 && done >= t.size) || (len(t.hls) > 0 && allDone) || (t.stream && allDone) {
+	// v0.37.0: BT 任务同占位段语义 —— btWorker 完成 (成品搬移到 outPath)
+	// 时才置 done; doneBytes 是 anacrolix 的 BytesCompleted, 占位段字节
+	// 账不参与 (对齐 HLS 的"段 done 即完成")。
+	if (t.size > 0 && done >= t.size) || (len(t.hls) > 0 && allDone) || (t.stream && allDone) || (t.bt && allDone) {
 		return "done"
 	}
 	if t.paused {
@@ -1437,7 +1482,8 @@ func (t *task) launch(m *Manager, pauseSeq int64) {
 	t.errStr = ""
 	t.queued = false
 	t.running = true
-	revalidate := t.launchedOnce && !t.stream && len(t.hls) == 0 && len(t.sources) > 0
+	// v0.37.0: BT 任务不做续传校验 (无远端可探; anacrolix 自带 piece 校验)
+	revalidate := t.launchedOnce && !t.stream && !t.bt && len(t.hls) == 0 && len(t.sources) > 0
 	t.launchedOnce = true
 	t.launchedAt = time.Now()
 	if t.startedAt.IsZero() {
@@ -1446,8 +1492,13 @@ func (t *task) launch(m *Manager, pauseSeq int64) {
 	t.gen++
 	gen := t.gen
 	conns := t.conns
+	isBT := t.bt
 	t.mu.Unlock()
-	t.logf("开始下载 (%d 连接, %d 源)", conns, len(t.sources)) // v0.25.0
+	if isBT {
+		t.logf("开始 BT/磁力下载") // v0.37.0 (conns 仅展示, swarm 连接数由 anacrolix 管)
+	} else {
+		t.logf("开始下载 (%d 连接, %d 源)", conns, len(t.sources)) // v0.25.0
+	}
 
 	// v0.25.4 续传校验 (IDM 核心安全网): 不是首轮启动的分段任务, 先探测
 	// 远端文件是否变更 (大小 / ETag / Last-Modified)。变更 = 按旧偏移续写
@@ -1461,32 +1512,42 @@ func (t *task) launch(m *Manager, pauseSeq int64) {
 
 	cl := m.client()
 	var wg sync.WaitGroup
-	if len(t.hls) > 0 {
-		// v0.30.3: HLS worker 数记账 —— 写入者据此判断"还有没有在飞 worker",
-		// 全部 worker 失败退出时写入者不再永远卡在 cond.Wait (死锁修复)
-		t.hlsWorkers.Store(int64(conns))
-	}
-	for w := 0; w < conns; w++ {
+	if isBT {
+		// v0.37.0: BT 任务单 worker (共享 anacrolix client 内部自管连接,
+		// conns 仅作展示) — 不进分段/单流/HLS worker 池。
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if t.stream {
-				t.streamWorker(m, cl, gen)
-				return
-			}
-			if len(t.hls) > 0 {
-				t.hlsWorker(m, cl, gen)
-				return
-			}
-			t.worker(m, cl, gen)
+			t.btWorker(m, gen)
 		}()
-	}
-	if len(t.hls) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			t.hlsWriterLoop(m, cl, gen) // v0.24.0: HLS 按序写入者
-		}()
+	} else {
+		if len(t.hls) > 0 {
+			// v0.30.3: HLS worker 数记账 —— 写入者据此判断"还有没有在飞 worker",
+			// 全部 worker 失败退出时写入者不再永远卡在 cond.Wait (死锁修复)
+			t.hlsWorkers.Store(int64(conns))
+		}
+		for w := 0; w < conns; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if t.stream {
+					t.streamWorker(m, cl, gen)
+					return
+				}
+				if len(t.hls) > 0 {
+					t.hlsWorker(m, cl, gen)
+					return
+				}
+				t.worker(m, cl, gen)
+			}()
+		}
+		if len(t.hls) > 0 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				t.hlsWriterLoop(m, cl, gen) // v0.24.0: HLS 按序写入者
+			}()
+		}
 	}
 	go func() {
 		wg.Wait()
@@ -2066,7 +2127,8 @@ func (m *Manager) createTask(name, relPath string, sources []Source, outDir stri
 		}
 	}
 	// 锁定入口节点: 302 指向其它节点时拒跟, 重试直至入口直连。
-	if m.PinEntry() {
+	// v0.37.0: 加 len 守卫 —— BT 任务 (sources 空) 走本函数不再越界 panic。
+	if m.PinEntry() && len(sources) > 0 {
 		t.pinHost = sourceHost(sources[0])
 	}
 
@@ -2746,6 +2808,12 @@ func (m *Manager) Remove(id string) {
 	t.cancel()
 	t.closeFile() // v0.25.4: 暂停中的任务句柄还开着, 不关 = Windows 下半成品删不掉
 	_ = os.Remove(t.outPath + stateSuffix)
+	// v0.37.0: BT 任务清 per-task 缓存目录 (piece completion + 下载数据)。
+	// worker 若还在退出途中, bolt 句柄未关时删不干净 — btWorker 退出路径
+	// 会看到 removed 再试一次。
+	if t.bt {
+		btCleanupCacheDir(t.outPath)
+	}
 	m.mu.Lock()
 	delete(m.tasks, id)
 	// v0.30.1: 顺手清排队残留 (Pause 同款) —— 否则 pump 空转一轮
@@ -2812,6 +2880,11 @@ func (m *Manager) ActiveTaskByURL(rawURL string) TaskActiveView {
 				found = true
 				break
 			}
+		}
+		// v0.37.0: BT 任务无 sources —— 按磁力 URI 匹配 (同磁力同时只允许
+		// 一个进行中任务, 与直链同语义)。
+		if !found && t.bt && t.magnet != "" && t.magnet == rawURL {
+			found = true
 		}
 		name, tid := t.name, t.id
 		t.mu.Unlock()

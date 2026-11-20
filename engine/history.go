@@ -147,8 +147,12 @@ func historyFilePath() string {
 //
 //	文件库任务 (有 afd 源): 多源 = 多源下载, 单源 = AFD下载
 //	直链任务 (全 url 源):   直链下载; 单流模式 = 单流下载
+//	BT/磁力任务 (v0.37.0):  BT/磁力
 func (t *task) protoLabelLocked() string {
 	// t.mu 必须已持有 (States/recordHistory 都在锁内调用; 再拿锁 = 自死锁)
+	if t.bt {
+		return "BT/磁力" // v0.37.0
+	}
 	stream := t.stream
 	n := len(t.sources)
 	hasAfd := false

@@ -99,16 +99,22 @@ func watchSecondInstance(app *App, ctx context.Context) {
 				}
 				line := strings.TrimSpace(sc.Text())
 				if req := parseCliIpcMessage(line); req != nil {
-					if !req.Silent && ctx != nil {
-						wailsruntime.WindowUnminimise(ctx)
-						wailsruntime.WindowShow(ctx)
-					}
-					// 前端未就绪时 cliDeliver 自动入队 (frontend:ready 冲账)
+					// v0.37.0: **先交付再唤窗** —— 旧版先同步 WindowShow,
+					// 非静默请求 (弹确认框) 的唤窗在 WebView2 下会阻塞住这条
+					// IPC 处理协程 → 后续 EventsEmit 永远不执行 → 命令行/
+					// 协议唤起"没反应"。交付与唤窗解耦: 先 emit (前端开对话框),
+					// 唤窗丢独立协程 (卡住也不影响交付)。
 					cliDeliver(*req, func(r CLIRequest) {
 						if ctx != nil {
 							wailsruntime.EventsEmit(ctx, "cli:add", r)
 						}
 					})
+					if !req.Silent && ctx != nil {
+						go func() {
+							wailsruntime.WindowUnminimise(ctx)
+							wailsruntime.WindowShow(ctx)
+						}()
+					}
 					return
 				}
 				if line == "show" && ctx != nil {
