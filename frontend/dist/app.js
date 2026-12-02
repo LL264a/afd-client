@@ -33,7 +33,7 @@ const parentDir = (p) => { const s = String(p || ""); const i = Math.max(s.lastI
 // STATUS_LABEL: 全站统一的状态文案 (IDM 词汇)
 const STATUS_LABEL = { down: "下载中", queued: "排队中", scheduled: "定时中", probing: "探测中", done: "下载完成", error: "下载失败", paused: "已暂停" };
 const fmtSize = (b) => b >= GB ? (b / GB).toFixed(2) + " GB" : b >= MB ? (b / MB).toFixed(0) + " MB" : b + " B";
-const fmtEta = (sec) => { if (!isFinite(sec) || sec < 0) return "--"; const m = Math.floor(sec / 60), s = Math.round(sec % 60); return m + " 分 " + s + " 秒"; };
+const fmtEta = (sec) => { if (!isFinite(sec) || sec < 0) return "--"; const t = Math.round(sec), m = Math.floor(t / 60), s = t % 60; return m + " 分 " + s + " 秒"; }; // 先取整再拆分位: 旧版 round(sec%60) 秒满 60 不进位 → 「0 分 60 秒」
 
 let toastTimer = null;
 function toast(msg) {
@@ -1204,6 +1204,15 @@ function srcStatsOf(d) {
   }
   return rows;
 }
+// 剩余秒数: 下载中、还有未完成字节、且速度不至于显示成 0.0 MB/s 时才算, 否则返回 0
+// (列表卡不显示, 详情概览显示 "--")。起步瞬间 speed 可能是 2e-10 这种"大于 0"的
+// 极小值, 旧判断只看 speed > 0 → 相除得到「剩余 218181879682 分 51 秒」。
+// taskRow 与详情概览共用, 两处口径一致。
+const ETA_MIN_SPEED = 0.05; // MB/s: 再低 toFixed(1) 就显示 0.0 MB/s
+function etaSecOf(d) {
+  return (d.status === "down" && d.speed >= ETA_MIN_SPEED && d.size > d.done)
+    ? (d.size - d.done) / (d.speed * MB) : 0;
+}
 function taskRow(d) {
   const pct = d.size > 0 ? Math.min(100, (d.done / d.size) * 100) : 0; // v0.34.0: 服务器虚报 CL 时钳 100
   const stats = srcStatsOf(d);
@@ -1219,8 +1228,8 @@ function taskRow(d) {
     bar = `<div class="seg one" style="width:${pct.toFixed(2)}%"></div>`;
   }
   // IDM 式信息行 (v0.13.1): 已下载/总量 · 百分比 · 实时速度 · 剩余 · 已用
-  const etaTxt = (d.status === "down" && d.speed > 0 && d.size > d.done)
-    ? "剩余 " + fmtEta((d.size - d.done) / (d.speed * MB)) : "";
+  const etaSec = etaSecOf(d);
+  const etaTxt = etaSec > 0 ? "剩余 " + fmtEta(etaSec) : "";
   const usedTxt = (d.status === "down" && d.elapsed_sec > 0) ? "已用 " + fmtEta(d.elapsed_sec) : "";
   const stat = d.status === "probing"
     ? `探测中 · 获取文件信息…`
@@ -1523,6 +1532,10 @@ function renderList() {
     // hover/滚动位置靠回写维持, 交互脆弱); 现按任务 id 复用 DOM 节点:
     // 内容未变的卡完全不动 (保留交互态), 变了的重建, 顺序用 appendChild
     // 重排 (逐个 append 到末尾 = 目标顺序, 已在原位的 append 是 no-op 移动)。
+    // 回归修复 (v0.36.0 起): 变了的卡换新前必须先摘掉旧节点 —— 旧版只覆盖
+    // 局部变量 node, 旧卡仍挂在列表里, 且已从 byKey 删除 → 兜底清理也扫不到;
+    // 于是下载中的任务每轮轮询都在列表尾部多留一张上一轮的快照卡
+    // (600ms 一张, 2 分钟 ≈ 200+ 张, 筛选计数却仍是「全部 1」)。
     const htmls = shown.map(taskRow);
     const byKey = new Map();
     for (const c of [...el.children]) {
@@ -1535,7 +1548,9 @@ function renderList() {
       if (!node || node.__tpl !== htmls[i]) {
         const wrap = document.createElement("div");
         wrap.innerHTML = htmls[i];
-        node = wrap.firstElementChild || wrap;
+        const fresh = wrap.firstElementChild || wrap;
+        if (node) el.removeChild(node); // 内容变了: 换新卡前先摘旧卡
+        node = fresh;
         node.__tpl = htmls[i];
       }
       el.appendChild(node);
@@ -1627,8 +1642,9 @@ function renderDetail() {
   if (curTab === "ov") {
     // 大进度条: 速度/百分比居中显示 (IDM 式), 来源行带健康度, 状态行收拢剩余/已用/平均
     const speedTxt = d.status === "down" ? ` · ${d.speed.toFixed(1)} MB/s` : "";
+    const dEta = etaSecOf(d);
     const stRow = d.status === "down"
-      ? `<span>剩余 <b>${d.speed > 0 && d.size > d.done ? fmtEta((d.size - d.done) / (d.speed * MB)) : "--"}</b></span>
+      ? `<span>剩余 <b>${dEta > 0 ? fmtEta(dEta) : "--"}</b></span>
          <span>已用 <b>${d.elapsed_sec > 0 ? fmtEta(d.elapsed_sec) : "--"}</b></span>
          <span>平均 <b>${d.avg_speed > 0 ? d.avg_speed.toFixed(1) + " MB/s" : "--"}</b></span>
          <span>${d.conns} 连接</span>`

@@ -63,7 +63,13 @@ function mkEl(tag) {
       if (e.children.length) return e.children.map((c) => c.outerHTML).join("");
       return e._html;
     },
-    set(v) { e._html = String(v); e.children.length = 0; },
+    // 任务卡模板 (data-open=任务 id) 不做真解析, 只把 key 摘到 dataset 上 ——
+    // renderList 的 keyed 差分靠 dataset.open 认卡 (真浏览器里是解析出的子元素带)。
+    set(v) {
+      e._html = String(v); e.children.length = 0;
+      const m = e._html.match(/\bdata-open="([^"]*)"/);
+      if (m) e.dataset.open = m[1];
+    },
   });
   Object.defineProperty(e, "textContent", {
     get() { return e._text; },
@@ -153,7 +159,7 @@ setTimeout(() => {
   // 注入一个游客直链任务 + 一个集群任务, 然后直接调用内部渲染
   const appjs2 = appjs.replace(
     /\(async function init\(\) \{[\s\S]*?\)\(\);/,
-    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; global.__tasks = t; }; global.__setDetailExtra = (v) => { detailExtra = v; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibLocalFiles = (f) => { libLocalFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; global.__cycleLibSort = cycleLibSort; global.__getLibSort = () => libSort; global.__setLibHist = (m) => { libHist = m; }; global.__setLibInlineBtns = (v) => { libInlineBtns = v; }; global.__setDblClickAct = (v) => { dblClickAct = v; }; global.__libHistKey = libHistKey; global.__srcStatsOf = srcStatsOf; })();"
+    "(function(){ global.__T = null; global.__renderDetail = renderDetail; global.__openDetail = openDetail; global.__setTasks = (t) => { tasks = t; global.__tasks = t; }; global.__setDetailExtra = (v) => { detailExtra = v; }; global.__setTab = (t) => { curTab = t; }; global.__taskRow = taskRow; global.__renderList = renderList; global.__fmtEta = fmtEta; global.__renderSettings = renderSettings; global.__refreshLibrary = refreshLibrary; global.__setSession = (s) => { session = s; }; global.__renderLibrary = renderLibrary; global.__setLibFiles = (f) => { libFiles = f; }; global.__setLibLocalFiles = (f) => { libLocalFiles = f; }; global.__setLibQuery = (q) => { libQuery = q; }; global.__cycleLibSort = cycleLibSort; global.__getLibSort = () => libSort; global.__setLibHist = (m) => { libHist = m; }; global.__setLibInlineBtns = (v) => { libInlineBtns = v; }; global.__setDblClickAct = (v) => { dblClickAct = v; }; global.__libHistKey = libHistKey; global.__srcStatsOf = srcStatsOf; })();"
   );
   new Function(appjs2)();
 
@@ -659,6 +665,85 @@ setTimeout(() => {
     check(appjs.includes("App.QueueSchedules") && appjs.includes("App.SetQueueSchedule") && appjs.includes("App.RemoveQueueSchedule"), "app.js 接线队列调度三绑定 (读/存/清除)");
     check(appjs.includes('type="time"') && appjs.includes("data-qssave") && appjs.includes("data-qsenabled"), "每队列一行: 启用勾选 + time 起止 + 保存按钮");
     check(wailsjs.includes("QueueSchedules") && wailsjs.includes("SetQueueSchedule") && wailsjs.includes("RemoveQueueSchedule") && wailsjs.includes("engine.QueueSchedule"), "wailsjs shim 已手工补 (App.js/App.d.ts/models.ts)");
+
+    // --- keyed 差分渲染 (v0.36.0 引入的回归, v0.37.0 实机复现): 下载中的任务每轮
+    //     600ms 轮询模板都变 → 旧卡没摘就追加新卡, 一个任务刷出 200+ 张历史快照卡
+    //     (筛选计数却仍是「全部 1」)。renderList 必须以任务 id 为准: 一张卡、最新内容。 ---
+    {
+      const list = el("dl-list");
+      list.children.length = 0;
+      const row = (id, done, speed) => ({
+        id, proto: "HTTP 直链", name: "a.mp4", size: 2550 * 1024 * 1024,
+        done, speed, conns: 8, status: "down",
+        source: "http://127.0.0.1:8899/a.mp4",
+        per_node: [{ label: "127.0.0.1", bytes: done, segs: 8 }],
+        chunks: [],
+      });
+      const keys = () => list.children.map((c) => c.dataset.open).join(",");
+      const t = row("k1", 0, 0);
+      global.__setTasks([t]);
+      global.__renderList();
+      check(list.children.length === 1 && keys() === "k1", "keyed 差分: 首次渲染 1 张卡 (key = 任务 id)");
+      const first = list.children[0];
+      // 同一任务连刷 5 轮进度 (每轮模板都变)
+      for (let i = 1; i <= 5; i++) { t.done = i * 1024 * 1024; t.speed = 12 + i; global.__renderList(); }
+      check(list.children.length === 1, "keyed 差分: 进度连刷 5 轮后列表仍只有 1 张卡 (旧卡必须摘掉)");
+      check(list.children[0] !== first && keys() === "k1" && list.children[0].innerHTML.includes("17.0 MB/s"),
+        "keyed 差分: 留下的是最新一轮内容的卡");
+      const kept = list.children[0];
+      global.__renderList();
+      check(list.children[0] === kept && list.children.length === 1, "keyed 差分: 内容未变时复用原节点 (不重建)");
+      // 两任务只有 B 的进度变 → A 节点原样复用, B 换新, 顺序不变
+      const a = row("k2", 5 * 1024 * 1024, 3), b = row("k3", 6 * 1024 * 1024, 4);
+      global.__setTasks([a, b]);
+      global.__renderList();
+      const na = list.children[0], nb = list.children[1];
+      b.done = 7 * 1024 * 1024;
+      global.__renderList();
+      check(list.children.length === 2 && keys() === "k2,k3" && list.children[0] === na && list.children[1] !== nb,
+        "keyed 差分: 仅 B 变 → A 节点复用, B 换新, 顺序不变");
+      global.__setTasks([b, a]);
+      global.__renderList();
+      check(list.children.length === 2 && keys() === "k3,k2", "keyed 差分: 顺序变化按 appendChild 重排");
+      global.__setTasks([b]);
+      global.__renderList();
+      check(list.children.length === 1 && keys() === "k3", "keyed 差分: 任务移除后旧卡清掉");
+    }
+
+    // --- 剩余时间下限 (v0.37.0 实机: 起步瞬间 speed 是 2e-10 这种"大于 0"的极小值 → 列表卡
+    //     显示「0.0 MB/s · 剩余 218181879682 分 51 秒」): 速度显示成 0.0 MB/s 时不给剩余
+    //     时间; 列表卡与详情概览共用 etaSecOf, 口径一致。 ---
+    {
+      const etaRow = (speed) => global.__taskRow(Object.assign({}, guestTask, {
+        size: 2550 * 1024 * 1024, done: 5 * 1024 * 1024, speed,
+      }));
+      check(etaRow(2e-10).includes("0.0 MB/s") && !etaRow(2e-10).includes("剩余"),
+        "剩余时间: 速度显示为 0.0 MB/s 时卡片不给剩余时间 (旧版「剩余 218181879682 分」)");
+      check(etaRow(17).includes("剩余 2 分 30 秒"), "剩余时间: 正常速度照常显示 (2545 MB / 17 MB/s)");
+      check(!etaRow(0.049).includes("剩余") && etaRow(0.05).includes("剩余"),
+        "剩余时间: 下限 0.05 MB/s (toFixed(1) 恰好显示 0.1 的临界值)");
+      check(!global.__taskRow(Object.assign({}, guestTask, { status: "done", speed: 17 })).includes("剩余"),
+        "剩余时间: 非下载中状态不算");
+      const slow = Object.assign({}, guestTask, { size: 2550 * 1024 * 1024, done: 5 * 1024 * 1024, speed: 2e-10 });
+      global.__setTasks([slow]);
+      global.__openDetail(slow.id);
+      global.__setTab("ov");
+      global.__renderDetail();
+      const ovSlow = el("dt-ov")._html;
+      check(ovSlow.includes("剩余 <b>--</b>") && !/剩余 <b>\d/.test(ovSlow), "剩余时间: 详情概览同口径 (极小速度显示 --)");
+      global.__setTasks([Object.assign({}, slow, { speed: 17 })]);
+      global.__renderDetail();
+      check(el("dt-ov")._html.includes("剩余 <b>2 分 30 秒</b>"), "剩余时间: 详情概览正常速度照常显示");
+    }
+
+    // --- fmtEta 进位 (实机: 剩余 59.6s 显示「0 分 60 秒」, 119.5s 显示「1 分 60 秒」):
+    //     先取整再拆分位, 秒满 60 进位成分钟; 剩余/已用/历史用时同源共用。 ---
+    check(global.__fmtEta(59.4) === "0 分 59 秒", "fmtEta: 59.4s → 0 分 59 秒 (行为不变)");
+    check(global.__fmtEta(59.6) === "1 分 0 秒", "fmtEta: 59.6s → 1 分 0 秒 (旧版「0 分 60 秒」)");
+    check(global.__fmtEta(119.5) === "2 分 0 秒", "fmtEta: 119.5s → 2 分 0 秒 (旧版「1 分 60 秒」)");
+    check(global.__fmtEta(149.7) === "2 分 30 秒", "fmtEta: 149.7s → 2 分 30 秒 (行为不变)");
+    check(global.__fmtEta(0) === "0 分 0 秒" && global.__fmtEta(-5) === "--" && global.__fmtEta(Infinity) === "--",
+      "fmtEta: 0/负数/无穷大边界");
 
     console.log(fail === 0 ? "\n全部通过 ✓" : `\n${fail} 项失败`);
     process.exit(fail === 0 ? 0 : 1);
