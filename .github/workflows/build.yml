@@ -1,0 +1,60 @@
+name: build
+
+# 构建产物 (不签名 —— 签名由 SignPath.io 执行, 见 docs/CODE_SIGNING_POLICY.md)。
+# 签名需要人工批准, 因此这里只负责「可验证地从源码构建」。
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # 前端无构建步骤 (纯静态资源, frontend/dist 已入库), 只需校验产物在位
+      - name: Check frontend assets
+        shell: pwsh
+        run: |
+          if (-not (Test-Path frontend/dist/index.html)) { throw 'frontend/dist 缺失' }
+          if (-not (Test-Path frontend/dist/app.js)) { throw 'frontend/dist/app.js 缺失' }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $env:GOFLAGS = '-mod=mod'
+          go build -o afd-client.exe .
+
+      - name: Test (engine)
+        shell: pwsh
+        run: go test ./engine/ -run 'TestUpdate|TestAuthenticode|TestVerify' -count=1
+
+      - name: Test (frontend contract)
+        shell: pwsh
+        run: node frontend/guest_task_render_test.js
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: afd-client-windows
+          path: afd-client.exe
+          retention-days: 90
