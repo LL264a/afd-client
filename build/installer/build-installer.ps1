@@ -19,6 +19,11 @@ if ($LASTEXITCODE -ne 0) { throw 'wails build failed' }
 
 # 1b) 代码签名: exe 在打包和压 zip 之前签 (安装包出包后在第 3 步签)。
 # 没有证书 → 跳过并提示; 有证书但签不上 → 直接失败, 不让未签名的产物混出去。
+#
+# 证书来源 (见 build\signing\signing.ps1):
+#   AFD_SIGN_PFX (+ AFD_SIGN_PFX_PASSWORD) → 用 .pfx 文件签 (SignPath / 商业 CA 发下来的)
+#   AFD_SIGN_SHA1                          → 用证书库里该指纹的证书 (硬件 token 上的 EV 证书)
+#   都没有                                  → 用仓库里的自签证书 CN=AFD Client
 . (Join-Path $repoRoot 'build\signing\signing.ps1')
 $signCert = Get-AfdSigningCert
 if ($signCert) {
@@ -37,17 +42,22 @@ $ver = $verLine.Matches[0].Groups[1].Value
 # 3) 定位 ISCC 并编译安装包
 $iscc = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
 if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found (winget install JRSoftware.InnoSetup)' }
+if (-not $iscc -or -not (Test-Path $iscc)) { throw 'ISCC.exe not found (winget install JRSoftware.InnoSetup)' }
 
 $isccArgs = @("/DAppVersion=$ver")
-if ($signCert -and -not $env:AFD_SIGN_SHA1) {
-    # 自签构建 → 安装器带「信任 AFD Client 自签证书」可勾选项 (默认不勾; 正式证书无需)。
+# 「信任证书」任务只对自签证书有意义 —— 公共 CA 签发的证书本来就被系统信任,
+# 装的时候不需要用户导入任何东西, 也就没有那个「安全警告」弹窗。
+# 按证书本身判断 (Issuer == Subject), 而不是猜用了哪种来源。
+$selfSigned = ($signCert -and (Test-AfdSelfSigned $signCert))
+if ($selfSigned) {
     # 公钥同步到仓库文件, 保证与实际签名的证书一致; 路径相对 .iss 所在目录。
     # 值不能带引号: ISCC 的命令行解析不认转义引号, 加了会被拆成两个参数;
     # 预处理器把 /D 的值按普通字符串展开 (指纹含前导 0 也原样, 已实测)。
     $signCert | Export-Certificate -FilePath (Join-Path $repoRoot 'build\signing\afd-client-signing.cer') -Type CERT -Force | Out-Null
     $isccArgs += '/DSignSelfSigned=..\signing\afd-client-signing.cer'
     $isccArgs += '/DSignThumbprint=' + $signCert.Thumbprint
+} elseif ($signCert) {
+    "签名证书: $($signCert.Subject) — 非自签, 安装器不挂「信任证书」任务"
 }
 & $iscc @isccArgs (Join-Path $PSScriptRoot 'afd-client.iss')
 if ($LASTEXITCODE -ne 0) { throw 'ISCC compile failed' }
@@ -60,3 +70,6 @@ if ($signCert) { Invoke-AfdSign $signtool $signCert $out }
 $portable = Join-Path $PSScriptRoot "output\AFD-Client-Portable-v$ver.zip"
 Compress-Archive -Force -Path (Join-Path $repoRoot 'build\bin\afd-client.exe') -DestinationPath $portable
 "OK $portable ($([Math]::Round((Get-Item $portable).Length/1MB, 2)) MB)"
+
+# 5) 清理: PFX 方式签完就把证书从本机证书库摘掉 (私钥不留)
+Remove-AfdImportedPfx

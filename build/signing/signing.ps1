@@ -5,8 +5,11 @@
 # signtool.exe 放到 build\signing\tools\ (已 gitignore)。用前校验它自己的数字
 # 签名必须是「Microsoft Corporation」且状态 Valid, 否则删除并报错。
 #
-# 证书: 优先用环境变量 AFD_SIGN_SHA1 指定的证书指纹 (以后换正式证书只改这里);
-# 没指定则在当前用户证书库里找自签证书 (CN=AFD Client, 见 New-SigningCert.ps1)。
+# 证书查找顺序:
+#   1. AFD_SIGN_PFX (+ 可选 AFD_SIGN_PFX_PASSWORD) —— 指定 .pfx 文件 (SignPath
+#      或商业 CA 发下来的证书就是这种; 导入临时用, 签完从证书库移除)
+#   2. AFD_SIGN_SHA1 —— 已在证书库里 (如硬件 token 里的 EV 证书) 的指纹
+#   3. 都没有 → 找自签证书 (CN=AFD Client, 见 New-SigningCert.ps1)
 #
 # 自签证书只被导入过 afd-client-signing.cer 的机器信任 (见 Trust-SigningCert.ps1)。
 # 它给的是完整性校验 (文件未被篡改) 和一条已打通的签名流程; 不解决 SmartScreen /
@@ -16,15 +19,37 @@ $script:AfdSignSubject = 'CN=AFD Client'
 $script:AfdSdkBuildToolsVersion = '10.0.28000.3231'
 $script:AfdTimestampServers = @('http://timestamp.digicert.com', 'http://timestamp.sectigo.com')
 
-# Get-AfdSigningCert: 签名用证书 (X509Certificate2); 自签证书不存在时返回 $null。
+# Get-AfdSigningCert: 签名用证书 (X509Certificate2); 找不到时返回 $null。
+#
+# PFX 方式: 导入到当前用户证书库 (私钥留在本地, 符合 CA/B Forum 的密钥保护要求),
+# 调用方签完应调用 Remove-AfdImportedPfx 把它从证书库摘掉。
 function Get-AfdSigningCert {
     $mine = Get-ChildItem Cert:\CurrentUser\My |
         Where-Object { $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) }
+
+    # 1) 指定 PFX 文件
+    if ($env:AFD_SIGN_PFX) {
+        $pfx = $env:AFD_SIGN_PFX
+        if (-not (Test-Path $pfx)) { throw "AFD_SIGN_PFX 指向的文件不存在: $pfx" }
+        $pass = $env:AFD_SIGN_PFX_PASSWORD
+        $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
+        if ($pass) {
+            $c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $pass, $flags)
+        } else {
+            $c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, '', $flags)
+        }
+        $script:AfdImportedPfxThumbprint = $c.Thumbprint
+        return $c
+    }
+
+    # 2) 已在证书库里的指定指纹 (硬件 token / 已导入的 EV 证书)
     if ($env:AFD_SIGN_SHA1) {
         $c = $mine | Where-Object { $_.Thumbprint -eq $env:AFD_SIGN_SHA1 } | Select-Object -First 1
         if (-not $c) { throw "AFD_SIGN_SHA1=$($env:AFD_SIGN_SHA1) 在当前用户证书库里找不到 (或没有私钥/已过期)" }
         return $c
     }
+
+    # 3) 仓库里的自签证书
     # EKU 按 OID 判断 (友好名随系统语言变)。不能读 EnhancedKeyUsageList 的
     # ObjectId.Value —— 那里的 Oid 是按友好名建的, Value 为空 (本机实测);
     # 取 EKU 扩展本身, Format 输出里一定带点分 OID。
@@ -34,6 +59,27 @@ function Get-AfdSigningCert {
             ($_.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.37' -and $_.Format($false) -match '1\.3\.6\.1\.5\.5\.7\.3\.3' })
         } |
         Sort-Object NotAfter -Descending | Select-Object -First 1
+}
+
+# Test-AfdSelfSigned: 这张证书是不是自签 (Issuer == Subject)。
+# 自签才需要给安装器挂「信任证书」任务; 公共 CA 签发的证书本来就被信任。
+function Test-AfdSelfSigned {
+    param([Parameter(Mandatory = $true)]$Cert)
+    return ($Cert.Issuer -eq $Cert.Subject)
+}
+
+# Remove-AfdImportedPfx: 把 Get-AfdSigningCert 从 PFX 导入的那张证书从证书库摘掉。
+# 私钥不留在机器上 (签完即走)。
+function Remove-AfdImportedPfx {
+    $thumb = $script:AfdImportedPfxThumbprint
+    if (-not $thumb) { return }
+    try {
+        Remove-Item -Path "Cert:\CurrentUser\My\$thumb" -Force -ErrorAction Stop
+        Write-Host "已从证书库移除临时导入的 PFX ($thumb)"
+    } catch {
+        Write-Warning "移除临时 PFX 失败 (可手动在证书库里删): $($_.Exception.Message)"
+    }
+    $script:AfdImportedPfxThumbprint = $null
 }
 
 # Test-AfdSignTool: 这个 signtool.exe 是不是微软签名且校验通过。
