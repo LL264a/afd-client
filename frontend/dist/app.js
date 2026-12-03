@@ -3013,8 +3013,8 @@ function bindV23Settings() {
           if (!r.has_update) { info.textContent = "已是最新版本 (" + r.current + ")"; return; }
           info.textContent = "发现新版 " + r.latest + " — 下载中…";
           const p = await App.DownloadUpdate(r.asset_url);
-          info.textContent = "已下载到 " + p + " — 关闭客户端后把它改名为 afd-client.exe 即完成更新";
-          toast("更新已下载, 关闭客户端后替换");
+          info.textContent = "已下载并验签通过: " + p + " — 关闭客户端后把它改名为 afd-client.exe 即完成更新";
+          toast("更新已下载并验签通过, 关闭客户端后替换");
         } catch (e) { info.textContent = "检查失败: " + e; }
       });
     }

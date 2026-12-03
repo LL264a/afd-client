@@ -79,7 +79,10 @@ AFD 集群面板的官方桌面客户端 —— **多源下载器** (Wails v2 + 
 - **FTP 下载** (v0.24.0) — 手搓 RFC 959 客户端 (textproto+PASV, 纯标准
   库): SIZE 探测 + REST 偏移断点分段下载, ftp://user:pass@host/path
 - **自更新** (v0.24.0) — 设置页「检查更新」对比 gitea 最新 release,
-  有新版自动下载到程序目录 (.new), 关闭客户端后改名即完成
+  有新版自动下载到程序目录 (.new), 关闭客户端后改名即完成;
+  **下载即验签** (v0.37.2): 落地前校验 Authenticode 签名 (纯 Go 实现, 查映像
+  摘要 + 签名与内容的绑定 + 签名者公钥), 签名者不是本机信任的发行者就拒绝
+  替换 —— release 资产被换成别人的 exe 不会自我替换
 - **任务日志面板** (v0.25.0) — 详情页「日志」页签: 事件时间线 (开始/
   暂停/继续/分段重试耗尽/源停用), 环形 200 条, 排障不再两眼一抹黑
 - **站点抓取** (v0.25.0, IDM Site Grabber 简版) — 批量导入新入口:
@@ -207,7 +210,33 @@ powershell -ExecutionPolicy Bypass -File build\installer\build-installer.ps1
   静默卸载: `unins000.exe /VERYSILENT`
 - 版本号单一来源是 `app.go` 的 `appVersion`, 构建脚本自动提取灌入安装包元数据
 
-## 测试
+### 代码签名
+
+出包脚本会给 `afd-client.exe` 和安装包签名 — **有证书才签, 没有就跳过并提示**。
+
+```powershell
+# 自签证书, 一次性创建 (当前用户证书库, 私钥不可导出)
+powershell -ExecutionPolicy Bypass -File build\signing\New-SigningCert.ps1
+# 让这台机器信任这个签名 (可选; Windows 会弹「安全警告」, 核对指纹后点「是」; -Undo 撤销)
+powershell -ExecutionPolicy Bypass -File build\signing\Trust-SigningCert.ps1
+```
+
+- 签名工具 `signtool.exe` 不用装 SDK: 脚本从 nuget.org 取微软官方包里的那份,
+  校验它自己的微软签名后放在 `build\signing\tools\` (已 gitignore)
+- 公钥 `build\signing\afd-client-signing.cer` 入库, 不含私钥
+- 自签构建出的安装包带可选任务「信任 AFD Client 的自签证书」(默认不勾, 静默安装
+  也不选, 除非显式 `/TASKS=trustsign`): 勾选后每用户安装写入当前用户证书库
+  (首次导入某张证书时 Windows 会弹「安全警告」核对指纹, 点「否」则不建立信任、
+  不影响安装; 管理员「为所有用户」安装写入机器级, 不走这个确认框), 并在安装
+  目录记账, 卸载时只撤销本次安装添加的那份信任 (Windows 可能再弹一次「根证书
+  存储」删除确认; 若安装前本机已信任则原样保留, 卸载不动)
+- 换正式证书: 设环境变量 `AFD_SIGN_SHA1=<证书指纹>`, 流程不变 (正式构建不显示该任务)
+- 自签证书只被导入过 `.cer` 的机器信任 — 解决不了 SmartScreen /
+  智能应用控制对陌生程序的拦截, 那需要公共 CA 或微软签发的证书
+- 自更新验签 (v0.37.2): `engine/authenticode.go` 纯标准库解析 PE 证书表 +
+  PKCS#7, 校验映像摘要 (内容没被改)、messageDigest (签名与内容绑在一起)、
+  签名者公钥 (签名确实是那张证书签的); 放行条件是"签名者与当前客户端同一张
+  证书"或"证书链本机可信"
 
 ## 测试
 

@@ -131,6 +131,9 @@ func parseVer(v string) [3]int {
 
 // DownloadUpdate: 下载新版 exe 到程序目录 (afd-client.exe.new)。
 // 返回 .new 文件路径 —— 用户关闭客户端后手动改名替换 (提示里带命令)。
+//
+// v0.37.2: 落地前验签 —— 摘要不符 / 不是发行者签的 → 删掉半成品并报错,
+// 绝不把没验过的二进制留给用户替换 (release 资产被换掉是最坏情况)。
 func DownloadUpdate(assetURL string) (string, error) {
 	if assetURL == "" {
 		return "", fmt.Errorf("release 里没有可用的 Windows 资产")
@@ -168,6 +171,11 @@ func DownloadUpdate(assetURL string) (string, error) {
 	if cerr != nil {
 		os.Remove(tmp)
 		return "", cerr
+	}
+	// 验签: 不通过就删掉, 不留 .new
+	if err := verifyUpdateSignature(tmp); err != nil {
+		os.Remove(tmp)
+		return "", err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)

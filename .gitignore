@@ -7,4 +7,6 @@ build/icon-src/candidates/
 build/installer/output/
 # 验证截图不入库 (每次 UI 轮次都会生成几十张)
 build/installer/*.png
+# 签名工具 (signtool.exe, 从 nuget.org 微软官方包里取的) 不入库
+build/signing/tools/
 frontend/dist/wails.js
