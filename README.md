@@ -10,7 +10,14 @@ AFD 集群面板的官方桌面客户端 —— **多源下载器** (Wails v2 + 
 集群信息; 在设置里连上 AFD 服务器后, 服务器下载根 (含子目录) 的文件会成为一个
 下载源, 同名文件在多台服务器上都存在时自动合并成多源并发任务。
 
-许可证: [MIT](LICENSE) (可自由使用/商用/闭源集成)
+许可证: [MIT](LICENSE) (可自由使用/商用/闭源集成) · 隐私政策: [PRIVACY.md](PRIVACY.md)
+
+## Code signing policy
+
+**Free code signing provided by SignPath.io, certificate by SignPath Foundation**
+
+代码签名的审批流程、签名范围与团队角色见
+[docs/CODE_SIGNING_POLICY.md](docs/CODE_SIGNING_POLICY.md)。
 
 ## 功能
 
