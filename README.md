@@ -1,5 +1,13 @@
 # AFD 客户端 (afd-client)
 
+[![CI](https://github.com/LL264a/afd-client/actions/workflows/build.yml/badge.svg)](https://github.com/LL264a/afd-client/actions/workflows/build.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/LL264a/afd-client?label=%E6%9C%80%E6%96%B0%E7%89%88)](https://github.com/LL264a/afd-client/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows)](https://learn.microsoft.com/windows/)
+
+**⬇️ 下载**: [Releases 页面](https://github.com/LL264a/afd-client/releases/latest)
+（安装包 / 免安装单文件 / 便携包）· 主仓库: [git.ll264a.cn](https://git.ll264a.cn/ll264/afd-client)
+
 AFD 集群面板的官方桌面客户端 —— **多源下载器** (Wails v2 + WebView2)。
 
 对接 [AFD 面板](https://git.ll264a.cn/ll264/afd) 的多节点 302 调度端点 (v3.19.77+):
@@ -10,7 +18,7 @@ AFD 集群面板的官方桌面客户端 —— **多源下载器** (Wails v2 + 
 集群信息; 在设置里连上 AFD 服务器后, 服务器下载根 (含子目录) 的文件会成为一个
 下载源, 同名文件在多台服务器上都存在时自动合并成多源并发任务。
 
-许可证: [MIT](LICENSE) (可自由使用/商用/闭源集成) · 隐私政策: [PRIVACY.md](PRIVACY.md)
+许可证: [MIT](LICENSE) (可自由使用/商用/闭源集成) · 隐私政策: [PRIVACY.md](PRIVACY.md) · 贡献指南: [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Code signing policy
 

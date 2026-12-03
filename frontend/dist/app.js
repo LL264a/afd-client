@@ -43,6 +43,17 @@ function toast(msg) {
   toastTimer = setTimeout(() => $("#toast").classList.remove("show"), 2200);
 }
 
+// showUpdateRebootBtn: 下载+验签成功后显示「重启升级」按钮 (v0.37.3 自动升级)。
+// 点了它客户端会退出 → 替换器把新版换上去 → 自动重新拉起, 用户不用手动改文件。
+function showUpdateRebootBtn(ver) {
+  const rb = $("#btn-update-reboot");
+  if (!rb) return;
+  rb.textContent = "重启升级";
+  rb.title = "重启客户端并自动安装 " + ver;
+  rb.style.display = "";
+  rb.disabled = false;
+}
+
 // notify: 系统通知 (下载完成时弹一条, 窗口不在前台也能看到)。
 function notify(title, body) {
   try {
@@ -50,8 +61,7 @@ function notify(title, body) {
     if (rt && rt.SendNotification) {
       rt.SendNotification({ id: "afd-" + Date.now(), title: title, body: body });
     }
-  } catch (e) { /* 不支持就当没通知 */ }
-}
+  } catch (e) { /* 不支持就当没通知 */ }}
 
 // ---- 视图门控 ----
 // 下载器永远是主界面: 下载页任何时候都可见。连接 AFD 服务器只是设置里的
@@ -3013,9 +3023,28 @@ function bindV23Settings() {
           if (!r.has_update) { info.textContent = "已是最新版本 (" + r.current + ")"; return; }
           info.textContent = "发现新版 " + r.latest + " — 下载中…";
           const p = await App.DownloadUpdate(r.asset_url);
-          info.textContent = "已下载并验签通过: " + p + " — 关闭客户端后把它改名为 afd-client.exe 即完成更新";
-          toast("更新已下载并验签通过, 关闭客户端后替换");
+          // v0.37.3: 下载即验签, 之后点「重启升级」自动完成替换 —— 不用手动改名文件
+          info.textContent = "已下载并验签通过 (" + r.latest + ") — 点「重启升级」自动安装";
+          toast("更新已下载并验签通过, 点「重启升级」完成安装");
+          showUpdateRebootBtn(r.latest);
         } catch (e) { info.textContent = "检查失败: " + e; }
+      });
+    }
+
+    // 重启升级按钮 (下载成功后出现): 退出客户端 → 替换器把新版换上去 → 自动拉起
+    const rb = $("#btn-update-reboot");
+    if (rb && !rb.dataset.bound) {
+      rb.dataset.bound = "1";
+      rb.addEventListener("click", async () => {
+        const info = $("#update-info");
+        info.textContent = "正在重启升级…";
+        rb.disabled = true;
+        try {
+          await App.RestartWithUpdate();
+        } catch (e) {
+          info.textContent = "重启升级失败: " + e;
+          rb.disabled = false;
+        }
       });
     }
 

@@ -92,6 +92,8 @@ export function RenameLocalFile(arg1:string,arg2:string):Promise<void>;
 
 export function ResolveClose(arg1:string,arg2:boolean):Promise<void>;
 
+export function RestartWithUpdate():Promise<void>;
+
 export function ResumeAllTasks():Promise<void>;
 
 export function ResumeTask(arg1:string):Promise<void>;

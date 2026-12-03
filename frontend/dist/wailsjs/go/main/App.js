@@ -182,6 +182,10 @@ export function ResolveClose(arg1, arg2) {
   return window['go']['main']['App']['ResolveClose'](arg1, arg2);
 }
 
+export function RestartWithUpdate() {
+  return window['go']['main']['App']['RestartWithUpdate']();
+}
+
 export function ResumeAllTasks() {
   return window['go']['main']['App']['ResumeAllTasks']();
 }

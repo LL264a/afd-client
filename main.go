@@ -8,17 +8,26 @@ package main
 import (
 	"embed"
 	"fmt"
+	"os"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
+
+	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
 //go:embed all:frontend/dist
 var assets embed.FS
 
 func main() {
+	// v0.37.3: 自动升级的替换器模式 —— 独立进程, 等旧客户端退出后把新版
+	// 换到原位并拉起它。这个模式不进 GUI、不占单实例锁, 纯文件操作。
+	if len(os.Args) > 1 && os.Args[1] == "-update-helper" {
+		os.Exit(engine.RunUpdateHelper(os.Args[1:]))
+	}
+
 	// v0.36.3: 命令行请求 (IDM 同款 /d /p /f /a /n) —— 已有实例在跑时经
 	// IPC 转发给首实例; 否则作为首实例的启动请求 (startup 后下发前端,
 	// 见 app.startup 的 "frontend:ready" 监听)。
@@ -27,6 +36,15 @@ func main() {
 	if !acquireSingleInstance(cliReq) {
 		return
 	}
+
+	// v0.37.3: 自动升级 —— 上次退出时下载好的新版 (已验签) 在这里上位。
+	// 替换器是独立进程; 本进程启动它后就退出, 由替换器完成替换并拉起新版。
+	if installed, err := engine.InstallPendingUpdate(); err != nil {
+		fmt.Println("自动升级失败:", err)
+	} else if installed {
+		return // 替换器会拉起新版, 本进程无事可做
+	}
+
 	app, err := NewApp()
 	if err != nil {
 		fmt.Println("初始化失败:", err)

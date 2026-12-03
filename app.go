@@ -10,12 +10,14 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
@@ -546,8 +548,37 @@ func (a *App) StartHLS(rawURL, name, outDir string, conns int, policy string) (s
 // CheckUpdate: 检查 gitea 最新 release。
 func (a *App) CheckUpdate() (*engine.UpdateInfo, error) { return engine.CheckUpdate() }
 
-// DownloadUpdate: 下载新版 exe 到程序目录 (.new)。
+// DownloadUpdate: 下载新版 exe 并验签 (放在 exe 同目录, 等待自动安装)。
 func (a *App) DownloadUpdate(assetURL string) (string, error) { return engine.DownloadUpdate(assetURL) }
+
+// RestartWithUpdate v0.37.3: 退出客户端并自动装上已下载的新版。
+//
+// 流程: 启动替换器 (独立进程) → 退出本进程 → 替换器等本进程退出后把新版
+// 换到原位并重新拉起。用户只需点一下, 不必手动改名文件。
+func (a *App) RestartWithUpdate() error {
+	pending := engine.PendingUpdatePath()
+	if pending == "" {
+		return fmt.Errorf("没有待安装的新版 (请先下载)")
+	}
+	// 启动替换器: 它会等本进程退出后完成替换
+	installed, err := engine.StartUpdateInstaller()
+	if err != nil {
+		return err
+	}
+	if !installed {
+		return fmt.Errorf("启动替换器失败")
+	}
+	// 本进程退出 → 替换器接手
+	if a.ctx != nil {
+		a.quitConfirmed.Store(true)
+		// 给替换器一点时间拿到本进程 PID 并进入等待
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			wailsruntime.Quit(a.ctx)
+		}()
+	}
+	return nil
+}
 
 // ScrapePage v0.25.0: 站点抓取 (网页 → 链接列表)。
 func (a *App) ScrapePage(pageURL string) ([]string, error) { return a.manager.ScrapePage(pageURL) }

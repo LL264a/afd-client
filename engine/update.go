@@ -129,8 +129,11 @@ func parseVer(v string) [3]int {
 	return out
 }
 
-// DownloadUpdate: 下载新版 exe 到程序目录 (afd-client.exe.new)。
-// 返回 .new 文件路径 —— 用户关闭客户端后手动改名替换 (提示里带命令)。
+// DownloadUpdate: 下载新版 exe 并安排自动安装。
+//
+// 流程: 下载 → 验签 → 放在 <exe>.new → 客户端下次退出并重启时自动上位
+// (Windows 不允许覆盖正在运行的 exe, 替换由独立替换器进程完成,
+// 见 updater_windows.go)。
 //
 // v0.37.2: 落地前验签 —— 摘要不符 / 不是发行者签的 → 删掉半成品并报错,
 // 绝不把没验过的二进制留给用户替换 (release 资产被换掉是最坏情况)。
@@ -142,7 +145,7 @@ func DownloadUpdate(assetURL string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dst := filepath.Join(filepath.Dir(exe), "afd-client.exe.new")
+	dst := filepath.Join(filepath.Dir(exe), "afd-client.exe"+updateMarker)
 	if err := downloadVerified(assetURL, dst); err != nil {
 		return "", err
 	}

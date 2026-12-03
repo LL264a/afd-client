@@ -327,11 +327,12 @@
               <input class="tinput" id="set-proxy" style="flex:1;height:32px" placeholder="http://127.0.0.1:7890 或 direct">
               <button class="btn" id="btn-proxy-save" style="padding:2px 10px;font-size:11px">保存</button>
             </div></div>
-          <div class="setrow"><div><div class="lab">任务清单 / 更新</div><div class="desc">导出未完成任务到文件 / 从文件导入; 检查更新 = 对比 gitea 最新 release (有新版下载到程序目录 .new, 关闭客户端后改名替换)</div><div id="update-info" style="font-size:11px;color:var(--muted);margin-top:4px"></div></div>
+          <div class="setrow"><div><div class="lab">任务清单 / 更新</div><div class="desc">导出未完成任务到文件 / 从文件导入; 检查更新 = 对比 gitea 最新 release (下载后自动验签, 点「重启升级」自动安装)</div><div id="update-info" style="font-size:11px;color:var(--muted);margin-top:4px"></div></div>
             <div style="display:flex;gap:8px">
               <button class="btn" id="btn-tasks-export" style="padding:2px 10px;font-size:11px">导出</button>
               <button class="btn" id="btn-tasks-import" style="padding:2px 10px;font-size:11px">导入</button>
               <button class="btn" id="btn-update-check" style="padding:2px 10px;font-size:11px">检查更新</button>
+              <button class="btn" id="btn-update-reboot" style="padding:2px 10px;font-size:11px;display:none">重启升级</button>
             </div></div>
           <div class="setrow"><div><div class="lab">关闭按钮行为</div><div class="desc">点窗口右上角 × 时做什么 — 缩到托盘后下载继续, 托盘图标可随时唤回</div></div>
             <select class="tselect" id="set-close" style="width:150px;height:32px">
