@@ -143,45 +143,53 @@ func DownloadUpdate(assetURL string) (string, error) {
 		return "", err
 	}
 	dst := filepath.Join(filepath.Dir(exe), "afd-client.exe.new")
+	if err := downloadVerified(assetURL, dst); err != nil {
+		return "", err
+	}
+	return dst, nil
+}
+
+// downloadVerified: 下载到 dst 并验签; 任何一步失败都不留下半成品。
+func downloadVerified(assetURL, dst string) error {
 	client := &http.Client{Timeout: 30 * time.Minute}
 	resp, err := client.Get(assetURL)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("下载返回 %d", resp.StatusCode)
+		return fmt.Errorf("下载返回 %d", resp.StatusCode)
 	}
 	tmp := dst + ".part"
 	f, err := os.Create(tmp)
 	if err != nil {
-		return "", err
+		return err
 	}
 	n, err := io.Copy(f, resp.Body)
 	if resp.ContentLength > 0 && n != resp.ContentLength {
 		f.Close()
 		os.Remove(tmp)
-		return "", fmt.Errorf("下载不完整: %d/%d 字节 (连接被截断?)", n, resp.ContentLength)
+		return fmt.Errorf("下载不完整: %d/%d 字节 (连接被截断?)", n, resp.ContentLength)
 	}
 	cerr := f.Close()
 	if err != nil {
 		os.Remove(tmp)
-		return "", err
+		return err
 	}
 	if cerr != nil {
 		os.Remove(tmp)
-		return "", cerr
+		return cerr
 	}
 	// 验签: 不通过就删掉, 不留 .new
 	if err := verifyUpdateSignature(tmp); err != nil {
 		os.Remove(tmp)
-		return "", err
+		return err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)
-		return "", err
+		return err
 	}
-	return dst, nil
+	return nil
 }
 
 // CurrentVersion: 版本号 (main 包注入, 避免 engine 反向依赖)。
