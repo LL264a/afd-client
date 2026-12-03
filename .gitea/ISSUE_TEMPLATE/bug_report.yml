@@ -1,0 +1,56 @@
+name: Bug 报告
+description: 客户端出了什么问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈! 请先看下面的清单, 能省一轮来回。
+
+  - type: checkboxes
+    id: prelim
+    attributes:
+      label: 前置确认
+      options:
+        - label: 我用的是最新版 (设置 → 检查更新)
+          required: true
+        - label: 我已查阅过 README 的「已知问题」
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 描述你看到的现象
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 如何复现
+      description: 一步一步的操作步骤
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 客户端版本
+      placeholder: v0.37.3
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Windows 版本
+      placeholder: Windows 11 26H2 (build 26300)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志 / 截图
+      description: 任务详情页「日志」页签的内容, 或复现步骤截图

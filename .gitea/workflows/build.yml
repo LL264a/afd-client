@@ -2,6 +2,12 @@ name: build
 
 # 构建产物 (不签名 —— 签名由 SignPath.io 执行, 见 docs/CODE_SIGNING_POLICY.md)。
 # 签名需要人工批准, 因此这里只负责「可验证地从源码构建」。
+#
+# CI 配置在仓库里的位置:
+#   .gitea/workflows/build.yml  ← 本文件, Gitea Actions 读取
+#   .github/workflows/build.yml  ← 同一份内容的副本, GitHub Actions 读取
+#   两份保持一致; 改动请同步两处。
+#   (主开发平台是自建 Gitea, GitHub 为公开镜像仓库)
 
 on:
   push:
