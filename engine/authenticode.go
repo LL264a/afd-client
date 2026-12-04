@@ -4,15 +4,21 @@ package engine
 //
 // 为什么自己实现: 自更新会把下载到的 exe 放到用户机器上替换正在运行的程序,
 // 这是最典型的"远程代码执行"入口。release 资产被换掉、或下载被篡改时,
-// 客户端必须拒绝自我替换。Windows 自己的 Get-AuthenticodeSignature 只有
-// PowerShell/COM 才有; 走 WinVerifyTrust 又要手写 wintrust.h 的二进制布局
-// (union 尺寸算错就 ACCESS_VIOLATION)。这里纯 Go 解析 PE + PKCS#7, 校验三件事:
+// 客户端必须拒绝自我替换。
 //
+// 为什么不用 WinVerifyTrust: 它需要手写 wintrust.h 的二进制布局
+// (WINTRUST_DATA 的 union + GUID 字段), 布局算错就 ACCESS_VIOLATION;
+// 实测在 Go 里通过 syscall 调用会崩 (同样的偏移用 C# P/Invoke 正常),
+// 依赖它不划算。改用「已知发行者指纹」策略 —— 更严格, 也不依赖系统 API。
+//
+// 校验四件事:
 //  1) 文件哈希 = 签名里声明的映像摘要 (内容没被改过)
-//  2) 签名覆盖的 messageDigest = 被签名内容的哈希 (签名与内容确实绑在一起)
+//  2) 签名覆盖的 messageDigest = 摘要内容的哈希 (签名与内容确实绑在一起)
 //  3) 用签名者证书的公钥验证签名本身 (确实是这张证书签的, 不是伪造的 blob)
+//  4) 签名者是「已知发行者」—— 指纹在白名单里, 或与当前运行的客户端同一张证书
 //
-// 三条都过, 才认这个 exe 是发行者签出来的原件。
+// 换签名证书时: 把新证书指纹加进 knownSigners, 并在 release 说明里写清
+// 「旧版需手动升级一次」—— 旧客户端还不认识新证书, 无法自动验证它。
 
 import (
 	"crypto"
@@ -31,6 +37,7 @@ import (
 	"math/big"
 	"os"
 	"strings"
+	"time"
 )
 
 // AuthenticodeError: 验签失败的原因 (供上层展示给用户)。
@@ -42,6 +49,37 @@ func (e *AuthenticodeError) Error() string { return e.Reason }
 
 func authErr(format string, a ...any) error {
 	return &AuthenticodeError{Reason: fmt.Sprintf(format, a...)}
+}
+
+// knownSigners: 已知发行者证书的 SHA-1 指纹 (大写十六进制)。
+//
+// 只认这里列出的证书 —— 比"证书链能否被本机信任"更严格: 用户的机器上
+// 装了什么根证书与我们无关, 只有我们自己签发过的才算数。
+//
+// 换签名证书 (自签 → 商业 CA) 时:
+//  1. 把新证书的指纹加到这里
+//  2. release 说明里写明「旧版需手动下载安装一次」—— 旧客户端还不认识
+//     新证书, 无法自动验证它 (和 Chrome/Firefox 换证书时一样)
+var knownSigners = []string{
+	// 自签证书 CN=AFD Client (build/signing/New-SigningCert.ps1 创建)
+	"79798B0759D17831E49E962FF7E4C94F0615F9A8",
+}
+
+// KnownSigners: 已知发行者指纹列表 (副本, 供测试与展示)。
+func KnownSigners() []string {
+	out := make([]string, len(knownSigners))
+	copy(out, knownSigners)
+	return out
+}
+
+// isKnownSigner: 指纹是否在已知发行者列表里。
+func isKnownSigner(thumb string) bool {
+	for _, k := range knownSigners {
+		if strings.EqualFold(k, thumb) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- DER 解析 (最小实现, 只为读 PKCS#7) ---
@@ -110,7 +148,7 @@ func derRead(b []byte) (derElem, []byte, error) {
 	return elem, b[p+l:], nil
 }
 
-// derChildren: 拆复合元素的内容为子元素列表。
+// derChildren: 把复合元素的内容拆成子元素列表。
 func derChildren(content []byte) ([]derElem, error) {
 	var out []derElem
 	rest := content
@@ -160,7 +198,6 @@ func derOctetString(e derElem) ([]byte, error) {
 }
 
 // derAlgorithmOID: AlgorithmIdentifier ::= SEQUENCE { algorithm OID, parameters ANY }
-// 取里面的算法 OID。
 func derAlgorithmOID(e derElem) (string, error) {
 	if e.class != derClassUniversal || e.tag != derTagSequence {
 		return "", fmt.Errorf("AlgorithmIdentifier 不是 SEQUENCE")
@@ -176,10 +213,10 @@ func derAlgorithmOID(e derElem) (string, error) {
 
 // peLayout: Authenticode 算哈希要用到的 PE 布局信息。
 type peLayout struct {
-	checksumOff     int // Optional Header 里的 Checksum 字段偏移
-	certDirEntryOff int // 数据目录里 Certificate Table 那项的偏移
-	certTableOff    int // 证书表在文件里的偏移
-	certTableSize   int // 证书表长度
+	checksumOff     int
+	certDirEntryOff int
+	certTableOff    int
+	certTableSize   int
 }
 
 // peParse: 解析 PE 头, 取出算 Authenticode 哈希所需的位置。
@@ -282,13 +319,13 @@ const (
 // pkcs7Info: 从签名块里挖出来的关键信息。
 type pkcs7Info struct {
 	signerCert    *x509.Certificate
-	contentDER    []byte // SpcIndirectDataContent (Authenticode 的"被签名内容")
-	imageAlgOID   string // 映像摘要算法 (DigestInfo 里那个)
-	imageDigest   []byte // 映像摘要 (应等于本地算出的 PE 哈希)
-	signedAttrs   []byte // authenticatedAttributes 原始 TLV (验签要用)
-	msgDigestAttr []byte // signedAttrs 里的 messageDigest 属性
-	sigAlgOID     string // 签名者签名用的摘要算法
-	signature     []byte // 签名值
+	contentDER    []byte // SpcIndirectDataContent 的 SEQUENCE 内容 (messageDigest 的输入)
+	imageAlgOID   string
+	imageDigest   []byte
+	signedAttrs   []byte
+	msgDigestAttr []byte
+	sigAlgOID     string
+	signature     []byte
 }
 
 // parsePKCS7: 解析 Authenticode 的 PKCS#7 SignedData。
@@ -311,7 +348,6 @@ func parsePKCS7(blob []byte) (*pkcs7Info, error) {
 	if err != nil || oid != oidSignedData {
 		return nil, authErr("签名块类型不是 signedData")
 	}
-	// content [0] EXPLICIT SignedData
 	sdHolder := topKids[1]
 	if sdHolder.class != derClassContext || sdHolder.tag != 0 {
 		return nil, authErr("签名块缺少 signedData 内容")
@@ -340,7 +376,6 @@ func parsePKCS7(blob []byte) (*pkcs7Info, error) {
 		return nil, authErr("SignedData 缺少内容/证书/签名者")
 	}
 
-	// contentInfo ::= SEQUENCE { contentType OID, content [0] EXPLICIT SpcIndirectDataContent }
 	ciKids, err := derChildren(contentInfo.content)
 	if err != nil || len(ciKids) < 2 {
 		return nil, authErr("contentInfo 结构不完整")
@@ -353,12 +388,10 @@ func parsePKCS7(blob []byte) (*pkcs7Info, error) {
 	if err != nil {
 		return nil, authErr("SpcIndirectDataContent 解析失败: %v", err)
 	}
-	// SpcIndirectDataContent ::= SEQUENCE { data, messageDigest DigestInfo }
 	spcKids, err := derChildren(spc.content)
 	if err != nil || len(spcKids) < 2 {
 		return nil, authErr("SpcIndirectDataContent 结构不完整")
 	}
-	// DigestInfo ::= SEQUENCE { digestAlgorithm AlgorithmIdentifier, digest OCTET STRING }
 	digestInfo, err := derChildren(spcKids[1].content)
 	if err != nil || len(digestInfo) < 2 {
 		return nil, authErr("DigestInfo 结构不完整")
@@ -372,7 +405,6 @@ func parsePKCS7(blob []byte) (*pkcs7Info, error) {
 		return nil, authErr("映像摘要解析失败: %v", err)
 	}
 
-	// 签名者
 	siElems, err := derChildren(signerInfos.content)
 	if err != nil || len(siElems) == 0 {
 		return nil, authErr("签名者信息为空")
@@ -385,7 +417,6 @@ func parsePKCS7(blob []byte) (*pkcs7Info, error) {
 	if err != nil || len(siKids) < 4 {
 		return nil, authErr("SignerInfo 结构不完整")
 	}
-	// issuerAndSerialNumber
 	ias, _, err := derRead(siKids[1].full)
 	if err != nil {
 		return nil, authErr("IssuerAndSerialNumber 解析失败: %v", err)
@@ -399,12 +430,10 @@ func parsePKCS7(blob []byte) (*pkcs7Info, error) {
 	if _, err := asn1.Unmarshal(iasKids[1].full, &serial); err != nil {
 		return nil, authErr("序列号解析失败: %v", err)
 	}
-	// 签名用的摘要算法
 	sigAlgOID, err := derAlgorithmOID(siKids[2])
 	if err != nil {
 		return nil, authErr("签名摘要算法解析失败: %v", err)
 	}
-	// authenticatedAttributes [0] IMPLICIT / encryptedDigest OCTET STRING
 	var attrsElem *derElem
 	var signature []byte
 	for i := 3; i < len(siKids); i++ {
@@ -422,7 +451,6 @@ func parsePKCS7(blob []byte) (*pkcs7Info, error) {
 	if signature == nil {
 		return nil, authErr("缺少签名值")
 	}
-	// 里面的 messageDigest 属性
 	var msgDigest []byte
 	attrElems, err := derChildren(attrsElem.content)
 	if err != nil {
@@ -449,7 +477,6 @@ func parsePKCS7(blob []byte) (*pkcs7Info, error) {
 		return nil, authErr("签名属性里没有 messageDigest")
 	}
 
-	// 证书: 按 issuer+serial 找签名者
 	certElems, err := derChildren(certsElem.content)
 	if err != nil {
 		return nil, authErr("证书列表解析失败: %v", err)
@@ -475,7 +502,7 @@ func parsePKCS7(blob []byte) (*pkcs7Info, error) {
 
 	return &pkcs7Info{
 		signerCert:    signer,
-		contentDER:    spc.content, // SpcIndirectDataContent 的 SEQUENCE 内容 (messageDigest 的输入)
+		contentDER:    spc.content,
 		imageAlgOID:   imgAlgOID,
 		imageDigest:   imgHash,
 		signedAttrs:   attrsElem.full,
@@ -498,7 +525,6 @@ func AuthenticodeVerify(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// 证书表 → WIN_CERTIFICATE → PKCS#7
 	table := data[lay.certTableOff : lay.certTableOff+lay.certTableSize]
 	if len(table) < 8 {
 		return "", authErr("签名块长度异常")
@@ -527,7 +553,7 @@ func AuthenticodeVerify(path string) (string, error) {
 	}
 
 	// 2) 签名覆盖的 messageDigest == 被签名内容的哈希
-	//    注意: Authenticode 的 messageDigest 算的是 SpcIndirectDataContent 的
+	//    Authenticode 的 messageDigest 算的是 SpcIndirectDataContent 的
 	//    SEQUENCE *内容* (不含 tag/length), 不是整个 TLV —— 实测确认。
 	sigHashNew, err := hashByOID(p7.sigAlgOID)
 	if err != nil {
@@ -540,8 +566,8 @@ func AuthenticodeVerify(path string) (string, error) {
 	}
 
 	// 3) 用签名者证书的公钥验证签名本身
-	//    CMS 规则: 签名覆盖的是 authenticatedAttributes 以 SET (0x31) 重新编码的 DER,
-	//    而文件里存的是 [0] IMPLICIT (0xA0) —— 换掉首字节 tag 即可。
+	//    CMS 规则: 签名覆盖的是 authenticatedAttributes 以 SET (0x31) 重新编码的
+	//    DER, 而文件里存的是 [0] IMPLICIT (0xA0) —— 换掉首字节 tag 即可。
 	if len(p7.signedAttrs) < 2 {
 		return "", authErr("签名属性为空")
 	}
@@ -576,71 +602,7 @@ func AuthenticodeSignerThumbprint(path string) (string, error) {
 	return AuthenticodeVerify(path)
 }
 
-// certThumbprint: 证书的 SHA-1 指纹 (大写十六进制)。
-func certThumbprint(cert *x509.Certificate) string {
-	sum := sha1.Sum(cert.Raw)
-	return strings.ToUpper(hex.EncodeToString(sum[:]))
-}
-
-// AuthenticodeChainTrusted: 签名者证书的链能否被本机信任。
-//
-// 两种情况算可信:
-//   - 公共 CA 签发的证书 (链能一路验证到系统根)
-//   - 自签证书但已导入本机「受信任的根证书颁发机构」(安装器的可选任务会做这件事)
-//
-// 没导入信任库的自签证书 → 不可信, 此时靠"指纹与当前客户端一致"来认发行者。
-func AuthenticodeChainTrusted(cert *x509.Certificate) bool {
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		return false
-	}
-	_, err = cert.Verify(x509.VerifyOptions{
-		Roots:     pool,
-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
-	})
-	return err == nil
-}
-
-// updateSignatureDecision: 自更新替换的放行策略 (抽出来便于单测)。
-//
-//   - 签名者与当前运行的客户端同一张证书 → 放行 (自签场景: 这就是"同一个发行者")
-//   - 签名者的证书链本机可信 (公共 CA, 或已导入信任库的自签证书) → 放行
-//     (将来换正式证书时不该因为"和旧版不是同一张证书"而误杀合法更新)
-//
-// 其余情况 (无签名 / 摘要不符 / 别人自签的证书) 一律拒绝替换。
-func updateSignatureDecision(got, expected string, chainTrusted bool) error {
-	if expected != "" && strings.EqualFold(got, expected) {
-		return nil
-	}
-	if chainTrusted {
-		return nil
-	}
-	if expected == "" {
-		return fmt.Errorf("新版程序的签名者 (%s) 既不是当前客户端的发行者, 证书链也不受本机信任, 拒绝替换", got)
-	}
-	return fmt.Errorf("新版程序的签名者 (%s) 与当前客户端 (%s) 不一致, 且证书链不受本机信任, 拒绝替换", got, expected)
-}
-
-// verifyUpdateSignature: 下载完成、落地之前的签名把关。
-func verifyUpdateSignature(path string) error {
-	got, err := AuthenticodeVerify(path)
-	if err != nil {
-		return fmt.Errorf("新版程序签名校验未通过: %w", err)
-	}
-	expected := ""
-	if self, err := os.Executable(); err == nil {
-		if t, err := AuthenticodeVerify(self); err == nil {
-			expected = t
-		}
-	}
-	trusted := false
-	if cert, err := AuthenticodeSignerCert(path); err == nil {
-		trusted = AuthenticodeChainTrusted(cert)
-	}
-	return updateSignatureDecision(got, expected, trusted)
-}
-
-// AuthenticodeSignerCert: 取文件签名者证书 (用于链可信判断)。
+// AuthenticodeSignerCert: 取文件签名者证书。
 func AuthenticodeSignerCert(path string) (*x509.Certificate, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -663,4 +625,59 @@ func AuthenticodeSignerCert(path string) (*x509.Certificate, error) {
 		return nil, err
 	}
 	return p7.signerCert, nil
+}
+
+// AuthenticodeCertExpired: 签名者证书是否已过期。
+func AuthenticodeCertExpired(path string) (bool, error) {
+	cert, err := AuthenticodeSignerCert(path)
+	if err != nil {
+		return false, err
+	}
+	now := time.Now()
+	return now.After(cert.NotAfter) || now.Before(cert.NotBefore), nil
+}
+
+// certThumbprint: 证书的 SHA-1 指纹 (大写十六进制)。
+func certThumbprint(cert *x509.Certificate) string {
+	sum := sha1.Sum(cert.Raw)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
+// updateSignatureDecision: 自更新替换的放行策略 (抽出来便于单测)。
+//
+//   - 签名者与当前运行的客户端同一张证书 → 放行 (同一发行者)
+//   - 签名者在「已知发行者」白名单里 → 放行 (换证书后的新版本)
+//   - 否则 → 拒绝 (别人自签的证书、伪造的 exe)
+//
+// 注意: 换签名证书时旧客户端无法自动升级 —— 旧版不认识新证书的指纹, 只能
+// 手动装一次。release 说明里必须写清这一点。
+func updateSignatureDecision(got, expected string) error {
+	if expected != "" && strings.EqualFold(got, expected) {
+		return nil
+	}
+	if isKnownSigner(got) {
+		return nil
+	}
+	if expected == "" {
+		return fmt.Errorf("新版程序的签名者 (%s) 不是已知发行者, 拒绝替换", got)
+	}
+	return fmt.Errorf("新版程序的签名者 (%s) 与当前客户端 (%s) 不一致, 且不是已知发行者, 拒绝替换", got, expected)
+}
+
+// verifyUpdateSignature: 下载完成、落地之前的签名把关。
+func verifyUpdateSignature(path string) error {
+	got, err := AuthenticodeVerify(path)
+	if err != nil {
+		return fmt.Errorf("新版程序签名校验未通过: %w", err)
+	}
+	if expired, err := AuthenticodeCertExpired(path); err == nil && expired {
+		return fmt.Errorf("新版程序的签名证书已过期, 拒绝替换")
+	}
+	expected := ""
+	if self, err := os.Executable(); err == nil {
+		if t, err := AuthenticodeVerify(self); err == nil {
+			expected = t
+		}
+	}
+	return updateSignatureDecision(got, expected)
 }

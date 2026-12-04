@@ -131,7 +131,8 @@ func TestVerifyUpdateSignatureAcceptsOwnSigner(t *testing.T) {
 	}
 }
 
-// updateSignatureDecision: 放行策略的四种组合。
+// updateSignatureDecision: 放行策略 (签名者相同 / 已知发行者 → 放行; 其余拒绝)。
+// 白名单相关的组合在 authenticode_real_test.go 里测 (需要真实的自签指纹)。
 func TestUpdateSignatureDecision(t *testing.T) {
 	const (
 		self  = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
@@ -141,17 +142,14 @@ func TestUpdateSignatureDecision(t *testing.T) {
 		name     string
 		got      string
 		expected string
-		trusted  bool
 		wantErr  bool
 	}{
-		{"同一发行者 → 放行", self, self, false, false},
-		{"公共 CA 签发 → 放行", other, self, true, false},
-		{"别人自签且链不可信 → 拒绝", other, self, false, true},
-		{"无锚点且链不可信 → 拒绝", other, "", false, true},
-		{"无锚点但链可信 → 放行", other, "", true, false},
+		{"同一发行者 → 放行", self, self, false},
+		{"别人自签 → 拒绝", other, self, true},
+		{"无锚点且不认识 → 拒绝", other, "", true},
 	}
 	for _, c := range cases {
-		err := updateSignatureDecision(c.got, c.expected, c.trusted)
+		err := updateSignatureDecision(c.got, c.expected)
 		if (err != nil) != c.wantErr {
 			t.Errorf("%s: 期望错误=%v, 实际 err=%v", c.name, c.wantErr, err)
 		}

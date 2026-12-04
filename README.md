@@ -249,13 +249,14 @@ powershell -ExecutionPolicy Bypass -File build\signing\Trust-SigningCert.ps1
   不影响安装; 管理员「为所有用户」安装写入机器级, 不走这个确认框), 并在安装
   目录记账, 卸载时只撤销本次安装添加的那份信任 (Windows 可能再弹一次「根证书
   存储」删除确认; 若安装前本机已信任则原样保留, 卸载不动)
-- 换正式证书: 设环境变量 `AFD_SIGN_SHA1=<证书指纹>`, 流程不变 (正式构建不显示该任务)
-- 自签证书只被导入过 `.cer` 的机器信任 — 解决不了 SmartScreen /
-  智能应用控制对陌生程序的拦截, 那需要公共 CA 或微软签发的证书
 - 自更新验签 (v0.37.2): `engine/authenticode.go` 纯标准库解析 PE 证书表 +
   PKCS#7, 校验映像摘要 (内容没被改)、messageDigest (签名与内容绑在一起)、
-  签名者公钥 (签名确实是那张证书签的); 放行条件是"签名者与当前客户端同一张
-  证书"或"证书链本机可信"
+  签名者公钥 (签名确实是那张证书签的); 放行条件是"签名者是已知发行者"
+  (编译进二进制的 `knownSigners` 白名单) 或"与当前客户端同一张证书"
+- 换正式证书: 设环境变量 `AFD_SIGN_PFX=<pfx 路径>` (+ `AFD_SIGN_PFX_PASSWORD`)
+  或 `AFD_SIGN_SHA1=<证书指纹>`, 流程不变; **非自签证书的构建不显示「信任证书」
+  任务** (用户装机零弹窗)。换证书的完整步骤见
+  [docs/SIGNING-SWITCH.md](docs/SIGNING-SWITCH.md)
 
 ## 测试
 
