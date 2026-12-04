@@ -231,24 +231,51 @@ powershell -ExecutionPolicy Bypass -File build\installer\build-installer.ps1
 
 ### 代码签名
 
-出包脚本会给 `afd-client.exe` 和安装包签名 — **有证书才签, 没有就跳过并提示**。
+安装包和 exe 都带 Authenticode 数字签名 (自签证书 `CN=AFD Client`)。
+
+**装完提示「未知发布者」?** 这是自签证书的正常现象 —— 证书是我们自己签的,
+Windows 不认识它。程序**完全正常使用**, 只是文件属性里的发布者显示为
+「未知发布者」, SmartScreen 可能多问一句。
+
+**想去掉这个提示?** 两个办法, 选一个:
+
+| 办法 | 怎么做 | 适合谁 |
+|---|---|---|
+| **安装时勾选** | 安装向导的「附加任务」里勾「信任 AFD Client 的签名」, Windows 弹一次确认, 点「是」 | 大多数人 |
+| **装完再信任** | 下载 `afd-client-signing.cer`, 双击 → 「安装证书」→ 「本地计算机」 | 已经装完了 |
+
+> 信任只对**当前这台机器**生效, 别的电脑要各自信任一次。
+> 撤销: `powershell -ExecutionPolicy Bypass -File build\signing\Trust-SigningCert.ps1 -Undo`
+
+<details>
+<summary>维护者: 出包与换证书</summary>
 
 ```powershell
 # 自签证书, 一次性创建 (当前用户证书库, 私钥不可导出)
 powershell -ExecutionPolicy Bypass -File build\signing\New-SigningCert.ps1
-# 让这台机器信任这个签名 (可选; Windows 会弹「安全警告」, 核对指纹后点「是」; -Undo 撤销)
+# 让这台机器信任这个签名 (Windows 会弹「安全警告」, 核对指纹后点「是」; -Undo 撤销)
 powershell -ExecutionPolicy Bypass -File build\signing\Trust-SigningCert.ps1
 ```
 
 - 签名工具 `signtool.exe` 不用装 SDK: 脚本从 nuget.org 取微软官方包里的那份,
   校验它自己的微软签名后放在 `build\signing\tools\` (已 gitignore)
 - 公钥 `build\signing\afd-client-signing.cer` 入库, 不含私钥
-- 自签构建出的安装包带可选任务「信任 AFD Client 的自签证书」(默认不勾, 静默安装
+- 自签构建出的安装包带可选任务「信任 AFD Client 的签名」(默认不勾, 静默安装
   也不选, 除非显式 `/TASKS=trustsign`): 勾选后每用户安装写入当前用户证书库
   (首次导入某张证书时 Windows 会弹「安全警告」核对指纹, 点「否」则不建立信任、
   不影响安装; 管理员「为所有用户」安装写入机器级, 不走这个确认框), 并在安装
   目录记账, 卸载时只撤销本次安装添加的那份信任 (Windows 可能再弹一次「根证书
   存储」删除确认; 若安装前本机已信任则原样保留, 卸载不动)
+- 换商业 CA 证书 (零弹窗, 签名者显示真名) 见
+  [docs/SIGNING-SWITCH.md](docs/SIGNING-SWITCH.md);
+  采购比价见 [docs/CODE-SIGNING-PURCHASE.md](docs/CODE-SIGNING-PURCHASE.md)
+  与 [docs/CODE-SIGNING-CN.md](docs/CODE-SIGNING-CN.md)
+
+</details>
+
+<details>
+<summary>维护者: 自更新验签</summary>
+
 - 自更新验签 (v0.37.2): `engine/authenticode.go` 纯标准库解析 PE 证书表 +
   PKCS#7, 校验映像摘要 (内容没被改)、messageDigest (签名与内容绑在一起)、
   签名者公钥 (签名确实是那张证书签的); 放行条件是"签名者是已知发行者"

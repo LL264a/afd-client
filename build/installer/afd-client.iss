@@ -62,8 +62,11 @@ Name: "chinese"; MessagesFile: "ChineseSimplified.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "开机自动启动 (托盘常驻, 后台下载)"; GroupDescription: "附加任务:"; Flags: unchecked
 #ifdef SignSelfSigned
-; 默认不勾 = 不改本机信任设置; 静默安装也不选, 除非显式 /TASKS=trustsign。
-Name: "trustsign"; Description: "信任 AFD Client 的自签证书 (仅对本机生效, 它签的程序显示为有效签名; Windows 会再弹一次「安全警告」确认)"; GroupDescription: "附加任务:"; Flags: unchecked
+; 默认不勾 = 不动本机信任设置 (程序照样能用, 只是 Windows 显示「未知发布者」)。
+; 静默安装也不选, 除非显式 /TASKS=trustsign。
+; 勾选的价值: 装完在「文件属性 → 数字签名」里显示「AFD Client」而不是「未知发布者」,
+; 且 SmartScreen 不再因为"发布者陌生"额外拦截。
+Name: "trustsign"; Description: "信任 AFD Client 的签名 (装完显示「AFD Client」而非「未知发布者」; Windows 会弹一次确认, 点「是」)"; GroupDescription: "附加任务:"; Flags: unchecked
 #endif
 
 [Files]
@@ -71,8 +74,11 @@ Source: "..\bin\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 ; WebView2 Evergreen 引导器 (官方签名 ~1.9MB, 在线安装运行时)
 Source: "MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: ignoreversion
 #ifdef SignSelfSigned
-; 自签证书公钥 (不含私钥): 仅当用户勾选 trustsign 时由 [Code] 导入本机信任
+; 自签证书公钥 (不含私钥) —— 装两份:
+;   {tmp}  → 仅当用户勾选 trustsign 时由 [Code] 导入本机信任, 装完即删
+;   {app} → 留在程序目录, 用户想手动信任时直接双击 (不用去仓库翻文件)
 Source: "{#SignSelfSigned}"; DestDir: "{tmp}"; DestName: "{#SignCerName}"; Flags: deleteafterinstall
+Source: "{#SignSelfSigned}"; DestDir: "{app}"; DestName: "{#SignCerName}"; Flags: ignoreversion
 #endif
 
 [Icons]
