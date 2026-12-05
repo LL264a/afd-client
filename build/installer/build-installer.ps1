@@ -11,6 +11,17 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Set-Location $repoRoot
 
+# 0) 前端语法检查 —— app.js 是手工维护的单文件, 一次手滑 (比如注释吞掉
+# 下一行的函数声明) 就能让整个界面挂掉, 而 wails build 不检查 JS 语法。
+# node --check 只做语法分析, 不执行代码。
+$appJs = Join-Path $repoRoot 'frontend\dist\app.js'
+if (Get-Command node -ErrorAction SilentlyContinue) {
+    & node --check $appJs
+    if ($LASTEXITCODE -ne 0) { throw 'frontend/dist/app.js 语法错误 (node --check), 已中止出包' }
+} else {
+    Write-Warning '没装 node, 跳过前端语法检查'
+}
+
 # 1) 编译客户端
 $wails = Join-Path $env:USERPROFILE 'go\bin\wails.exe'
 if (-not (Test-Path $wails)) { $wails = 'wails' }

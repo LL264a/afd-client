@@ -35,6 +35,30 @@ const STATUS_LABEL = { down: "下载中", queued: "排队中", scheduled: "定�
 const fmtSize = (b) => b >= GB ? (b / GB).toFixed(2) + " GB" : b >= MB ? (b / MB).toFixed(0) + " MB" : b + " B";
 const fmtEta = (sec) => { if (!isFinite(sec) || sec < 0) return "--"; const t = Math.round(sec), m = Math.floor(t / 60), s = t % 60; return m + " 分 " + s + " 秒"; }; // 先取整再拆分位: 旧版 round(sec%60) 秒满 60 不进位 → 「0 分 60 秒」
 
+// friendlyErr: 把后端/Go 的原始错误翻成人话 (v0.37.7)。
+//
+// 原来直接把 err 原文上屏, 普通用户看到的是一坨技术信息:
+//   `Post "http://10.0.0.5:8080": dial tcp 10.0.0.5:8080: connectex: connection refused`
+// 这类文本读不出"地址/端口写错了"或"连不上服务器", 反而让人怀疑软件坏了。
+// 这里做常见错误的翻译, 认不出来的原样返回 (总比吞掉好)。
+function friendlyErr(e) {
+  const msg = String((e && e.message) || e || "");
+  if (!msg) return "未知错误";
+  const low = msg.toLowerCase();
+  if (low.indexOf("connection refused") >= 0) return "连不上服务器 (地址或端口不对? 服务没开?)";
+  if (low.indexOf("no such host") >= 0 || low.indexOf("dns") >= 0) return "域名解析不了 (检查地址拼写)";
+  if (low.indexOf("timeout") >= 0 || low.indexOf("deadline exceeded") >= 0) return "连接超时 (网络不通或服务器无响应)";
+  if (low.indexOf("certificate") >= 0 && low.indexOf("expired") >= 0) return "服务器证书已过期";
+  if (low.indexOf("certificate") >= 0) return "服务器证书无效 (可能是自签证书或被拦截)";
+  if (low.indexOf("connection reset") >= 0 || low.indexOf("eof") >= 0) return "连接被断开 (服务器中断了下载)";
+  if (low.indexOf("no space") >= 0 || low.indexOf("disk") >= 0 && low.indexOf("full") >= 0) return "磁盘空间不足";
+  if (low.indexOf("being used by another process") >= 0 || low.indexOf("used by another process") >= 0) return "文件被其它程序占用, 关掉那个程序再试";
+  if (low.indexOf("access is denied") >= 0 || low.indexOf("permission") >= 0) return "没有权限 (试试以管理员身份运行)";
+  if (low.indexOf("file exists") >= 0) return "文件已存在";
+  if (low.indexOf("no such file") >= 0) return "文件不存在";
+  return msg;
+}
+
 let toastTimer = null;
 function toast(msg) {
   $("#toast-text").textContent = msg;
@@ -56,7 +80,11 @@ function showUpdateRebootBtn(ver) {
 
 // updateProgress: 更新下载进度 (v0.37.4)。25MB+ 的包不给进度, 用户只能干等。
 // 状态存在全局, 供事件回调与按钮点击处共用。
-const updateProgress = { downloaded: 0, total: 0, t0: 0 };
+//
+// v0.37.7: 用 downloading 标志判断"正在下载", 不再靠文案前缀 ——
+// 原来的条件是 textContent.indexOf("下载中") === 0, 而点击处写的是
+// "发现新版 X — 下载中…", 开头是"发现新版" → 条件永远为假, 进度一次都没显示过。
+const updateProgress = { downloaded: 0, total: 0, t0: 0, downloading: false };
 
 function fmtUpdateProgress() {
   const { downloaded, total, t0 } = updateProgress;
@@ -165,6 +193,7 @@ $$("#dl-filters .fpill").forEach(b => b.addEventListener("click", () => {
 // ---- 连接服务器 (设置页) ----
 $("#srv-connect").addEventListener("click", connectServer);
 $("#srv-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") connectServer(); });
+let srvConnecting = false;
 async function connectServer() {
   const base = $("#srv-base").value.trim().replace(/\/+$/, "");
   const user = $("#srv-user").value.trim();
@@ -173,6 +202,14 @@ async function connectServer() {
     $("#srv-err").textContent = "请填写服务器地址、账号和密码";
     return;
   }
+  // v0.37.7: 连接期间禁用按钮 —— 原来按钮一直可点, 用户连点两三次会并发登录,
+  // 后到的失败结果把先到的成功覆盖成错误, 没法判断当前到底连没连上
+  if (srvConnecting) { toast("正在连接, 请稍候"); return; }
+  srvConnecting = true;
+  const btn = $("#srv-connect");
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "连接中…";
   $("#srv-err").textContent = "连接中...";
   try {
     session = await App.Login(base, user, pass);
@@ -182,7 +219,11 @@ async function connectServer() {
     applyMode();
     if (curView === "lib") refreshLibrary(libPath);
   } catch (err) {
-    $("#srv-err").textContent = String(err).replace(/^错误: /, "");
+    $("#srv-err").textContent = friendlyErr(err);
+  } finally {
+    srvConnecting = false;
+    btn.disabled = false;
+    btn.textContent = oldText;
   }
 }
 
@@ -316,22 +357,35 @@ document.body.addEventListener("click", (e) => {
   cycleLibSort(th.dataset.libSort);
 });
 
+// libSeq: 文件库刷新序号 (v0.37.7) —— 两个并发请求乱序返回时, 旧响应会
+// 覆盖新路径的数据 → 面包屑显示 B 目录、列表却是 A 目录的文件, 用户按列表
+// 里的名字点下载就会下错文件。同 openConfirm/loadDetailExtra 的 seq 令牌做法。
+let libSeq = 0;
+
 async function refreshLibrary(relPath) {
   if (session.mode !== "cluster") { files = []; libFiles = []; libLocalFiles = []; return; }
-  libPath = relPath || "";
+  const mySeq = ++libSeq;
+  const wantPath = relPath || "";
+  libPath = wantPath;
   const tb = $("#lib-body");
+  // 切换目录时先清空旧行 —— 原来保留上一个目录的内容直到新数据回来,
+  // 用户看着像"点击没生效"
+  tb.innerHTML = `<tr><td colspan="5" class="empty">加载中…</td></tr>`;
   let view;
   try {
-    view = await App.FileLibrary(libPath);
+    view = await App.FileLibrary(wantPath);
   } catch (err) {
-    tb.innerHTML = `<tr><td colspan="5" class="empty">${esc(String(err))}</td></tr>`;
+    if (mySeq !== libSeq) return; // 已被更新的请求取代, 丢弃
+    tb.innerHTML = `<tr><td colspan="5" class="empty">${esc(friendlyErr(err))}</td></tr>`;
     $("#lib-local-section").hidden = true;
     return;
   }
+  if (mySeq !== libSeq) return; // 过期响应: 丢弃 (别覆盖新路径的显示)
   libFiles = view.entries || [];
   libLocalFiles = view.local_entries || [];
   await loadLibHistory();
-  renderCrumbs(libPath);
+  if (mySeq !== libSeq) return; // loadLibHistory 是 await, 期间又可能变了
+  renderCrumbs(wantPath);
   const parts = [(session.servers || []).length + " 台服务器"];
   parts.push("服务器 " + libFiles.length);
   if (libLocalFiles.length) parts.push("本地 " + libLocalFiles.length);
@@ -710,12 +764,23 @@ function buildLibCtxMenu(kind, keys) {
     ico: "download",
     label: one ? dlLabel : dlLabel + " (" + keys.length + ")",
     act: async () => {
+      // v0.37.7: 右键路径也要在途互斥 (行内按钮有, 这里原来没有) ——
+      // 创建过程中再右键同一批会重复建任务 (同 URL 双写 → 出 "x (1).zip" 副本)
+      if (libDlBusy) { toast("正在创建任务, 请稍候"); return; }
+      libDlBusy = true;
+      let ok = 0, fail = 0, lastErr = "";
       try {
-        for (const k of keys) await App.BuildMultiSourceTask(k, saveDir, 8);
-        toast("任务已创建 · 多源并发下载");
+        for (const k of keys) {
+          try { await App.BuildMultiSourceTask(k, saveDir, 8); ok++; }
+          catch (e) { fail++; lastErr = String(e && e.message || e); }
+        }
+        // v0.37.7: 部分失败要说清已成功几个 —— 原来只报「创建失败」,
+        // 用户不知道前几个已经建好了, 于是重跑一次 → 又多几个重复任务
+        if (ok) toast("已创建 " + ok + " 个任务" + (fail ? " · " + fail + " 个失败 (" + lastErr.slice(0, 60) + ")" : ""));
+        else toast("创建失败: " + friendlyErr(lastErr));
         showView("dl");
         await pollTasks();
-      } catch (err) { toast("创建失败: " + err); }
+      } finally { libDlBusy = false; }
     },
   });
   if (s0.is_dir) {
@@ -1045,7 +1110,7 @@ document.body.addEventListener("change", (e) => {
   // v0.34.0: 详情页队列下拉 (事件委托, 不随 600ms 重绘销毁)
   if (t.id === "dt-queue") {
     const id = t.dataset.dtid;
-    if (id) App.SetTaskQueue(id, t.value).then(() => toast("已移到队列 " + t.value)).catch(err => toast("失败: " + err));
+    if (id) App.SetTaskQueue(id, t.value).then(() => toast("已移到队列 " + t.value)).catch(err => toast("失败: " + friendlyErr(err)));
     return;
   }
   // 下载任务卡勾选框 (v0.26.1): 与卡片点击/框选共用 selectedIds
@@ -1149,7 +1214,7 @@ document.body.addEventListener("click", async (e) => {
       toast("任务已创建 · 多源并发下载");
       showView("dl");
       await pollTasks();
-    } catch (err) { toast("创建失败: " + err); } finally { libDlBusy = false; }
+    } catch (err) { toast("创建失败: " + friendlyErr(err)); } finally { libDlBusy = false; }
     return;
   }
   // 已下载文件: 打开文件 (v0.13.1); 失败任务: 重新下载 (v0.13.2, 断点续传恢复)
@@ -1173,9 +1238,11 @@ document.body.addEventListener("click", async (e) => {
   }
   const retry = e.target.closest("[data-lib-retry]");
   if (retry) {
-    App.ResumeTask(retry.dataset.libRetry);
-    toast("已恢复下载");
-    setTimeout(pollTasks, 300);
+    // v0.37.7: 不要无条件报「已恢复下载」—— 后端对不存在的任务 id 是静默 return,
+    // 界面弹了成功提示但下载永远不会开始, 用户一直干等
+    App.ResumeTask(retry.dataset.libRetry)
+      .then(() => { toast("已恢复下载"); setTimeout(pollTasks, 300); })
+      .catch((err) => toast("恢复失败: " + friendlyErr(err)));
     return;
   }
   // 删除 (本地/服务器: 均弹确认框 —— 家规「破坏性操作一律确认」;
@@ -1423,7 +1490,11 @@ document.addEventListener("keydown", (e) => {
       if (anyDown && t.status === "down") App.PauseTask(t.id);
       else if (!anyDown && (t.status === "paused" || t.status === "error")) App.ResumeTask(t.id);
     });
-    toast(anyDown ? "已暂停选中任务" : "已继续选中任务");
+    // v0.37.7: 只报实际会动的那些 —— 原来无条件说「已暂停」, 但任务 id 失效时
+    // 后端静默 return, 用户以为暂停了其实没动
+    const willAct = sel.filter(t => anyDown ? t.status === "down" : (t.status === "paused" || t.status === "error"));
+    if (!willAct.length) { toast("选中的任务没有可暂停/继续的"); return; }
+    toast((anyDown ? "已暂停 " : "已继续 ") + willAct.length + " 个任务");
   }
 });
 if (typeof window.addEventListener === "function") window.addEventListener("blur", hideCtxMenu);
@@ -1827,9 +1898,19 @@ $("#dlg-urls").addEventListener("input", function () {
 // confirmCtx 置空模式同款; #batch-ok / 文件库多源下载同批处理。
 let dlgOkBusy = false;
 $("#dlg-ok").addEventListener("click", async () => {
-  if (dlgOkBusy) return;
+  if (dlgOkBusy) { toast("正在处理, 请稍候"); return; }
   dlgOkBusy = true;
-  try { await dlgOkGo(); } finally { dlgOkBusy = false; }
+  // v0.37.7: 处理期间禁用按钮并给提示 —— 原来只静默 return, 用户见界面毫无变化
+  // 就以为按钮坏了, 连点几次; 点「取消」也并不能中止已在进行的那次创建
+  const btn = $("#dlg-ok");
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "处理中…";
+  try { await dlgOkGo(); } finally {
+    dlgOkBusy = false;
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
 });
 async function dlgOkGo() {
   // 多源: 每行一个链接 → 一个任务带多个源, 分段摊给各源并发拉
@@ -1872,7 +1953,7 @@ async function dlgOkGo() {
     }
     await startFromDlg(usable, adv);
     if (dup.length) toast(`已创建 ${usable.length} 个任务 · ${dup.length} 条已在下载中已跳过`);
-  } catch (err) { toast("创建失败: " + err); }
+  } catch (err) { toast("创建失败: " + friendlyErr(err)); }
 }
 
 // dlgAdvOpts: 收集新建对话框的高级区 (headers 文本 + 定时时刻), 单链接用
@@ -2002,7 +2083,7 @@ $("#cf-never").addEventListener("click", async () => {
     const cb = $("#set-clipboard");
     if (cb) cb.checked = false;
     toast("已关闭剪贴板自动弹窗 · 可在设置里重新开启");
-  } catch (e) { toast("关闭失败: " + e); }
+  } catch (e) { toast("关闭失败: " + friendlyErr(e)); }
 });
 $("#cf-cancel").addEventListener("click", () => { confirmCtx = null; $("#confirm-dlg").hidden = true; });
 $("#cf-ok").addEventListener("click", async () => {
@@ -2060,7 +2141,7 @@ $("#cf-ok").addEventListener("click", async () => {
   } catch (err) {
     // v0.30.1: 失败也收掉对话框 —— confirmCtx 已置空, 留在屏上就是死按钮
     closeMine();
-    toast("创建失败: " + err);
+    toast("创建失败: " + friendlyErr(err));
   }
 });
 $("#cf-chgdir").addEventListener("click", pickDir);
@@ -2078,8 +2159,15 @@ $("#close-exit").addEventListener("click", () => resolveClose("exit"));
 async function resolveClose(action) {
   const remember = $("#close-remember").checked;
   $("#close-dlg").hidden = true;
-  try { await App.ResolveClose(action, remember); } catch (e) {}
-  if (action === "tray") toast("已缩到托盘 · 下载继续 · 点托盘图标唤回");
+  // v0.37.7: 失败要有反馈 —— 原来 catch 吞掉, 用户看到对话框消失、程序既不退出
+  // 也不缩托盘、也没有任何文字, 以为程序崩了
+  try {
+    await App.ResolveClose(action, remember);
+    if (action === "tray") toast("已缩到托盘 · 下载继续 · 点托盘图标唤回");
+  } catch (e) {
+    toast("操作失败: " + String(e && e.message || e));
+    $("#close-dlg").hidden = false; // 失败就把对话框放回去, 让用户能重试
+  }
 }
 
 // ---- 批量导入 (v0.21.0, IDM 剪贴板批量下载): 粘贴文本 → 提取链接 →
@@ -2271,7 +2359,14 @@ async function startBatchProbe(seq) {
         const pn = p.name && p.name !== "" ? p.name : it.name;
         it.name = pn;
         it.ext = extOf(pn) || it.ext;
-      } catch (e) { it.size = 0; }
+        it.probeFailed = false;
+      } catch (e) {
+        // v0.37.7: 区分「探测失败(死链/网络问题)」与「服务器不返回大小」——
+        // 原来一律 size=0, 两者在 UI 上完全一样, 用户分不出哪些链接已经失效
+        it.size = 0;
+        it.probeFailed = true;
+        it.probeErr = String(e && e.message || e);
+      }
       it.probing = false;
       if (seq === batchProbeSeq) renderBatchList();
     }
@@ -2358,8 +2453,12 @@ function renderBatchList() {
   const checked = batchItems.filter(it => it.checked);
   const psum = checked.reduce((s, it) => s + (it.size > 0 ? it.size : 0), 0);
   // 页头已选计数 + 勾选项聚合大小 (IDM: 选了什么/多大一目了然)
+  // v0.37.7: 勾选项里有探测失败的, 明确标出来 —— 否则用户全选下载后才发现
+  // 一半是死链, 以为软件坏了
+  const badCount = checked.filter(it => it.probeFailed).length;
   $("#batch-picked").textContent = `已选 ${checked.length}/${batchItems.length}` +
-    (psum > 0 ? ` · 共 ${fmtSize(psum)}` : "");
+    (psum > 0 ? ` · 共 ${fmtSize(psum)}` : "") +
+    (badCount ? ` · ${badCount} 个探测失败` : "");
   // 探测进度 (全部完成自动隐藏)
   const probing = batchItems.filter(it => it.probing).length;
   const probeEl = $("#batch-probe");
@@ -2372,6 +2471,7 @@ function renderBatchList() {
       <input type="checkbox" data-burl="${esc(it.url)}" ${it.checked ? "checked" : ""} style="accent-color:var(--brand);flex:none">
       <span class="bname" title="${esc(it.url)}">${esc(it.name)}</span>
       ${it.probing ? '<span class="bsz">探测中…</span>'
+        : it.probeFailed ? `<span class="bsz" style="color:var(--danger)" title="${esc(it.probeErr || "")}">探测失败</span>`
         : it.size > 0 ? `<span class="bsz">${fmtSize(it.size)}</span>`
         : '<span class="bsz">大小未知</span>'}
       ${it.ext ? `<span class="pill bext">${esc(it.ext)}</span>` : '<span class="bext"></span>'}
@@ -2495,9 +2595,18 @@ $("#btn-scrape-back").addEventListener("click", () => {
 $("#zip-dlg-close").addEventListener("click", () => { $("#zip-dlg").hidden = true; });
 let batchOkBusy = false; // v0.34.0: 双击互斥 (同 #dlg-ok)
 $("#batch-ok").addEventListener("click", async () => {
-  if (batchOkBusy) return;
+  if (batchOkBusy) { toast("正在处理, 请稍候"); return; }
   batchOkBusy = true;
-  try { await batchOkGo(); } finally { batchOkBusy = false; }
+  // v0.37.7: 处理期间禁用按钮并给提示 (同 #dlg-ok)
+  const btn = $("#batch-ok");
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "处理中…";
+  try { await batchOkGo(); } finally {
+    batchOkBusy = false;
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
 });
 async function batchOkGo() {
   // 列表模式: 只下载勾选项; 输入模式 (未解析): 全量提交 (旧行为兜底)
@@ -2541,7 +2650,7 @@ async function batchOkGo() {
       const reason = fail.length ? " · " + (fail[0].err || "").slice(0, 60) + (fail.length > 1 ? ` 等 ${fail.length} 条` : "") : "";
       toast("已创建 " + (results.length - fail.length) + " / " + results.length + " 个任务" + reason);
       pollTasks();
-    }).catch(err => { toast("批量导入失败: " + err); });
+    }).catch(err => { toast("批量导入失败: " + friendlyErr(err)); });
   }
   await pollTasks();
 }
@@ -2570,6 +2679,15 @@ window.runtime?.EventsOn?.("clipboard:urls", async (urls) => {
   }
   const sig = urls.join("\n");
   if (sig === lastClipSig && (curView === "batch" || !$("#confirm-dlg").hidden)) return;
+  // v0.37.7: 批量页/确认框开着时, 新的剪贴板内容不要把它们重置 ——
+  // 原来 openBatch 会清掉 batchItems 和 textarea, 用户整理好的 50 条链接和
+  // 勾选全没了 (无任何提示); 确认框里改好的文件名也被清空。
+  // 这里只提示, 由用户自己决定要不要替换。
+  if (curView === "batch" && batchItems.length) {
+    toast("检测到新的剪贴板链接 · 已保留当前批量列表 (刷新页面可重新载入)");
+    lastClipSig = sig;
+    return;
+  }
   lastClipSig = sig;
   if (urls.length === 1) {
     // v0.34.1: 链接已有进行中任务 → 不弹框直接定位 (IDM 语义: 点开始看到
@@ -2950,10 +3068,19 @@ function renderSettings() {
       }).join("")
     : '<div class="empty">未连接服务器 — 下面的表单可添加 AFD 服务器</div>';
   $$("#set-servers [data-disc]").forEach(b => b.addEventListener("click", async () => {
-    try { await App.Disconnect(b.dataset.disc); } catch (e) {}
-    session = await App.Session();
-    applyMode();
-    toast("已断开该服务器");
+    // v0.37.7: 断开失败要如实报 —— 原来 catch 吞掉错误、且无条件播报「已断开」,
+    // 用户以为已经断开 (凭据其实还在服务端) 而安心走开
+    b.disabled = true;
+    try {
+      await App.Disconnect(b.dataset.disc);
+      session = await App.Session();
+      applyMode();
+      toast("已断开该服务器");
+    } catch (e) {
+      toast("断开失败: " + String(e && e.message || e));
+    } finally {
+      b.disabled = false;
+    }
   }));
   // 预填上次用过的地址
   if (servers.length === 0) {
@@ -3003,12 +3130,12 @@ if (schedBtn) schedBtn.addEventListener("click", async () => {
 // v0.23.0 设置绑定: 重试/分类/代理/站点库/导入导出
 function bindV23Settings() {
   const rm = $("#set-retrymax"), ac = $("#set-autocat"), px = $("#set-proxy");
-  if (rm) rm.addEventListener("change", async () => { try { await App.SetAutoRetryMax(parseInt(rm.value, 10) || 0); toast("已保存"); } catch (e) { toast("失败: " + e); } });
-  if (ac) ac.addEventListener("change", async () => { try { await App.SetAutoCategory(ac.checked); toast(ac.checked ? "分类归档已开启 (对新任务生效)" : "分类归档已关闭"); } catch (e) { toast("失败: " + e); } });
+  if (rm) rm.addEventListener("change", async () => { try { await App.SetAutoRetryMax(parseInt(rm.value, 10) || 0); toast("已保存"); } catch (e) { toast("失败: " + friendlyErr(e)); } });
+  if (ac) ac.addEventListener("change", async () => { try { await App.SetAutoCategory(ac.checked); toast(ac.checked ? "分类归档已开启 (对新任务生效)" : "分类归档已关闭"); } catch (e) { toast("失败: " + friendlyErr(e)); } });
   if (px && !px.dataset.bound) {
     px.dataset.bound = "1";
     $("#btn-proxy-save").addEventListener("click", async () => {
-      try { await App.SetProxyURL(px.value.trim()); toast("代理已保存 (重启客户端后生效)"); } catch (e) { toast("失败: " + e); }
+      try { await App.SetProxyURL(px.value.trim()); toast("代理已保存 (重启客户端后生效)"); } catch (e) { toast("失败: " + friendlyErr(e)); }
     });
   }
   const sb = $("#btn-siteauth-save");
@@ -3020,14 +3147,21 @@ function bindV23Settings() {
       // v0.31.0: 带 scheme 自动剥掉 — 匹配端比较的是 u.Host (永不含 scheme),
       // 带协议保存会"看似成功"但永不匹配 (防盗链站点全部 403)
       host = host.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
-      try { await App.SetSiteAuth(host, hd); toast("站点认证已保存 (新任务自动带)"); $("#siteauth-host").value = ""; $("#siteauth-headers").value = ""; renderSiteAuths(); } catch (e) { toast("失败: " + e); }
+      // v0.37.7: 必须是裸 host (域名[:端口]) —— 填成 example.com/api 或带路径时,
+      // 匹配端按 u.Host 比对永远匹配不上, 保存却"成功" → 该站下载全部 403,
+      // 用户查不出原因 (跟之前「带 scheme」的坑一模一样)
+      if (!/^[A-Za-z0-9._-]+(:\d{1,5})?$/.test(host)) {
+        toast("host 格式不对: 只填域名或 域名:端口 (不要带路径/协议/末尾斜杠)");
+        return;
+      }
+      try { await App.SetSiteAuth(host, hd); toast("站点认证已保存 (新任务自动带)"); $("#siteauth-host").value = ""; $("#siteauth-headers").value = ""; renderSiteAuths(); } catch (e) { toast("失败: " + friendlyErr(e)); }
     });
     $("#siteauth-list").addEventListener("click", async (e) => {
       const b = e.target.closest("[data-sadel]");
-      if (b) { try { await App.RemoveSiteAuth(b.dataset.sadel); renderSiteAuths(); } catch (err) { toast("失败: " + err); } }
+      if (b) { try { await App.RemoveSiteAuth(b.dataset.sadel); renderSiteAuths(); } catch (err) { toast("失败: " + friendlyErr(err)); } }
     });
     $("#btn-tasks-export").addEventListener("click", async () => {
-      try { const p = await App.ExportTasksDialog(); if (p) toast("已导出: " + p); } catch (e) { toast("导出失败: " + e); }
+      try { const p = await App.ExportTasksDialog(); if (p) toast("已导出: " + p); } catch (e) { toast("导出失败: " + friendlyErr(e)); }
     });
     const ub = $("#btn-update-check");
     if (ub && !ub.dataset.bound) {
@@ -3044,12 +3178,15 @@ function bindV23Settings() {
           updateProgress.downloaded = 0;
           updateProgress.total = r.size || 0;
           updateProgress.t0 = Date.now();
+          updateProgress.downloading = true;
           const p = await App.DownloadUpdate(r.asset_url);
+          updateProgress.downloading = false;
           // v0.37.3: 下载即验签, 之后点「重启升级」自动完成替换 —— 不用手动改名文件
           info.textContent = "已下载并验签通过 (" + r.latest + ") — 点「重启升级」自动安装";
           toast("更新已下载并验签通过, 点「重启升级」完成安装");
           showUpdateRebootBtn(r.latest);
         } catch (e) {
+          updateProgress.downloading = false;
           // v0.37.6: 分开报「检查失败」与「下载失败」—— 原来一律说"检查失败",
           // 但多数时候检查是成功的、是下载挂了, 文案误导人以为是网络查询问题
           const msg = String(e && e.message || e);
@@ -3084,9 +3221,10 @@ function bindV23Settings() {
     $("#btn-tasks-import").addEventListener("click", async () => {
       try {
         const n = await App.ImportTasksDialog();
+        if (n < 0) return;                 // 用户取消了文件对话框 —— 不提示
         if (n > 0) { toast("已导入 " + n + " 个任务 (暂停态, 点继续开始)"); pollTasks(); }
         else { toast("没有新任务 (全部已存在或条目无效)"); }
-      } catch (e) { toast("导入失败: " + e); }
+      } catch (e) { toast("导入失败: " + friendlyErr(e)); }
     });
   }
 }
@@ -3469,7 +3607,7 @@ window.runtime?.EventsOn?.("update:progress", (d) => {
   if (d.total) updateProgress.total = d.total;
   const info = $("#update-info");
   // 下载完成后的文案由点击处负责改写, 这里只更新下载中的部分
-  if (info && info.textContent.indexOf("下载中") === 0) {
+  if (info && updateProgress.downloading) {
     info.textContent = fmtUpdateProgress();
   }
 });
@@ -3602,7 +3740,13 @@ async function renderSched() {
         ${ruleOf(n) ? `<button class="btn" data-qsdel="${esc(n)}" style="padding:1px 8px;font-size:10px;flex:none">清除</button>` : ""}
       </div>`;
     }).join("");
-  } catch (e) {}
+  } catch (e) {
+    // v0.37.7: 加载失败要明示 —— 原来 catch 吞掉, 队列区保持旧内容或空白,
+    // 用户以为自己的队列被删了/系统出 bug, 去设置里乱改一通
+    $("#sched-q-cnt").textContent = "加载失败";
+    $("#sched-queues").innerHTML = `<div class="empty">队列读取失败: ${esc(String(e && e.message || e))}</div>`;
+    toast("队列加载失败, 请重试");
+  }
   const sched = tasks.filter(t => t.status === "scheduled");
   $("#sched-tasks-cnt").textContent = sched.length + " 个";
   $("#sched-tasks").innerHTML = sched.map(t => `
@@ -3629,24 +3773,32 @@ $("#btn-sched").addEventListener("click", openSched);
 $("#sched-close").addEventListener("click", () => { $("#sched-dlg").hidden = true; });
 $("#sched-tasks").addEventListener("click", async (e) => {
   const now = e.target.closest("[data-sched-now]");
-  if (now) { try { await App.ResumeTask(now.dataset.schedNow); toast("已立即开始"); await pollTasks(); renderSched(); } catch (err) { toast("失败: " + err); } return; }
+  if (now) { try { await App.ResumeTask(now.dataset.schedNow); toast("已立即开始"); await pollTasks(); renderSched(); } catch (err) { toast("失败: " + friendlyErr(err)); } return; }
   const cancel = e.target.closest("[data-sched-cancel]");
-  if (cancel) { try { await App.CancelTaskSchedule(cancel.dataset.schedCancel); toast("已取消定时 (任务回到暂停)"); await pollTasks(); renderSched(); } catch (err) { toast("失败: " + err); } }
+  if (cancel) { try { await App.CancelTaskSchedule(cancel.dataset.schedCancel); toast("已取消定时 (任务回到暂停)"); await pollTasks(); renderSched(); } catch (err) { toast("失败: " + friendlyErr(err)); } }
 });
 $("#sched-queues").addEventListener("change", async (e) => {
   const inp = e.target.closest("[data-qlimit]");
   if (!inp) return;
-  try { await App.SetQueueLimit(inp.dataset.qlimit, parseInt(inp.value, 10) || 0); toast("队列并发已更新"); renderSched(); } catch (err) { toast("失败: " + err); }
+  // v0.37.7: 负数要归零 —— 引擎把 <=0 当"不限", 原来填 -5 会原样存进去,
+  // 界面显示 -5 而实际是不限流, 用户以为限了速
+  let n = parseInt(inp.value, 10);
+  if (!isFinite(n) || n < 0) n = 0;
+  try {
+    await App.SetQueueLimit(inp.dataset.qlimit, n);
+    toast(n > 0 ? ("队列并发已更新 (" + n + ")") : "队列并发已更新 (不限)");
+    renderSched();
+  } catch (err) { toast("失败: " + friendlyErr(err)); }
 });
 $("#sched-queues").addEventListener("click", async (e) => {
   const b = e.target.closest("[data-qdel]");
   if (!b) return;
-  try { await App.RemoveQueue(b.dataset.qdel); toast("队列已删除 (任务回主队列)"); renderSched(); } catch (err) { toast("失败: " + err); }
+  try { await App.RemoveQueue(b.dataset.qdel); toast("队列已删除 (任务回主队列)"); renderSched(); } catch (err) { toast("失败: " + friendlyErr(err)); }
 });
 $("#sched-q-add").addEventListener("click", async () => {
   const name = $("#sched-q-name").value.trim();
   if (!name) { toast("填队列名"); return; }
-  try { await App.AddQueue(name, parseInt($("#sched-q-limit").value, 10) || 0); toast("队列已添加"); $("#sched-q-name").value = ""; renderSched(); } catch (err) { toast("失败: " + err); }
+  try { await App.AddQueue(name, parseInt($("#sched-q-limit").value, 10) || 0); toast("队列已添加"); $("#sched-q-name").value = ""; renderSched(); } catch (err) { toast("失败: " + friendlyErr(err)); }
 });
 // 队列调度规则: 保存 / 清除 (v0.37.0) —— 启停时刻 "HH:MM" 由 <input type=time>
 // 原生给出; 起止任一为空视为没填 (不静默当规则删)。

@@ -24,7 +24,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.37.6"
+const appVersion = "v0.37.7"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -526,12 +526,19 @@ func (a *App) ExportTasksDialog() (string, error) {
 	return path, nil
 }
 
+// ImportTasksDialog: 打开文件对话框导入任务清单。
+//
+// v0.37.7: 用户取消对话框时返回 (-1, nil) —— 原来返回 0, 前端把 0 一律显示成
+// 「没有新任务 (全部已存在或条目无效)」, 用户以为自己的清单有问题, 反复导入换文件试。
 func (a *App) ImportTasksDialog() (int, error) {
 	path, err := wailsruntime.OpenFileDialog(a.ctx, wailsruntime.OpenDialogOptions{
 		Filters: []wailsruntime.FileFilter{{DisplayName: "AFD 任务清单 (*.json)", Pattern: "*.json"}},
 	})
-	if err != nil || path == "" {
+	if err != nil {
 		return 0, err
+	}
+	if path == "" {
+		return -1, nil // 用户取消了 —— 不是错误, 也不是"没有新任务"
 	}
 	return a.manager.ImportTasksFrom(path)
 }
