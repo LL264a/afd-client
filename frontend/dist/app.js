@@ -1619,7 +1619,9 @@ function renderList() {
     if (!shown.some(x => x.id === id)) selectedIds.delete(id);
   }
   if (!tasks.length) {
-    el.innerHTML = '<div class="card"><div class="emptywrap">' + EMPTY_ART +
+    // v0.37.11: emptystate class 让气泡自适应填满剩余高度 (原来只有内容高,
+    // 下面一大片空白, 看着像界面没加载完)
+    el.innerHTML = '<div class="card emptystate"><div class="emptywrap">' + EMPTY_ART +
       '<div class="emptytitle">还没有下载任务</div><div class="emptyhint">' +
       (session.mode === "cluster" ? "从左侧文件库点「多源下载」, 或点右上「新建任务」粘贴直链" : "点右上「新建任务」粘贴直链, 也可直接复制链接让剪贴板帮你填") +
       '</div></div></div>';

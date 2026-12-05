@@ -397,10 +397,25 @@ svg.ic { width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-width
 .empty { text-align: center; color: var(--muted); padding: 26px 0; font-size: 12px; }
 
 /* ---- 空态插图 ---- */
+/* v0.37.11: 空状态气泡自适应填满剩余高度 —— 原来只有内容高, 下面一大片空白,
+   看着像"界面没加载完"。有任务时这些规则不生效 (卡片不在列表容器里)。 */
 .emptywrap { display: flex; flex-direction: column; align-items: center; padding: 42px 0 30px; gap: 4px; }
 .emptyart { width: 130px; height: 100px; opacity: .8; margin-bottom: 8px; }
 .emptytitle { font-size: 14px; font-weight: 600; color: var(--text-2); }
 .emptyhint { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+/* 空态卡片: 撑满下载区剩余高度 */
+#view-dl { display: flex; flex-direction: column; height: 100%; }
+#dl-list { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.card.emptystate { flex: 1; min-height: 0; display: flex; flex-direction: column; margin-bottom: 0; }
+/* 内容不绝对居中, 而是偏上 (约 38% 处) —— 绝对居中会让插图掉到视觉中线以下,
+   看着像"内容被推到下面去了"。用 padding-top 比例控制。 */
+.card.emptystate .emptywrap {
+  flex: 1; justify-content: flex-start; padding: 14% 24px 24px; gap: 6px;
+}
+.card.emptystate .emptyart { transform: scale(1.28); margin-bottom: 14px; }
+.card.emptystate .emptytitle { font-size: 15px; }
+.card.emptystate .emptyhint { font-size: 12.5px; }
 
 /* ---- 详情页 ---- */
 .tabs { display: flex; gap: 2px; margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); }
