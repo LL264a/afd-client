@@ -13,5 +13,8 @@ func InstallPendingUpdate() (bool, error) { return false, nil }
 // StartUpdateInstaller: 非 Windows 不支持。
 func StartUpdateInstaller() (bool, error) { return false, nil }
 
+// CleanupStaleBackup: 非 Windows 无升级备份。
+func CleanupStaleBackup() {}
+
 // RunUpdateHelper: 非 Windows 不支持。
 func RunUpdateHelper(args []string) int { return 2 }

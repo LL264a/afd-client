@@ -51,6 +51,33 @@ func InstallPendingUpdate() (bool, error) {
 	return installed, nil
 }
 
+// CleanupStaleBackup: 启动时删掉同目录的陈旧 .old 备份。
+//
+// v0.37.9: 只在替换器里删备份是不够的 —— 执行替换的是**旧版客户端自己**
+// (它以 -update-helper 模式自启动), 新版里的清理逻辑压根没参与那次替换。
+// 于是「从没有清理逻辑的版本升上来」的用户, 每次升级都留一个 26MB 的 .old。
+//
+// 改成由客户端启动时清理: 不管 .old 是谁留下的 (上一版替换器 / 替换中途崩溃 /
+// 用户手动操作), 新版启动时都会收拾掉。删不掉也不影响运行 (下次启动再试)。
+func CleanupStaleBackup() {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	backup := exe + ".old"
+	if err := removeStaleBackup(backup); err == nil {
+		writeUpdateLog("已清理陈旧备份: " + backup)
+	}
+}
+
+// removeStaleBackup: 删掉指定的备份文件 (不存在不算错)。
+func removeStaleBackup(path string) error {
+	if _, err := os.Stat(path); err != nil {
+		return nil
+	}
+	return os.Remove(path)
+}
+
 // StartUpdateInstaller: 启动替换器进程 (不退出调用方)。
 //
 // 替换前再验一次签 —— 文件可能在这期间被换掉; 验不过就删掉不装。
@@ -109,7 +136,24 @@ func RunUpdateHelper(args []string) int {
 	// 旧进程可能还占着文件句柄, 再等一下
 	time.Sleep(500 * time.Millisecond)
 
-	// 2) 备份旧 exe (替换失败可回滚)
+	if err := replaceExecutable(exe, newExe); err != nil {
+		writeUpdateLog("替换失败, 已回滚: " + err.Error())
+		return 1
+	}
+	writeUpdateLog("已替换为新版: " + exe)
+
+	// 2) 拉起新版
+	//    用 cmd 启动: Start-Process/直接 exec 都可能因父进程退出而连带被杀,
+	//    这里让 cmd /c start 独立拉起, 与本替换器脱离父子关系。
+	runDetached(exe)
+	return 0
+}
+
+// replaceExecutable: 用 newExe 替换 exe (失败自动回滚)。
+//
+// 拆出来是为了能单测 —— 这段逻辑出错 = 用户升级失败或丢文件。
+func replaceExecutable(exe, newExe string) error {
+	// 备份旧 exe (替换失败可回滚)
 	backup := exe + ".old"
 	os.Remove(backup)
 	hadOld := false
@@ -117,26 +161,24 @@ func RunUpdateHelper(args []string) int {
 		hadOld = true
 	}
 
-	// 3) 新版上位
+	// 新版上位
 	if err := os.Rename(newExe, exe); err != nil {
 		// 回滚: 把旧的放回去
 		if hadOld {
 			os.Rename(backup, exe)
 		}
-		writeUpdateLog("替换失败, 已回滚: " + err.Error())
-		return 1
+		return err
 	}
-	writeUpdateLog("已替换为新版: " + exe)
 
-	// 4) 拉起新版
-	//    用 cmd 启动: Start-Process/直接 exec 都可能因父进程退出而连带被杀,
-	//    这里让 cmd /c start 独立拉起, 与本替换器脱离父子关系。
-	runDetached(exe)
-
-	// 5) 备份文件等新版启动后再删 (此刻 exe 已被占用, 删不掉也无妨,
-	//    下次启动新版时由客户端自己清理)
-	_ = backup
-	return 0
+	// v0.37.9: 替换成功后删掉备份 —— 原来只写了句注释说"下次启动由客户端清理",
+	// 但客户端根本没有这段逻辑, 每升级一次就在程序目录留一个 26MB 的 .old,
+	// 永久累积。新版 exe 已被新进程加载, 删 .old 不影响它运行。
+	// 延迟一点删: Windows 可能还短暂持有旧文件的句柄。
+	go func() {
+		time.Sleep(2 * time.Second)
+		os.Remove(backup)
+	}()
+	return nil
 }
 
 // runDetached: 以独立进程拉起 exe (脱离当前进程树)。

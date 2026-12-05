@@ -426,5 +426,3 @@ func (c *Client) fetchHLSSegment(ctx context.Context, seg hlsSegment, seq int64,
 	}
 	return data, nil
 }
-
-func bgCtx() (c context.Context) { return context.Background() }

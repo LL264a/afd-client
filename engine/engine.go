@@ -1726,13 +1726,9 @@ func (t *task) rebuildHLS(m *Manager) bool {
 	return true
 }
 
-// runWorker: 统一入口 (留作扩展点)。
-func (m *Manager) concurrencyLimit() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.concurrencyLimitLocked()
-}
-
+// concurrencyLimitLocked: 全局并发上限 (0 = 不限)。
+// v0.37.9: 删掉未使用的 concurrencyLimit() 包装版 —— 内部调用点全在 Locked
+// 变体上 (调用方已持锁, 包装版反而有死锁风险)。
 func (m *Manager) concurrencyLimitLocked() int {
 	if m.conf.MaxConcurrent <= 0 {
 		return 999 // 不限
@@ -1741,13 +1737,7 @@ func (m *Manager) concurrencyLimitLocked() int {
 }
 
 // acquireSlot: 拿一个并发槽位 (拿不到就排队)。
-// queueLimit: 队列并发上限 (0 = 不限)。main 队列沿用全局 MaxConcurrent 语义。
-func (m *Manager) queueLimit(name string) int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.queueLimitLocked(name)
-}
-
+// queueLimitLocked: 队列并发上限 (0 = 不限)。main 队列沿用全局 MaxConcurrent 语义。
 func (m *Manager) queueLimitLocked(name string) int {
 	for _, q := range m.conf.Queues {
 		if q.Name == name {

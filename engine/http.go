@@ -254,13 +254,6 @@ func (c *Client) decayHostThroughput(host string) {
 	st.Store(st.Load() / 2)
 }
 
-func (c *Client) applyAuth(req *http.Request) {
-	c.inner.mu.Lock()
-	srv := c.inner.srv
-	c.inner.mu.Unlock()
-	applySourceAuth(req, Source{Cookie: srv.Cookie, Token: srv.Token})
-}
-
 // userAgent: 各镜像站 (清华/中科大等) 的 WAF 会封禁非浏览器 UA
 // (Go-http-client 直接 403) —— 带浏览器 UA 前缀 + 客户端自标识尾巴,
 // 既过风控又能让站长在日志里认出我们。

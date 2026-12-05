@@ -170,6 +170,15 @@ func downloadVerified(assetURL, dst string, onProgress func(downloaded, total in
 	if err != nil {
 		return err
 	}
+	// defer 兜底: 各分支自己 Close + Remove, 但中途 panic 时会漏掉文件句柄
+	// (Windows 上文件被占着, 下次 os.Create 会失败)
+	closed := false
+	defer func() {
+		if !closed {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
 	// 进度回调: 每 256KB 报一次 (太密会刷爆 IPC 通道)
 	var body io.Reader = resp.Body
 	var pr *progressReader
@@ -186,10 +195,12 @@ func downloadVerified(assetURL, dst string, onProgress func(downloaded, total in
 	}
 	if resp.ContentLength > 0 && n != resp.ContentLength {
 		f.Close()
+		closed = true
 		os.Remove(tmp)
 		return fmt.Errorf("下载不完整: %d/%d 字节 (连接被截断?)", n, resp.ContentLength)
 	}
 	cerr := f.Close()
+	closed = true
 	if err != nil {
 		os.Remove(tmp)
 		return err

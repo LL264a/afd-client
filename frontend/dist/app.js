@@ -3798,7 +3798,20 @@ $("#sched-queues").addEventListener("click", async (e) => {
 $("#sched-q-add").addEventListener("click", async () => {
   const name = $("#sched-q-name").value.trim();
   if (!name) { toast("填队列名"); return; }
-  try { await App.AddQueue(name, parseInt($("#sched-q-limit").value, 10) || 0); toast("队列已添加"); $("#sched-q-name").value = ""; renderSched(); } catch (err) { toast("失败: " + friendlyErr(err)); }
+  // v0.37.9: 队列名校验 —— 名字会直接显示在每个任务上, 空格/超长/特殊字符
+  // 都会让列表难看, 极端情况还会撑破布局
+  if (name.length > 32) { toast("队列名太长 (最多 32 个字)"); return; }
+  if (/[\/\\:*?"<>|]/.test(name)) { toast("队列名不能含 / \\ : * ? \" < > | 这些字符"); return; }
+  // v0.37.9: 并发数负数归零 —— 引擎把 <=0 当"不限", 原来填 -5 会原样存进去,
+  // 界面显示 -5 实际不限流 (同「修改队列并发」那处)
+  let limit = parseInt($("#sched-q-limit").value, 10);
+  if (!isFinite(limit) || limit < 0) limit = 0;
+  try {
+    await App.AddQueue(name, limit);
+    toast(limit > 0 ? ("队列已添加 (并发 " + limit + ")") : "队列已添加 (不限并发)");
+    $("#sched-q-name").value = "";
+    renderSched();
+  } catch (err) { toast("失败: " + friendlyErr(err)); }
 });
 // 队列调度规则: 保存 / 清除 (v0.37.0) —— 启停时刻 "HH:MM" 由 <input type=time>
 // 原生给出; 起止任一为空视为没填 (不静默当规则删)。

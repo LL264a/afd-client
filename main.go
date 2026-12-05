@@ -45,6 +45,10 @@ func main() {
 		return // 替换器会拉起新版, 本进程无事可做
 	}
 
+	// v0.37.9: 清理陈旧的升级备份 (.old) —— 执行替换的是旧版客户端自己,
+	// 新版里的清理逻辑没参与那次替换, 所以由新版启动时来收拾。
+	engine.CleanupStaleBackup()
+
 	app, err := NewApp()
 	if err != nil {
 		fmt.Println("初始化失败:", err)

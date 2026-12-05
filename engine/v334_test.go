@@ -46,17 +46,27 @@ func TestV334_PauseCancelsAutoRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartURL: %v", err)
 	}
-	waitStatus(t, m, id, "error") // 失败 + 已排自动重试
-	// 确认 retryAt 已排程
-	if tk := m.task(id); tk == nil {
-		t.Fatal("任务应在列表")
-	} else {
+	waitStatus(t, m, id, "error") // 失败
+	// v0.37.9: 等「失败」与「已排自动重试」都成立再继续 ——
+	// 置 error 状态与排程重试是两步, 看到 error 时 retryAt 可能还没写,
+	// 整套测试跑时机器负载高会让这个前置条件随机失败 (单独跑必过)。
+	// 只在本用例里等, 不改公共的 waitStatus (很多 error 用例不排重试)。
+	retryDeadline := time.Now().Add(10 * time.Second)
+	for {
+		tk := m.task(id)
+		if tk == nil {
+			t.Fatal("任务应在列表")
+		}
 		tk.mu.Lock()
 		scheduled := !tk.retryAt.IsZero()
 		tk.mu.Unlock()
-		if !scheduled {
+		if scheduled {
+			break
+		}
+		if time.Now().After(retryDeadline) {
 			t.Fatal("前置条件: 失败后应已排程自动重试")
 		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	m.Pause(id)
 	// 等过两个重试巡回 + 退避窗口 —— 旧版这里会被复活成 down
@@ -295,4 +305,3 @@ func TestV334_HLSWriteFailureStops(t *testing.T) {
 		t.Fatal("任务应在列表")
 	}
 }
-
