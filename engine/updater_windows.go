@@ -22,9 +22,6 @@ import (
 	"time"
 )
 
-// updateMarker: 待安装的新版本文件名 (放在 exe 同目录)。
-const updateMarker = ".new"
-
 // PendingUpdatePath: 待安装的新版 exe 路径 (不存在返回 "")。
 func PendingUpdatePath() string {
 	exe, err := os.Executable()

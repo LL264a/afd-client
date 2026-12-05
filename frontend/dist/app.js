@@ -54,6 +54,23 @@ function showUpdateRebootBtn(ver) {
   rb.disabled = false;
 }
 
+// updateProgress: 更新下载进度 (v0.37.4)。25MB+ 的包不给进度, 用户只能干等。
+// 状态存在全局, 供事件回调与按钮点击处共用。
+const updateProgress = { downloaded: 0, total: 0, t0: 0 };
+
+function fmtUpdateProgress() {
+  const { downloaded, total, t0 } = updateProgress;
+  if (!total) return "下载中…";
+  const pct = Math.floor((downloaded / total) * 100);
+  const mb = (downloaded / 1048576).toFixed(1);
+  const totalMb = (total / 1048576).toFixed(1);
+  // 平均速度: 刚开下载时速度不准, 前 0.5 秒不显示
+  const secs = (Date.now() - t0) / 1000;
+  if (secs < 0.5) return "下载中… " + pct + "% (" + mb + "/" + totalMb + " MB)";
+  const speed = (downloaded / 1048576) / secs;
+  return "下载中… " + pct + "% (" + mb + "/" + totalMb + " MB, " + speed.toFixed(1) + " MB/s)";
+}
+
 // notify: 系统通知 (下载完成时弹一条, 窗口不在前台也能看到)。
 function notify(title, body) {
   try {
@@ -3022,6 +3039,10 @@ function bindV23Settings() {
           const r = await App.CheckUpdate();
           if (!r.has_update) { info.textContent = "已是最新版本 (" + r.current + ")"; return; }
           info.textContent = "发现新版 " + r.latest + " — 下载中…";
+          // v0.37.4: 进度显示 (25MB+ 的包不给进度用户只能干等)
+          updateProgress.downloaded = 0;
+          updateProgress.total = r.size || 0;
+          updateProgress.t0 = Date.now();
           const p = await App.DownloadUpdate(r.asset_url);
           // v0.37.3: 下载即验签, 之后点「重启升级」自动完成替换 —— 不用手动改名文件
           info.textContent = "已下载并验签通过 (" + r.latest + ") — 点「重启升级」自动安装";
@@ -3428,6 +3449,18 @@ function onSessionExpired() {
   toast("服务器会话已过期, 请在设置里重新连接");
 }
 window.runtime?.EventsOn?.("session:expired", onSessionExpired);
+
+// v0.37.4: 更新下载进度 (Go 侧 DownloadUpdate 的回调经此事件上报)
+window.runtime?.EventsOn?.("update:progress", (d) => {
+  if (!d || typeof d.downloaded !== "number") return;
+  updateProgress.downloaded = d.downloaded;
+  if (d.total) updateProgress.total = d.total;
+  const info = $("#update-info");
+  // 下载完成后的文案由点击处负责改写, 这里只更新下载中的部分
+  if (info && info.textContent.indexOf("下载中") === 0) {
+    info.textContent = fmtUpdateProgress();
+  }
+});
 
 // ---- v0.36.0: 窗口尺寸/位置记忆 (IDM 同款) ----
 // Wails 无窗口移动/缩放事件 → 3s 巡回检测, 有变才写 localStorage; 启动时

@@ -137,7 +137,9 @@ func parseVer(v string) [3]int {
 //
 // v0.37.2: 落地前验签 —— 摘要不符 / 不是发行者签的 → 删掉半成品并报错,
 // 绝不把没验过的二进制留给用户替换 (release 资产被换掉是最坏情况)。
-func DownloadUpdate(assetURL string) (string, error) {
+//
+// v0.37.4: 下载进度回调 (onProgress) —— 新版有 25MB+, 不给进度用户只能干等。
+func DownloadUpdate(assetURL string, onProgress func(downloaded, total int64)) (string, error) {
 	if assetURL == "" {
 		return "", fmt.Errorf("release 里没有可用的 Windows 资产")
 	}
@@ -146,14 +148,14 @@ func DownloadUpdate(assetURL string) (string, error) {
 		return "", err
 	}
 	dst := filepath.Join(filepath.Dir(exe), "afd-client.exe"+updateMarker)
-	if err := downloadVerified(assetURL, dst); err != nil {
+	if err := downloadVerified(assetURL, dst, onProgress); err != nil {
 		return "", err
 	}
 	return dst, nil
 }
 
 // downloadVerified: 下载到 dst 并验签; 任何一步失败都不留下半成品。
-func downloadVerified(assetURL, dst string) error {
+func downloadVerified(assetURL, dst string, onProgress func(downloaded, total int64)) error {
 	client := &http.Client{Timeout: 30 * time.Minute}
 	resp, err := client.Get(assetURL)
 	if err != nil {
@@ -168,7 +170,12 @@ func downloadVerified(assetURL, dst string) error {
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(f, resp.Body)
+	// 进度回调: 每 256KB 报一次 (太密会刷爆 IPC 通道)
+	var body io.Reader = resp.Body
+	if onProgress != nil {
+		body = &progressReader{r: resp.Body, total: resp.ContentLength, cb: onProgress}
+	}
+	n, err := io.Copy(f, body)
 	if resp.ContentLength > 0 && n != resp.ContentLength {
 		f.Close()
 		os.Remove(tmp)
@@ -193,6 +200,30 @@ func downloadVerified(assetURL, dst string) error {
 		return err
 	}
 	return nil
+}
+
+// progressReader: 包住下载流, 每 256KB 报一次进度。
+type progressReader struct {
+	r     io.Reader
+	total int64
+	read  int64
+	cb    func(downloaded, total int64)
+	since int64 // 距上次上报的字节数
+}
+
+const progressStep = 256 * 1024
+
+func (pr *progressReader) Read(p []byte) (int, error) {
+	n, err := pr.r.Read(p)
+	if n > 0 {
+		pr.read += int64(n)
+		pr.since += int64(n)
+		if pr.since >= progressStep {
+			pr.since = 0
+			pr.cb(pr.read, pr.total)
+		}
+	}
+	return n, err
 }
 
 // CurrentVersion: 版本号 (main 包注入, 避免 engine 反向依赖)。

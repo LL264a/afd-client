@@ -30,10 +30,18 @@ func TestUpdateE2EDownloadAndVerify(t *testing.T) {
 	t.Logf("发现新版 %s (%.1f MB)", info.Latest, float64(info.Size)/1048576)
 
 	dst := filepath.Join(t.TempDir(), "afd-client.exe.new")
-	if err := downloadVerified(info.AssetURL, dst); err != nil {
+	// 顺带验证进度回调真的被调用
+	var gotDownloaded, gotTotal int64
+	if err := downloadVerified(info.AssetURL, dst, func(d, tot int64) {
+		gotDownloaded, gotTotal = d, tot
+	}); err != nil {
 		t.Fatalf("下载+验签失败: %v", err)
 	}
 	defer os.Remove(dst)
+	if gotDownloaded <= 0 {
+		t.Fatal("进度回调未被调用")
+	}
+	t.Logf("进度回调: %d/%d 字节", gotDownloaded, gotTotal)
 
 	// 落地的东西必须真的是签名文件
 	thumb, err := AuthenticodeVerify(dst)

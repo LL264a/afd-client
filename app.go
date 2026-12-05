@@ -24,7 +24,7 @@ import (
 	"git.ll264a.cn/ll264/afd-client/engine"
 )
 
-const appVersion = "v0.37.4"
+const appVersion = "v0.37.5"
 
 // App: 前端可调用的方法集。
 type App struct {
@@ -549,7 +549,15 @@ func (a *App) StartHLS(rawURL, name, outDir string, conns int, policy string) (s
 func (a *App) CheckUpdate() (*engine.UpdateInfo, error) { return engine.CheckUpdate() }
 
 // DownloadUpdate: 下载新版 exe 并验签 (放在 exe 同目录, 等待自动安装)。
-func (a *App) DownloadUpdate(assetURL string) (string, error) { return engine.DownloadUpdate(assetURL) }
+// 下载进度经 "update:progress" 事件上报 (25MB+ 不给进度用户只能干等)。
+func (a *App) DownloadUpdate(assetURL string) (string, error) {
+	return engine.DownloadUpdate(assetURL, func(downloaded, total int64) {
+		wailsEventsEmitData("update:progress", map[string]any{
+			"downloaded": downloaded,
+			"total":      total,
+		})
+	})
+}
 
 // RestartWithUpdate v0.37.3: 退出客户端并自动装上已下载的新版。
 //
