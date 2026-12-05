@@ -3035,6 +3035,7 @@ function bindV23Settings() {
       ub.addEventListener("click", async () => {
         const info = $("#update-info");
         info.textContent = "检查中…";
+        ub.disabled = true;
         try {
           const r = await App.CheckUpdate();
           if (!r.has_update) { info.textContent = "已是最新版本 (" + r.current + ")"; return; }
@@ -3048,7 +3049,18 @@ function bindV23Settings() {
           info.textContent = "已下载并验签通过 (" + r.latest + ") — 点「重启升级」自动安装";
           toast("更新已下载并验签通过, 点「重启升级」完成安装");
           showUpdateRebootBtn(r.latest);
-        } catch (e) { info.textContent = "检查失败: " + e; }
+        } catch (e) {
+          // v0.37.6: 分开报「检查失败」与「下载失败」—— 原来一律说"检查失败",
+          // 但多数时候检查是成功的、是下载挂了, 文案误导人以为是网络查询问题
+          const msg = String(e && e.message || e);
+          if (msg.indexOf("下载") >= 0 || msg.indexOf("验签") >= 0 || msg.indexOf("签名") >= 0) {
+            info.textContent = "下载失败: " + msg + " — 可再点一次重试";
+          } else {
+            info.textContent = "检查失败: " + msg;
+          }
+        } finally {
+          ub.disabled = false;
+        }
       });
     }
 
@@ -3467,6 +3479,7 @@ window.runtime?.EventsOn?.("update:progress", (d) => {
 // 恢复 (尺寸/坐标做屏幕越界防御, 最大化状态不记 —— 解除最大化后会重新记)。
 (function initWindowMemory() {
   const KEY = "afd-win-geom";
+  let last = ""; // 上次写入的几何值 —— 没变就不重复写 (localStorage 是同步阻塞的)
   function remember() {
     try {
       const rt = window.runtime;
@@ -3477,10 +3490,15 @@ window.runtime?.EventsOn?.("update:progress", (d) => {
         return Promise.all([size, posP, maxP]);
       }).then(([size, pos, maxed]) => {
         if (!size || maxed) return;
-        localStorage.setItem(KEY, JSON.stringify({
+        const geo = {
           w: Math.round(size.w || size.width || 0), h: Math.round(size.h || size.height || 0),
           x: pos ? Math.round(pos.x) : null, y: pos ? Math.round(pos.y) : null,
-        }));
+        };
+        // v0.37.6: 几何没变就不写 —— 每 3 秒一次同步写 localStorage 纯属浪费
+        const sig = JSON.stringify(geo);
+        if (sig === last) return;
+        last = sig;
+        localStorage.setItem(KEY, sig);
       }).catch(() => {});
     } catch (e) {}
   }
