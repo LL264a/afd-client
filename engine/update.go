@@ -172,10 +172,18 @@ func downloadVerified(assetURL, dst string, onProgress func(downloaded, total in
 	}
 	// 进度回调: 每 256KB 报一次 (太密会刷爆 IPC 通道)
 	var body io.Reader = resp.Body
+	var pr *progressReader
 	if onProgress != nil {
-		body = &progressReader{r: resp.Body, total: resp.ContentLength, cb: onProgress}
+		pr = &progressReader{r: resp.Body, total: resp.ContentLength, cb: onProgress}
+		body = pr
 	}
 	n, err := io.Copy(f, body)
+	// 收尾补报一次最终值 —— 不补的话最后不足 256KB 的尾巴不报, 用户看到的
+	// 进度会永远停在 90% 上下然后直接跳到"下载完成"
+	if pr != nil && pr.read > 0 && pr.read != pr.reported {
+		pr.reported = pr.read
+		pr.cb(pr.read, pr.total)
+	}
 	if resp.ContentLength > 0 && n != resp.ContentLength {
 		f.Close()
 		os.Remove(tmp)
@@ -204,11 +212,12 @@ func downloadVerified(assetURL, dst string, onProgress func(downloaded, total in
 
 // progressReader: 包住下载流, 每 256KB 报一次进度。
 type progressReader struct {
-	r     io.Reader
-	total int64
-	read  int64
-	cb    func(downloaded, total int64)
-	since int64 // 距上次上报的字节数
+	r        io.Reader
+	total    int64
+	read     int64
+	reported int64 // 已上报到的字节数 (用于收尾补报)
+	cb       func(downloaded, total int64)
+	since    int64 // 距上次上报的字节数
 }
 
 const progressStep = 256 * 1024
@@ -220,6 +229,7 @@ func (pr *progressReader) Read(p []byte) (int, error) {
 		pr.since += int64(n)
 		if pr.since >= progressStep {
 			pr.since = 0
+			pr.reported = pr.read
 			pr.cb(pr.read, pr.total)
 		}
 	}
